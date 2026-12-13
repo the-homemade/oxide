@@ -1,0 +1,12 @@
+[package]
+name = "oxide-webview"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+oxide-core = { path = "../oxide-core" }
+# oxide-ipc = { path = "../oxide-ipc" }  # Disabled: needs updates
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

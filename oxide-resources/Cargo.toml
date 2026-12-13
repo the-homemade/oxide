@@ -1,0 +1,15 @@
+[package]
+name = "oxide-resources"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+oxide-core = { path = "../oxide-core" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+sysinfo = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+ulid = { workspace = true }

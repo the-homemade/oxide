@@ -1,0 +1,18 @@
+[package]
+name = "oxide-engine-cef"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+oxide-core = { path = "../oxide-core" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+
+# CEF dependencies would go here when implemented
+# cef = { version = "0.1", features = ["runtime"] }
+
+[features]
+default = []
+# cef = ["cef-sys"]  # Will be enabled when CEF dependencies are added

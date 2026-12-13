@@ -1,0 +1,38 @@
+/* Oxide Theme — Cybercore (Night) */
+
+:root {
+    --bg: #0A0A0F;
+    --bg-elevated: #12121A;
+    --surface: #12121A;
+    --surface-hover: #1A1A24;
+    --surface-active: #222230;
+    --sidebar: #060608;
+    --sidebar-hover: #0A0A0C;
+    --border: #2A2A4A;
+    --border-light: #3A3A5A;
+    --text: #E0E0F0;
+    --text-muted: #A0A0C0;
+    --text-dim: #707090;
+    --accent: #00FFFF;
+    --accent-hover: #40FFFF;
+    --accent-muted: #00FFFF20;
+    --danger: #FF0066;
+    --danger-hover: #FF3385;
+    --danger-muted: #FF006620;
+    --success: #00FF88;
+    --success-hover: #33FF9F;
+    --success-muted: #00FF8820;
+    --warning: #FFCC00;
+    --warning-hover: #FFD633;
+    --warning-muted: #FFCC0020;
+    --info: #00AAFF;
+    --info-hover: #33BBFF;
+    --info-muted: #00AAFF20;
+    
+    --seasonal-leaf-color: #00FFFF;
+    --seasonal-particle-opacity: 0.1;
+    
+    /* Cybercore specific */
+    --glow-color: #00FFFF;
+    --glow-intensity: 0.5;
+}

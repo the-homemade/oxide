@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Resource Monitor — Oxide</title>
+    <link rel="stylesheet" href="styles/main.css">
+    <link rel="stylesheet" id="theme-stylesheet" href="themes/autumn.css">
+</head>
+<body>
+    <div class="page-container">
+        <header class="page-header">
+            <h1>Resource Monitor</h1>
+            <div class="page-header-actions">
+                <div class="system-totals" id="system-totals">
+                    <span class="total-item"><span class="total-label">CPU:</span> <span id="total-cpu">--%</span></span>
+                    <span class="total-item"><span class="total-label">Memory:</span> <span id="total-mem">-- MB</span></span>
+                    <span class="total-item"><span class="total-label">GPU:</span> <span id="total-gpu">-- MB</span></span>
+                    <span class="total-item"><span class="total-label">Net:</span> <span id="total-net">-- KB/s</span></span>
+                </div>
+                <button id="refresh-resources" class="btn btn-secondary">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M23 4v6h-6"></path>
+                        <path d="M1 20v-6h6"></path>
+                        <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                    </svg>
+                    Refresh
+                </button>
+            </div>
+        </header>
+        
+        <main class="page-content">
+            <div class="resources-table-container">
+                <table class="resources-table">
+                    <thead>
+                        <tr>
+                            <th>Tab</th>
+                            <th>Title</th>
+                            <th>CPU</th>
+                            <th>Memory</th>
+                            <th>GPU</th>
+                            <th>Network</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="resources-tbody"></tbody>
+                </table>
+            </div>
+            
+            <div class="resources-info">
+                <h3>About Resource Monitoring</h3>
+                <p>This panel shows per-tab resource usage. Note that on Windows and Linux, the WebView2/WebKitGTK engine uses a single renderer process, so per-tab CPU and memory are estimated. On macOS with WKWebView, each tab runs in its own process for more accurate measurements.</p>
+                <p>For true per-process isolation and detailed resource tracking, the CEF engine (planned for future) will provide full multi-process architecture.</p>
+            </div>
+        </main>
+    </div>
+    
+    <script src="ipc.js"></script>
+    <script type="module" src="resources.js"></script>
+</body>
+</html>

@@ -1,0 +1,34 @@
+/* Oxide Theme — Frost (Winter) */
+
+:root {
+    --bg: #0F1419;
+    --bg-elevated: #18202A;
+    --surface: #18202A;
+    --surface-hover: #1E2A36;
+    --surface-active: #243442;
+    --sidebar: #0A0E12;
+    --sidebar-hover: #0F141A;
+    --border: #3A5A6E;
+    --border-light: #4A7088;
+    --text: #E8F0F8;
+    --text-muted: #A8C8E0;
+    --text-dim: #7898B0;
+    --accent: #60C4E8;
+    --accent-hover: #80D0F0;
+    --accent-muted: #60C4E820;
+    --danger: #EF4444;
+    --danger-hover: #F87171;
+    --danger-muted: #EF444420;
+    --success: #22C55E;
+    --success-hover: #4ADE80;
+    --success-muted: #22C55E20;
+    --warning: #F59E0B;
+    --warning-hover: #FBBF24;
+    --warning-muted: #F59E0B20;
+    --info: #3B82F6;
+    --info-hover: #60A5FA;
+    --info-muted: #3B82F620;
+    
+    --seasonal-leaf-color: #60C4E8;
+    --seasonal-particle-opacity: 0.08;
+}

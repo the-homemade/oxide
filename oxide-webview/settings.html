@@ -1,0 +1,1387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Settings — Oxide</title>
+    <link rel="stylesheet" href="styles/main.css">
+    <link rel="stylesheet" id="theme-stylesheet" href="themes/autumn.css">
+</head>
+<body>
+    <div class="settings-container">
+        <aside class="settings-sidebar" role="navigation" aria-label="Settings categories">
+            <nav class="settings-nav">
+                <ul class="settings-categories">
+                    <li>
+                        <button class="settings-category active" data-category="general">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+                                <path d="M8 21h8"></path>
+                                <path d="M12 17v4"></path>
+                            </svg>
+                            <span>General</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="appearance">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <circle cx="12" cy="12" r="5"></circle>
+                                <path d="M12 1v2"></path>
+                                <path d="M12 21v2"></path>
+                                <path d="M4.22 4.22l1.42 1.42"></path>
+                                <path d="M18.36 18.36l1.42 1.42"></path>
+                                <path d="M1 12h2"></path>
+                                <path d="M21 12h2"></path>
+                                <path d="M4.22 19.78l1.42-1.42"></path>
+                                <path d="M18.36 5.64l1.42-1.42"></path>
+                            </svg>
+                            <span>Appearance</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="tabs">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"></path>
+                                <polyline points="14 2 14 8 20 8"></polyline>
+                            </svg>
+                            <span>Tabs</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="toolbar">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M3 12h18"></path>
+                                <path d="M12 3v18"></path>
+                            </svg>
+                            <span>Toolbar</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="sidebar">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+                                <path d="M9 3v18"></path>
+                                <path d="M15 3v18"></path>
+                            </svg>
+                            <span>Sidebar</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="newtab">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+                                <path d="M9 9h6v6H9z"></path>
+                            </svg>
+                            <span>New Tab</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="search">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <circle cx="11" cy="11" r="8"></circle>
+                                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                            </svg>
+                            <span>Search</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="privacy">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                            </svg>
+                            <span>Privacy</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="ai">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"></polygon>
+                                <path d="M12 22V12"></path>
+                                <path d="M22 13H12"></path>
+                                <path d="M12 8H2"></path>
+                            </svg>
+                            <span>AI</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="sync">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M23 4v6h-6"></path>
+                                <path d="M1 20v-6h6"></path>
+                                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                            </svg>
+                            <span>Sync</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="shortcuts">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+                                <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
+                                <line x1="12" y1="22.08" x2="12" y2="12"></line>
+                            </svg>
+                            <span>Shortcuts</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="extensions">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                            </svg>
+                            <span>Extensions</span>
+                        </button>
+                    </li>
+                    <li>
+                        <button class="settings-category" data-category="advanced">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <circle cx="12" cy="12" r="3"></circle>
+                                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                            </svg>
+                            <span>Advanced</span>
+                        </button>
+                    </li>
+                </ul>
+            </nav>
+        </aside>
+        
+        <main class="settings-content" role="main">
+            <!-- General -->
+            <section class="settings-panel" id="panel-general" role="tabpanel" aria-label="General settings">
+                <header class="panel-header">
+                    <h2>General</h2>
+                    <p class="panel-description">Basic browser behavior and startup options.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Startup</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="startup-behavior">On startup</label>
+                                <p class="setting-help">Choose what happens when you open Oxide.</p>
+                            </div>
+                            <select id="startup-behavior" class="setting-control select">
+                                <option value="restore_session">Restore previous session</option>
+                                <option value="new_tab_page">Open new tab page</option>
+                                <option value="homepage">Open homepage</option>
+                                <option value="last_opened_tabs">Open last opened tabs</option>
+                            </select>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="homepage-url">Homepage</label>
+                                <p class="setting-help">URL to open when using homepage startup.</p>
+                            </div>
+                            <input type="url" id="homepage-url" class="setting-control input" placeholder="https://example.com">
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="restore-session" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="restore-session">Restore session on startup</label>
+                                <p class="setting-help">Reopen tabs from your last session.</p>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Window Behavior</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="confirm-close-tabs" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="confirm-close-tabs">Confirm before closing multiple tabs</label>
+                                <p class="setting-help">Show confirmation dialog when closing windows with multiple tabs.</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="confirm-close-window" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="confirm-close-window">Confirm before closing window</label>
+                                <p class="setting-help">Show confirmation dialog when closing a window.</p>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">System</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="hardware-acceleration" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="hardware-acceleration">Use hardware acceleration</label>
+                                <p class="setting-help">Use GPU for rendering. Requires restart.</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="auto-update" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="auto-update">Automatically check for updates</label>
+                                <p class="setting-help">Check for updates in the background.</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="send-crash-reports" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="send-crash-reports">Send crash reports</label>
+                                <p class="setting-help">Help improve Oxide by sending anonymous crash reports.</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="send-usage-stats" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="send-usage-stats">Send usage statistics</label>
+                                <p class="setting-help">Help improve Oxide by sending anonymous usage data.</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- Appearance -->
+            <section class="settings-panel" id="panel-appearance" role="tabpanel" aria-label="Appearance settings" hidden>
+                <header class="panel-header">
+                    <h2>Appearance</h2>
+                    <p class="panel-description">Customize how Oxide looks.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Theme</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="theme-mode">Theme mode</label>
+                                <p class="setting-help">Choose light, dark, or follow system.</p>
+                            </div>
+                            <select id="theme-mode" class="setting-control select">
+                                <option value="system">System</option>
+                                <option value="dark">Dark</option>
+                                <option value="light">Light</option>
+                            </select>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label">Theme</label>
+                                <p class="setting-help">Select a color theme.</p>
+                            </div>
+                            <div class="theme-grid" id="theme-grid">
+                                <!-- Themes inserted by JS -->
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="seasonal-effects" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="seasonal-effects">Seasonal effects</label>
+                                <p class="setting-help">Show subtle seasonal animations (leaves, snow, etc.).</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="theme-priority">Theme priority</label>
+                                <p class="setting-help">How to combine seasonal and time-of-day themes.</p>
+                            </div>
+                            <select id="theme-priority" class="setting-control select">
+                                <option value="season_over_time">Season > Time of day</option>
+                                <option value="time_over_season">Time of day > Season</option>
+                                <option value="manual_only">Manual only</option>
+                            </select>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Fonts</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="font-ui">UI font</label>
+                            </div>
+                            <input type="text" id="font-ui" class="setting-control input" placeholder="Inter">
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="font-heading">Heading font</label>
+                            </div>
+                            <input type="text" id="font-heading" class="setting-control input" placeholder="Space Grotesk">
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="font-mono">Monospace font</label>
+                            </div>
+                            <input type="text" id="font-mono" class="setting-control input" placeholder="JetBrains Mono">
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="font-size">Font size</label>
+                                <p class="setting-help">Base font size in pixels.</p>
+                            </div>
+                            <input type="number" id="font-size" class="setting-control input" min="10" max="24" step="1" value="14">
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="font-scale">Page zoom</label>
+                                <p class="setting-help">Default zoom level for web pages.</p>
+                            </div>
+                            <input type="range" id="font-scale" class="setting-control" min="0.5" max="2" step="0.1" value="1">
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Density & Animation</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="density">UI density</label>
+                            </div>
+                            <select id="density" class="setting-control select">
+                                <option value="compact">Compact</option>
+                                <option value="normal">Normal</option>
+                                <option value="spacious">Spacious</option>
+                            </select>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="animations" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="animations">Enable animations</label>
+                                <p class="setting-help">Smooth transitions and micro-animations.</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="reduced-motion" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="reduced-motion">Prefer reduced motion</label>
+                                <p class="setting-help">Respect system preference for reduced motion.</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- Tabs -->
+            <section class="settings-panel" id="panel-tabs" role="tabpanel" aria-label="Tabs settings" hidden>
+                <header class="panel-header">
+                    <h2>Tabs</h2>
+                    <p class="panel-description">Configure tab behavior and appearance.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Tab Bar</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="tab-bar-position">Tab bar position</label>
+                            </div>
+                            <select id="tab-bar-position" class="setting-control select">
+                                <option value="top">Top</option>
+                                <option value="left">Left (vertical)</option>
+                                <option value="right">Right (vertical)</option>
+                            </select>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="vertical-tabs-collapsed" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="vertical-tabs-collapsed">Collapse vertical tabs by default</label>
+                                <p class="setting-help">Show only icons in vertical tab bar.</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-tab-icons" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-tab-icons">Show tab icons</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="tab-close-button">Close button</label>
+                            </div>
+                            <select id="tab-close-button" class="setting-control select">
+                                <option value="always">Always visible</option>
+                                <option value="hover">Show on hover</option>
+                                <option value="active_only">Active tab only</option>
+                                <option value="never">Never</option>
+                            </select>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Tab Behavior</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="tab-width">Tab width</label>
+                            </div>
+                            <select id="tab-width" class="setting-control select">
+                                <option value="fixed">Fixed</option>
+                                <option value="medium">Medium</option>
+                                <option value="wide">Wide</option>
+                                <option value="flexible">Flexible</option>
+                            </select>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="new-tab-position">New tab position</label>
+                            </div>
+                            <select id="new-tab-position" class="setting-control select">
+                                <option value="after_current">After current tab</option>
+                                <option value="at_end">At end</option>
+                                <option value="at_start">At start</option>
+                                <option value="after_group">After current group</option>
+                            </select>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="close-tab-behavior">When closing a tab</label>
+                            </div>
+                            <select id="close-tab-behavior" class="setting-control select">
+                                <option value="activate_previous">Activate previous tab</option>
+                                <option value="activate_next">Activate next tab</option>
+                                <option value="activate_last_used">Activate last used tab</option>
+                                <option value="activate_first">Activate first tab</option>
+                            </select>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="discard-inactive-tabs" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="discard-inactive-tabs">Discard inactive tabs</label>
+                                <p class="setting-help">Free memory by sleeping tabs you haven't used recently.</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="discard-timeout">Discard after (minutes)</label>
+                            </div>
+                            <input type="number" id="discard-timeout" class="setting-control input" min="1" max="1440" value="30">
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Tab Groups</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="tab-groups-enabled" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="tab-groups-enabled">Enable tab groups</label>
+                                <p class="setting-help">Group related tabs together with colors.</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="double-click-close" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="double-click-close">Double-click to close tab</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="middle-click-close" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="middle-click-close">Middle-click to close tab</label>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- Toolbar -->
+            <section class="settings-panel" id="panel-toolbar" role="tabpanel" aria-label="Toolbar settings" hidden>
+                <header class="panel-header">
+                    <h2>Toolbar</h2>
+                    <p class="panel-description">Customize the navigation toolbar.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Toolbar Buttons</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-back-forward" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-back-forward">Back/Forward buttons</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-reload" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-reload">Reload button</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-home" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-home">Home button</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-extension-icons" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-extension-icons">Extension icons</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-profile-avatar" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-profile-avatar">Profile avatar</label>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Address Bar</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="address-bar-search" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="address-bar-search">Search from address bar</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="address-bar-suggestions" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="address-bar-suggestions">Show search suggestions</label>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Bookmarks Bar</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-bookmarks-bar" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-bookmarks-bar">Show bookmarks bar</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="bookmarks-bar-behavior">Bookmarks bar visibility</label>
+                            </div>
+                            <select id="bookmarks-bar-behavior" class="setting-control select">
+                                <option value="always">Always</option>
+                                <option value="new_tab_only">New tab only</option>
+                                <option value="never">Never</option>
+                            </select>
+                        </div>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- Sidebar -->
+            <section class="settings-panel" id="panel-sidebar" role="tabpanel" aria-label="Sidebar settings" hidden>
+                <header class="panel-header">
+                    <h2>Sidebar</h2>
+                    <p class="panel-description">Configure the left sidebar panels.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Layout</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sidebar-position">Sidebar position</label>
+                            </div>
+                            <select id="sidebar-position" class="setting-control select">
+                                <option value="left">Left</option>
+                                <option value="right">Right</option>
+                            </select>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sidebar-width">Sidebar width</label>
+                            </div>
+                            <input type="range" id="sidebar-width" class="setting-control" min="200" max="400" step="20" value="280">
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="sidebar-auto-collapse" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sidebar-auto-collapse">Auto-collapse sidebar</label>
+                                <p class="setting-help">Show only icons when not hovering.</p>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Panels</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-workspaces" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-workspaces">Workspaces</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-messengers" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-messengers">Messengers</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-music" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-music">Music</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-reading-list" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-reading-list">Reading List</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-history" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-history">History</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-downloads" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-downloads">Downloads</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-extensions-panel" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-extensions-panel">Extensions</label>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Messenger Accounts</h3>
+                        <div id="messenger-accounts-list" class="messenger-accounts-list">
+                            <!-- Accounts inserted by JS -->
+                        </div>
+                        <button type="button" class="btn btn-secondary" id="add-messenger-account">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <line x1="12" y1="5" x2="12" y2="19"></line>
+                                <line x1="5" y1="12" x2="19" y2="12"></line>
+                            </svg>
+                            Add Account
+                        </button>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- New Tab -->
+            <section class="settings-panel" id="panel-newtab" role="tabpanel" aria-label="New Tab settings" hidden>
+                <header class="panel-header">
+                    <h2>New Tab Page</h2>
+                    <p class="panel-description">Customize the new tab page.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Layout</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="ntp-show-wordmark" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ntp-show-wordmark">Show wordmark</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="ntp-show-search" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ntp-show-search">Show search box</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="ntp-show-shortcuts" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ntp-show-shortcuts">Show shortcuts</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ntp-shortcuts-count">Number of shortcuts</label>
+                            </div>
+                            <input type="number" id="ntp-shortcuts-count" class="setting-control input" min="4" max="16" step="2" value="8">
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="ntp-shortcuts-pinned" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ntp-shortcuts-pinned">Show only pinned shortcuts</label>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Background</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ntp-background">Background style</label>
+                            </div>
+                            <select id="ntp-background" class="setting-control select">
+                                <option value="solid">Solid color</option>
+                                <option value="gradient">Gradient</option>
+                                <option value="image">Custom image</option>
+                                <option value="daily">Daily image</option>
+                            </select>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Widgets</h3>
+                        <div class="widget-toggles" id="widget-toggles">
+                            <!-- Widget toggles inserted by JS -->
+                        </div>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- Search -->
+            <section class="settings-panel" id="panel-search" role="tabpanel" aria-label="Search settings" hidden>
+                <header class="panel-header">
+                    <h2>Search</h2>
+                    <p class="panel-description">Configure search engines and shortcuts.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Default Search Engine</h3>
+                        <div class="engine-list" id="engine-list">
+                            <!-- Engines inserted by JS -->
+                        </div>
+                        <button type="button" class="btn btn-secondary mt-3" id="add-engine">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <line x1="12" y1="5" x2="12" y2="19"></line>
+                                <line x1="5" y1="12" x2="19" y2="12"></line>
+                            </svg>
+                            Add Search Engine
+                        </button>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Search Shortcuts (!bangs)</h3>
+                        <div class="shortcuts-list" id="bang-list">
+                            <!-- Bangs inserted by JS -->
+                        </div>
+                        <button type="button" class="btn btn-secondary mt-3" id="add-bang">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <line x1="12" y1="5" x2="12" y2="19"></line>
+                                <line x1="5" y1="12" x2="19" y2="12"></line>
+                            </svg>
+                            Add Shortcut
+                        </button>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Suggestions</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="show-suggestions" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="show-suggestions">Show search suggestions</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="suggest-in-address-bar" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="suggest-in-address-bar">Show in address bar</label>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- Privacy -->
+            <section class="settings-panel" id="panel-privacy" role="tabpanel" aria-label="Privacy settings" hidden>
+                <header class="panel-header">
+                    <h2>Privacy & Security</h2>
+                    <p class="panel-description">Control tracking, ads, and site permissions.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Ad Blocker</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="adblock-enabled" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="adblock-enabled">Block ads and trackers</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="adblock-lists">Filter lists</label>
+                            </div>
+                            <select id="adblock-lists" class="setting-control select" multiple>
+                                <option value="easylist" selected>EasyList (ads)</option>
+                                <option value="easyprivacy" selected>EasyPrivacy (tracking)</option>
+                                <option value="annoyances">EasyList Cookie (cookie banners)</option>
+                                <option value="fanboy-annoyance">Fanboy Annoyances</option>
+                                <option value="fanboy-social">Fanboy Social</option>
+                            </select>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="block-cookie-banners" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="block-cookie-banners">Block cookie consent banners</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label">Allowlist</label>
+                                <p class="setting-help">Sites where ads are allowed.</p>
+                            </div>
+                            <textarea id="adblock-allowlist" class="setting-control textarea" rows="4" placeholder="example.com&#10;another-site.org"></textarea>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label">Custom rules</label>
+                                <p class="setting-help">AdBlock Plus syntax rules.</p>
+                            </div>
+                            <textarea id="adblock-custom-rules" class="setting-control textarea" rows="4" placeholder="||example.com^$third-party&#10;@@||allowed.com^$document"></textarea>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Cookies & Site Data</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="block-third-party-cookies" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="block-third-party-cookies">Block third-party cookies</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="https-only-mode" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="https-only-mode">HTTPS-only mode</label>
+                                <p class="setting-help">Upgrade connections to HTTPS and warn on HTTP.</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="do-not-track" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="do-not-track">Send "Do Not Track" header</label>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Clear on Exit</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="clear-history-exit" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="clear-history-exit">History</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="clear-cookies-exit" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="clear-cookies-exit">Cookies and site data</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="clear-cache-exit" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="clear-cache-exit">Cached images and files</label>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Advanced</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="fingerprinting-protection" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="fingerprinting-protection">Fingerprinting protection</label>
+                                <p class="setting-help">Reduce browser fingerprint uniqueness.</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="referral-header-trim" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="referral-header-trim">Trim referral headers</label>
+                                <p class="setting-help">Send only origin in Referer header for cross-origin requests.</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- AI -->
+            <section class="settings-panel" id="panel-ai" role="tabpanel" aria-label="AI settings" hidden>
+                <header class="panel-header">
+                    <h2>AI Assistant</h2>
+                    <p class="panel-description">Configure the AI side panel and agent.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">General</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="ai-enabled" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ai-enabled">Enable AI assistant</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ai-endpoint">API endpoint</label>
+                                <p class="setting-help">OpenAI-compatible API base URL.</p>
+                            </div>
+                            <input type="url" id="ai-endpoint" class="setting-control input" placeholder="https://integrate.api.nvidia.com/v1">
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ai-model">Model</label>
+                            </div>
+                            <input type="text" id="ai-model" class="setting-control input" placeholder="meta/llama-3.3-70b-instruct">
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ai-api-key">API key</label>
+                                <p class="setting-help">Stored securely in OS keychain.</p>
+                            </div>
+                            <div class="input-with-btn">
+                                <input type="password" id="ai-api-key" class="setting-control input" placeholder="••••••••">
+                                <button type="button" class="btn btn-secondary" id="ai-api-key-save">Save</button>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ai-system-prompt">System prompt</label>
+                            </div>
+                            <textarea id="ai-system-prompt" class="setting-control textarea" rows="4" placeholder="You are a helpful AI assistant..."></textarea>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="ai-send-page-context" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ai-send-page-context">Send page content to model</label>
+                                <p class="setting-help">Include current page text with each request (off by default for privacy).</p>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Parameters</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ai-temperature">Temperature</label>
+                                <p class="setting-help">Controls randomness (0-2).</p>
+                            </div>
+                            <input type="range" id="ai-temperature" class="setting-control" min="0" max="2" step="0.1" value="0.7">
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="ai-max-tokens">Max tokens</label>
+                            </div>
+                            <input type="number" id="ai-max-tokens" class="setting-control input" min="100" max="32768" value="4096">
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Agent Permissions</h3>
+                        <p class="setting-help">What the AI agent can do without asking.</p>
+                        
+                        <div class="permission-grid" id="agent-permissions">
+                            <!-- Permissions inserted by JS -->
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Quick Actions</h3>
+                        <div class="quick-actions-list" id="quick-actions-list">
+                            <!-- Quick actions inserted by JS -->
+                        </div>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- Sync -->
+            <section class="settings-panel" id="panel-sync" role="tabpanel" aria-label="Sync settings" hidden>
+                <header class="panel-header">
+                    <h2>Sync</h2>
+                    <p class="panel-description">End-to-end encrypted sync across devices.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Account</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="sync-enabled" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-enabled">Enable sync</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-username">Username/Email</label>
+                            </div>
+                            <input type="text" id="sync-username" class="setting-control input" placeholder="your@email.com">
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-password">Password</label>
+                                <p class="setting-help">Used to derive encryption keys.</p>
+                            </div>
+                            <div class="input-with-btn">
+                                <input type="password" id="sync-password" class="setting-control input" placeholder="••••••••">
+                                <button type="button" class="btn btn-secondary" id="sync-signin">Sign In</button>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="sync-encrypt-local" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-encrypt-local">Encrypt locally before sync</label>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">What to Sync</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="sync-passwords" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-passwords">Passwords</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="sync-cards" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-cards">Payment cards</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="sync-bookmarks" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-bookmarks">Bookmarks</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="sync-history" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-history">History</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="sync-tabs" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-tabs">Open tabs</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="sync-notes" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-notes">Notes</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="sync-settings" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-settings">Settings</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="sync-extensions" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="sync-extensions">Extensions</label>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Security</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label">Key fingerprint</label>
+                                <p class="setting-help">SHA-256 fingerprint of your public key.</p>
+                            </div>
+                            <div class="key-fingerprint" id="sync-fingerprint">
+                                <code>Not connected</code>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label">Recovery key</label>
+                                <p class="setting-help">12-word recovery phrase. Keep this safe!</p>
+                            </div>
+                            <div class="recovery-key" id="sync-recovery-key">
+                                <button type="button" class="btn btn-secondary" id="sync-show-recovery">Show Recovery Key</button>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label">Rotate keys</label>
+                                <p class="setting-help">Generate new encryption keys.</p>
+                            </div>
+                            <button type="button" class="btn btn-secondary" id="sync-rotate-keys">Rotate Keys</button>
+                        </div>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- Shortcuts -->
+            <section class="settings-panel" id="panel-shortcuts" role="tabpanel" aria-label="Shortcuts settings" hidden>
+                <header class="panel-header">
+                    <h2>Shortcuts</h2>
+                    <p class="panel-description">Customize keyboard shortcuts and mouse gestures.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Keyboard Shortcuts</h3>
+                        <div class="shortcuts-editor" id="shortcuts-editor">
+                            <!-- Editor inserted by JS -->
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Mouse Gestures</h3>
+                        <div class="gestures-editor" id="gestures-editor">
+                            <!-- Editor inserted by JS -->
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Command Bar</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="command-bar-enabled" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="command-bar-enabled">Enable command bar</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="command-bar-shortcut">Shortcut</label>
+                            </div>
+                            <input type="text" id="command-bar-shortcut" class="setting-control input" placeholder="Ctrl+K" readonly>
+                        </div>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- Extensions -->
+            <section class="settings-panel" id="panel-extensions" role="tabpanel" aria-label="Extensions settings" hidden>
+                <header class="panel-header">
+                    <h2>Extensions</h2>
+                    <p class="panel-description">Manage extensions and developer mode.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">General</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="extensions-enabled" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="extensions-enabled">Enable extensions</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="extensions-dev-mode" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="extensions-dev-mode">Developer mode</label>
+                                <p class="setting-help">Allow loading unpacked extensions.</p>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="extensions-allow-files" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="extensions-allow-files">Allow access to file URLs</label>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Installed Extensions</h3>
+                        <div class="extensions-list" id="extensions-list">
+                            <!-- Extensions inserted by JS -->
+                        </div>
+                    </div>
+                </div>
+            </section>
+            
+            <!-- Advanced -->
+            <section class="settings-panel" id="panel-advanced" role="tabpanel" aria-label="Advanced settings" hidden>
+                <header class="panel-header">
+                    <h2>Advanced</h2>
+                    <p class="panel-description">Experimental features and developer options.</p>
+                </header>
+                
+                <div class="settings-grid">
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Custom Code</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="custom-css">Custom CSS</label>
+                                <p class="setting-help">Injected into every page.</p>
+                            </div>
+                            <textarea id="custom-css" class="setting-control textarea font-mono" rows="10" placeholder="/* Your custom CSS */"></textarea>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="custom-js">Custom JavaScript</label>
+                                <p class="setting-help">Injected into every page (main world).</p>
+                            </div>
+                            <textarea id="custom-js" class="setting-control textarea font-mono" rows="10" placeholder="// Your custom JS"></textarea>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">UserScripts</h3>
+                        <div class="userscripts-list" id="userscripts-list">
+                            <!-- Userscripts inserted by JS -->
+                        </div>
+                        <button type="button" class="btn btn-secondary mt-3" id="add-userscript">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <line x1="12" y1="5" x2="12" y2="19"></line>
+                                <line x1="5" y1="12" x2="19" y2="12"></line>
+                            </svg>
+                            Add UserScript
+                        </button>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Experimental Flags</h3>
+                        <div class="flags-list" id="flags-list">
+                            <!-- Flags inserted by JS -->
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Developer</h3>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="debug-menu" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="debug-menu">Show debug menu</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item checkbox">
+                            <input type="checkbox" id="devtools-shortcut" class="setting-control">
+                            <div class="setting-info">
+                                <label class="setting-label" for="devtools-shortcut">Enable DevTools shortcut (F12)</label>
+                            </div>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label" for="log-level">Log level</label>
+                            </div>
+                            <select id="log-level" class="setting-control select">
+                                <option value="trace">Trace</option>
+                                <option value="debug">Debug</option>
+                                <option value="info">Info</option>
+                                <option value="warn">Warn</option>
+                                <option value="error">Error</option>
+                            </select>
+                        </div>
+                    </div>
+                    
+                    <div class="setting-group">
+                        <h3 class="setting-group-title">Theme Import/Export</h3>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label">Export current theme</label>
+                            </div>
+                            <button type="button" class="btn btn-secondary" id="export-theme">Export Theme</button>
+                        </div>
+                        
+                        <div class="setting-item">
+                            <div class="setting-info">
+                                <label class="setting-label">Import theme</label>
+                            </div>
+                            <div class="input-with-btn">
+                                <input type="file" id="import-theme-file" class="setting-control input" accept=".json">
+                                <button type="button" class="btn btn-secondary" id="import-theme">Import</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+    
+    <script src="ipc.js"></script>
+    <script type="module" src="settings.js"></script>
+</body>
+</html>

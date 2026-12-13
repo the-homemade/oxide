@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Bookmarks — Oxide</title>
+    <link rel="stylesheet" href="styles/main.css">
+    <link rel="stylesheet" id="theme-stylesheet" href="themes/autumn.css">
+</head>
+<body>
+    <div class="page-container">
+        <header class="page-header">
+            <h1>Bookmarks</h1>
+            <div class="page-header-actions">
+                <input type="search" id="bookmarks-search" class="search-input" placeholder="Search bookmarks..." aria-label="Search bookmarks">
+                <button id="add-bookmark" class="btn btn-primary">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <line x1="12" y1="5" x2="12" y2="19"></line>
+                        <line x1="5" y1="12" x2="19" y2="12"></line>
+                    </svg>
+                    Add Bookmark
+                </button>
+            </div>
+        </header>
+        
+        <main class="page-content">
+            <div class="bookmarks-layout">
+                <aside class="bookmarks-folders" aria-label="Bookmark folders">
+                    <div id="folders-tree" class="folders-tree"></div>
+                </aside>
+                <div class="bookmarks-main">
+                    <div id="bookmarks-grid" class="bookmarks-grid"></div>
+                </div>
+            </div>
+        </main>
+    </div>
+    
+    <script src="ipc.js"></script>
+    <script type="module" src="bookmarks.js"></script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+[package]
+name = "oxide-crypto"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+oxide-core = { path = "../oxide-core" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+chacha20poly1305 = { workspace = true }
+argon2 = { workspace = true, features = ["zeroize"] }
+x25519-dalek = { workspace = true }
+rand = { workspace = true, features = ["std"] }
+zeroize = { workspace = true }
+subtle = { workspace = true }
+bip39 = { workspace = true }
+base64 = { version = "0.22", features = ["std"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }

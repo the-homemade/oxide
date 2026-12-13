@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>New Tab — Oxide</title>
+    <link rel="stylesheet" href="styles/main.css">
+    <link rel="stylesheet" id="theme-stylesheet" href="themes/autumn.css">
+    <style>
+        .newtab-container {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            width: 100%;
+            padding: var(--space-8);
+            text-align: center;
+        }
+        
+        .newtab-wordmark {
+            font-family: var(--font-heading);
+            font-size: clamp(2.5rem, 8vw, 4rem);
+            font-weight: 700;
+            color: var(--text);
+            margin-bottom: var(--space-6);
+            letter-spacing: -0.02em;
+            background: linear-gradient(135deg, var(--text) 0%, var(--accent) 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+        }
+        
+        .newtab-search {
+            width: 100%;
+            max-width: 640px;
+            margin-bottom: var(--space-8);
+        }
+        
+        .newtab-search-form {
+            display: flex;
+            gap: var(--space-3);
+        }
+        
+        .newtab-search-wrapper {
+            flex: 1;
+            position: relative;
+        }
+        
+        .newtab-search-input {
+            width: 100%;
+            height: 56px;
+            padding: 0 var(--space-5) 0 56px;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-full);
+            color: var(--text);
+            font-family: var(--font-ui);
+            font-size: 1.125rem;
+            outline: none;
+            transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+        }
+        
+        .newtab-search-input:focus {
+            border-color: var(--accent);
+            box-shadow: 0 0 0 3px var(--accent-muted);
+        }
+        
+        .newtab-search-input::placeholder {
+            color: var(--text-dim);
+        }
+        
+        .newtab-search-icon {
+            position: absolute;
+            left: var(--space-4);
+            top: 50%;
+            transform: translateY(-50%);
+            color: var(--text-dim);
+            pointer-events: none;
+        }
+        
+        .newtab-search-btn {
+            width: 56px;
+            height: 56px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: var(--accent);
+            border: none;
+            border-radius: var(--radius-full);
+            color: var(--bg);
+            cursor: pointer;
+            transition: background var(--transition-fast), transform var(--transition-fast);
+            flex-shrink: 0;
+        }
+        
+        .newtab-search-btn:hover {
+            background: var(--accent-hover);
+            transform: scale(1.02);
+        }
+        
+        .newtab-search-btn:active {
+            transform: scale(0.98);
+        }
+        
+        .newtab-shortcuts {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+            gap: var(--space-3);
+            width: 100%;
+            max-width: 800px;
+            margin-bottom: var(--space-8);
+        }
+        
+        .shortcut-tile {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: var(--space-2);
+            padding: var(--space-4);
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-lg);
+            text-decoration: none;
+            color: var(--text);
+            transition: background var(--transition-fast), border-color var(--transition-fast), transform var(--transition-fast);
+        }
+        
+        .shortcut-tile:hover {
+            background: var(--surface-hover);
+            border-color: var(--accent);
+            transform: translateY(-2px);
+            text-decoration: none;
+        }
+        
+        .shortcut-tile:active {
+            transform: translateY(0);
+        }
+        
+        .shortcut-icon {
+            width: 48px;
+            height: 48px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-md);
+            overflow: hidden;
+        }
+        
+        .shortcut-icon img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        
+        .shortcut-icon.fallback {
+            font-size: 1.5rem;
+            font-weight: 600;
+            color: var(--accent);
+            font-family: var(--font-heading);
+        }
+        
+        .shortcut-title {
+            font-size: 0.8125rem;
+            font-weight: 500;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 100%;
+        }
+        
+        .shortcut-pinned {
+            position: absolute;
+            top: var(--space-2);
+            right: var(--space-2);
+            width: 16px;
+            height: 16px;
+            color: var(--accent);
+        }
+        
+        .newtab-widgets {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: var(--space-4);
+            width: 100%;
+            max-width: 800px;
+        }
+        
+        .widget {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-lg);
+            padding: var(--space-4);
+            min-width: 200px;
+            flex: 1;
+        }
+        
+        .widget-title {
+            font-size: 0.875rem;
+            font-weight: 600;
+            color: var(--text-muted);
+            margin-bottom: var(--space-3);
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+        
+        .widget-clock {
+            font-family: var(--font-mono);
+            font-size: 3rem;
+            font-weight: 300;
+            color: var(--text);
+            text-align: center;
+        }
+        
+        .widget-date {
+            font-size: 0.875rem;
+            color: var(--text-dim);
+            text-align: center;
+            margin-top: var(--space-1);
+        }
+        
+        .widget-weather {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: var(--space-3);
+            text-align: center;
+        }
+        
+        .widget-weather-temp {
+            font-family: var(--font-heading);
+            font-size: 2.5rem;
+            font-weight: 600;
+            color: var(--text);
+        }
+        
+        .widget-weather-desc {
+            font-size: 0.875rem;
+            color: var(--text-muted);
+        }
+        
+        .widget-todo {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-2);
+        }
+        
+        .widget-todo-item {
+            display: flex;
+            align-items: center;
+            gap: var(--space-2);
+            font-size: 0.875rem;
+            color: var(--text);
+        }
+        
+        .widget-todo-checkbox {
+            width: 18px;
+            height: 18px;
+            border: 2px solid var(--border);
+            border-radius: var(--radius-sm);
+            appearance: none;
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: background var(--transition-fast), border-color var(--transition-fast);
+        }
+        
+        .widget-todo-checkbox:checked {
+            background: var(--accent);
+            border-color: var(--accent);
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%231E1510' stroke-width='3'%3E%3Cpolyline points='20 6 9 17 4 12'/%3E%3C/svg%3E");
+            background-position: center;
+            background-repeat: no-repeat;
+        }
+        
+        .widget-focus {
+            text-align: center;
+        }
+        
+        .widget-focus-timer {
+            font-family: var(--font-mono);
+            font-size: 2.5rem;
+            font-weight: 300;
+            color: var(--text);
+            margin-bottom: var(--space-3);
+        }
+        
+        .widget-focus-btn {
+            width: 100%;
+        }
+        
+        @media (max-width: 640px) {
+            .newtab-search-form {
+                flex-direction: column;
+            }
+            
+            .newtab-search-btn {
+                width: 100%;
+            }
+            
+            .newtab-shortcuts {
+                grid-template-columns: repeat(2, 1fr);
+            }
+            
+            .widget-clock {
+                font-size: 2rem;
+            }
+            
+            .widget-weather-temp {
+                font-size: 1.75rem;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="newtab-container">
+        <!-- Wordmark -->
+        <h1 class="newtab-wordmark">Oxide</h1>
+        
+        <!-- Search -->
+        <div class="newtab-search">
+            <form class="newtab-search-form" id="search-form" role="search">
+                <div class="newtab-search-wrapper">
+                    <svg class="newtab-search-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <circle cx="11" cy="11" r="8"></circle>
+                        <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                    </svg>
+                    <input 
+                        type="search" 
+                        class="newtab-search-input" 
+                        id="search-input"
+                        placeholder="Search or enter address"
+                        autocomplete="off"
+                        spellcheck="false"
+                        aria-label="Search"
+                    >
+                </div>
+                <button type="submit" class="newtab-search-btn" aria-label="Search">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <line x1="22" y1="2" x2="11" y2="13"></line>
+                        <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                    </svg>
+                </button>
+            </form>
+        </div>
+        
+        <!-- Shortcuts -->
+        <div class="newtab-shortcuts" id="shortcuts-grid" role="list" aria-label="Shortcuts">
+            <!-- Shortcuts inserted by JS -->
+        </div>
+        
+        <!-- Widgets -->
+        <div class="newtab-widgets" id="widgets-container" role="region" aria-label="Widgets">
+            <!-- Clock Widget -->
+            <div class="widget" role="region" aria-label="Clock">
+                <div class="widget-title">Time</div>
+                <div class="widget-clock" id="clock-time">00:00:00</div>
+                <div class="widget-date" id="clock-date">Loading...</div>
+            </div>
+            
+            <!-- Weather Widget -->
+            <div class="widget" role="region" aria-label="Weather">
+                <div class="widget-title">Weather</div>
+                <div class="widget-weather">
+                    <div>
+                        <div class="widget-weather-temp" id="weather-temp">--°</div>
+                        <div class="widget-weather-desc" id="weather-desc">Loading...</div>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- Focus Timer Widget -->
+            <div class="widget widget-focus" role="region" aria-label="Focus Timer">
+                <div class="widget-title">Focus Timer</div>
+                <div class="widget-focus-timer" id="focus-timer">25:00</div>
+                <button class="btn btn-primary widget-focus-btn" id="focus-start">Start Focus</button>
+            </div>
+        </div>
+    </div>
+    
+    <script src="ipc.js"></script>
+    <script type="module">
+        import { initializeNewTab } from './newtab.js';
+        
+        // Initialize when DOM is ready
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', initializeNewTab);
+        } else {
+            initializeNewTab();
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,37 @@
+/* Oxide Theme — Autumn (Default) */
+/* Warm autumn dark theme */
+
+:root {
+    /* Core Colors */
+    --bg: #1E1510;
+    --bg-elevated: #2A1D14;
+    --surface: #2A1D14;
+    --surface-hover: #34251A;
+    --surface-active: #3D2A1D;
+    --sidebar: #150E0A;
+    --sidebar-hover: #1D120D;
+    --border: #54402E;
+    --border-light: #6B5138;
+    --text: #F4E8D8;
+    --text-muted: #BFA98F;
+    --text-dim: #8B7355;
+    --accent: #EE8434;
+    --accent-hover: #F59B5A;
+    --accent-muted: #EE843420;
+    --danger: #EF4444;
+    --danger-hover: #F87171;
+    --danger-muted: #EF444420;
+    --success: #22C55E;
+    --success-hover: #4ADE80;
+    --success-muted: #22C55E20;
+    --warning: #F59E0B;
+    --warning-hover: #FBBF24;
+    --warning-muted: #F59E0B20;
+    --info: #3B82F6;
+    --info-hover: #60A5FA;
+    --info-muted: #3B82F620;
+    
+    /* Seasonal Effects */
+    --seasonal-leaf-color: #EE8434;
+    --seasonal-particle-opacity: 0.15;
+}
