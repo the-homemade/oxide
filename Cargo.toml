@@ -7,7 +7,7 @@ members = [
     # "oxide-ipc",  # Disabled: needs updates
     # "oxide-engine-wry",  # Disabled: Send/Sync issues with wry WebView on Windows
     # "oxide-engine-cef",  # Disabled: needs updates
-    "oxide-ai",
+    # "oxide-ai",  # Removed: will be reimplemented in Phase 2
     # "oxide-privacy",  # Disabled: needs updates
     # "oxide-extensions",  # Disabled: needs updates
     # "oxide-themes",  # Disabled: needs updates
@@ -35,7 +35,7 @@ oxide-webview = { path = "oxide-webview" }
 # oxide-ipc = { path = "oxide-ipc" }  # Disabled: needs updates
 # oxide-engine-wry = { path = "oxide-engine-wry" }  # Disabled: Send/Sync issues with wry WebView on Windows
 # oxide-engine-cef = { path = "oxide-engine-cef" }  # Disabled: needs updates
-oxide-ai = { path = "oxide-ai" }
+# oxide-ai = { path = "oxide-ai" }  # Removed: will be reimplemented in Phase 2
 # oxide-privacy = { path = "oxide-privacy" }  # Disabled: needs updates
 # oxide-extensions = { path = "oxide-extensions" }  # Disabled: needs updates
 # oxide-themes = { path = "oxide-themes" }  # Disabled: needs updates
