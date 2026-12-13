@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>New Tab — Oxide</title>
+    <link rel="icon" type="image/png" href="favicon.png">
     <link rel="stylesheet" href="styles/main.css">
     <link rel="stylesheet" id="theme-stylesheet" href="themes/autumn.css">
     <style>
@@ -29,6 +30,25 @@
             -webkit-background-clip: text;
             -webkit-text-fill-color: transparent;
             background-clip: text;
+        }
+
+        /* VCR OSD style brand mark for new tab */
+        .newtab-brand {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 96px;
+            height: 96px;
+            font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+            font-size: 48px;
+            font-weight: 700;
+            letter-spacing: -1px;
+            color: #00FF41;
+            text-shadow: 0 0 16px #00FF41, 0 0 32px #00FF41;
+            margin-bottom: var(--space-6);
+            user-select: none;
+            font-variant-ligatures: none;
+            font-feature-settings: "liga" 0, "calt" 0;
         }
         
         .newtab-search {
@@ -316,8 +336,8 @@
 </head>
 <body>
     <div class="newtab-container">
-        <!-- Wordmark -->
-        <h1 class="newtab-wordmark">Oxide</h1>
+        <!-- VCR OSD style brand mark -->
+        <div class="newtab-brand" aria-label="Oxide Browser">th</div>
         
         <!-- Search -->
         <div class="newtab-search">
