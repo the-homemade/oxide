@@ -5,8 +5,8 @@ edition = "2021"
 
 [dependencies]
 oxide-core = { path = "../oxide-core" }
-# oxide-ipc = { path = "../oxide-ipc" }  # Disabled: needs updates
-# oxide-engine-wry = { path = "../oxide-engine-wry" }  # Disabled: Send/Sync issues with wry WebView on Windows
+oxide-ipc = { path = "../oxide-ipc" }
+oxide-engine-wry = { path = "../oxide-engine-wry" }
 tao = { workspace = true }
 wry = { workspace = true }
 tokio = { workspace = true }

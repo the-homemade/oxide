@@ -2,13 +2,9 @@
 //! All browser operations go through this trait.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use crate::{OxideResult, types::*, ipc::*};
-
-/// Type alias for async trait methods (manual async trait implementation)
-pub type AsyncResult<T> = Pin<Box<dyn Future<Output = OxideResult<T>> + Send>>;
 
 /// Unique identifier for a navigation request
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -190,7 +186,7 @@ pub struct ContextMenuParams {
 pub struct DownloadId(pub u64);
 
 /// The Engine trait — all browser backends must implement this
-/// Manual async trait implementation (async_trait not available on Windows)
+#[async_trait]
 pub trait Engine: Send + Sync + 'static {
     /// Get engine metadata
     fn info(&self) -> EngineInfo;
@@ -199,96 +195,96 @@ pub trait Engine: Send + Sync + 'static {
     fn capabilities(&self) -> EngineCapabilities;
 
     /// Create a new browser window with the given configuration
-    fn create_window(&self, config: WindowConfig) -> AsyncResult<WindowId>;
+    async fn create_window(&self, config: WindowConfig) -> OxideResult<WindowId>;
 
     /// Create a new tab in the given window
-    fn create_tab(&self, window: WindowId, config: TabConfig) -> AsyncResult<TabId>;
+    async fn create_tab(&self, window: WindowId, config: TabConfig) -> OxideResult<TabId>;
 
     /// Close a tab
-    fn close_tab(&self, window: WindowId, tab_id: TabId) -> AsyncResult<()>;
+    async fn close_tab(&self, window: WindowId, tab_id: TabId) -> OxideResult<()>;
 
     /// Activate (focus) a tab
-    fn activate_tab(&self, window: WindowId, tab_id: TabId) -> AsyncResult<()>;
+    async fn activate_tab(&self, window: WindowId, tab_id: TabId) -> OxideResult<()>;
 
     /// Move a tab to a new position/group
-    fn move_tab(&self, window: WindowId, tab_id: TabId, index: usize, group_id: Option<TabGroupId>) -> AsyncResult<()>;
+    async fn move_tab(&self, window: WindowId, tab_id: TabId, index: usize, group_id: Option<TabGroupId>) -> OxideResult<()>;
 
     /// Pin/unpin a tab
-    fn set_tab_pinned(&self, window: WindowId, tab_id: TabId, pinned: bool) -> AsyncResult<()>;
+    async fn set_tab_pinned(&self, window: WindowId, tab_id: TabId, pinned: bool) -> OxideResult<()>;
 
     /// Discard (sleep) or restore a tab
-    fn set_tab_discarded(&self, window: WindowId, tab_id: TabId, discarded: bool) -> AsyncResult<()>;
+    async fn set_tab_discarded(&self, window: WindowId, tab_id: TabId, discarded: bool) -> OxideResult<()>;
 
     /// Mute/unmute a tab
-    fn set_tab_muted(&self, window: WindowId, tab_id: TabId, muted: bool) -> AsyncResult<()>;
+    async fn set_tab_muted(&self, window: WindowId, tab_id: TabId, muted: bool) -> OxideResult<()>;
 
     /// Navigate a tab to a URL
-    fn navigate(&self, window: WindowId, tab_id: TabId, url: String, navigation_type: NavigationType) -> AsyncResult<NavigationId>;
+    async fn navigate(&self, window: WindowId, tab_id: TabId, url: String, navigation_type: NavigationType) -> OxideResult<NavigationId>;
 
     /// Go back/forward in history
-    fn go_back(&self, window: WindowId, tab_id: TabId) -> AsyncResult<()>;
-    fn go_forward(&self, window: WindowId, tab_id: TabId) -> AsyncResult<()>;
-    fn reload(&self, window: WindowId, tab_id: TabId, bypass_cache: bool) -> AsyncResult<()>;
+    async fn go_back(&self, window: WindowId, tab_id: TabId) -> OxideResult<()>;
+    async fn go_forward(&self, window: WindowId, tab_id: TabId) -> OxideResult<()>;
+    async fn reload(&self, window: WindowId, tab_id: TabId, bypass_cache: bool) -> OxideResult<()>;
 
     /// Stop loading
-    fn stop_loading(&self, window: WindowId, tab_id: TabId) -> AsyncResult<()>;
+    async fn stop_loading(&self, window: WindowId, tab_id: TabId) -> OxideResult<()>;
 
     /// Inject JavaScript into a tab
-    fn execute_script(&self, window: WindowId, tab_id: TabId, script: String, world: ScriptWorld) -> AsyncResult<ScriptResult>;
+    async fn execute_script(&self, window: WindowId, tab_id: TabId, script: String, world: ScriptWorld) -> OxideResult<ScriptResult>;
 
     /// Evaluate JavaScript and get result as JSON
-    fn evaluate_script(&self, window: WindowId, tab_id: TabId, script: String, world: ScriptWorld) -> AsyncResult<serde_json::Value>;
+    async fn evaluate_script(&self, window: WindowId, tab_id: TabId, script: String, world: ScriptWorld) -> OxideResult<serde_json::Value>;
 
     /// Get page text content (for AI/readability)
-    fn get_page_text(&self, window: WindowId, tab_id: TabId) -> AsyncResult<String>;
+    async fn get_page_text(&self, window: WindowId, tab_id: TabId) -> OxideResult<String>;
 
     /// Get page HTML
-    fn get_page_html(&self, window: WindowId, tab_id: TabId) -> AsyncResult<String>;
+    async fn get_page_html(&self, window: WindowId, tab_id: TabId) -> OxideResult<String>;
 
     /// Take screenshot of a tab
-    fn screenshot(&self, window: WindowId, tab_id: TabId, format: ScreenshotFormat, area: Option<ScreenshotArea>) -> AsyncResult<Vec<u8>>;
+    async fn screenshot(&self, window: WindowId, tab_id: TabId, format: ScreenshotFormat, area: Option<ScreenshotArea>) -> OxideResult<Vec<u8>>;
 
     /// Print to PDF
-    fn print_to_pdf(&self, window: WindowId, tab_id: TabId, options: PrintOptions) -> AsyncResult<Vec<u8>>;
+    async fn print_to_pdf(&self, window: WindowId, tab_id: TabId, options: PrintOptions) -> OxideResult<Vec<u8>>;
 
     /// Create a tab group
-    fn create_tab_group(&self, window: WindowId, label: String, color: String, tab_ids: Vec<TabId>) -> AsyncResult<TabGroupId>;
+    async fn create_tab_group(&self, window: WindowId, label: String, color: String, tab_ids: Vec<TabId>) -> OxideResult<TabGroupId>;
 
     /// Update a tab group
-    fn update_tab_group(&self, window: WindowId, group_id: TabGroupId, changes: TabGroupChanges) -> AsyncResult<()>;
+    async fn update_tab_group(&self, window: WindowId, group_id: TabGroupId, changes: TabGroupChanges) -> OxideResult<()>;
 
     /// Close a tab group (tabs become ungrouped)
-    fn close_tab_group(&self, window: WindowId, group_id: TabGroupId) -> AsyncResult<()>;
+    async fn close_tab_group(&self, window: WindowId, group_id: TabGroupId) -> OxideResult<()>;
 
     /// Get all tabs in a window
-    fn get_tabs(&self, window: WindowId) -> AsyncResult<Vec<TabState>>;
+    async fn get_tabs(&self, window: WindowId) -> OxideResult<Vec<TabState>>;
 
     /// Get all tab groups in a window
-    fn get_tab_groups(&self, window: WindowId) -> AsyncResult<Vec<TabGroup>>;
+    async fn get_tab_groups(&self, window: WindowId) -> OxideResult<Vec<TabGroup>>;
 
     /// Get resource usage for a tab (if supported)
-    fn get_resource_usage(&self, window: WindowId, tab_id: TabId) -> AsyncResult<Option<ResourceUsage>>;
+    async fn get_resource_usage(&self, window: WindowId, tab_id: TabId) -> OxideResult<Option<ResourceUsage>>;
 
     /// Get all resource usage (if supported)
-    fn get_all_resource_usage(&self, window: WindowId) -> AsyncResult<HashMap<TabId, ResourceUsage>>;
+    async fn get_all_resource_usage(&self, window: WindowId) -> OxideResult<HashMap<TabId, ResourceUsage>>;
 
     /// Set up request interception (for ad blocking) — returns false if not supported
-    fn set_request_interceptor(&self, window: WindowId, enabled: bool, rules: Vec<RequestRule>) -> AsyncResult<bool>;
+    async fn set_request_interceptor(&self, window: WindowId, enabled: bool, rules: Vec<RequestRule>) -> OxideResult<bool>;
 
     /// Respond to a permission request
-    fn respond_permission(&self, window: WindowId, tab_id: TabId, callback_id: u64, allowed: bool) -> AsyncResult<()>;
+    async fn respond_permission(&self, window: WindowId, tab_id: TabId, callback_id: u64, allowed: bool) -> OxideResult<()>;
 
     /// Open DevTools for a tab
-    fn open_devtools(&self, window: WindowId, tab_id: TabId) -> AsyncResult<()>;
+    async fn open_devtools(&self, window: WindowId, tab_id: TabId) -> OxideResult<()>;
 
     /// Close DevTools for a tab
-    fn close_devtools(&self, window: WindowId, tab_id: TabId) -> AsyncResult<()>;
+    async fn close_devtools(&self, window: WindowId, tab_id: TabId) -> OxideResult<()>;
 
     /// Register a custom protocol handler
-    fn register_protocol(&self, scheme: String, handler: Box<dyn ProtocolHandler>) -> AsyncResult<()>;
+    async fn register_protocol(&self, scheme: String, handler: Box<dyn ProtocolHandler>) -> OxideResult<()>;
 
     /// Shutdown the engine
-    fn shutdown(&self) -> AsyncResult<()>;
+    async fn shutdown(&self) -> OxideResult<()>;
 }
 
 /// Opaque handle to a browser window (engine-internal)

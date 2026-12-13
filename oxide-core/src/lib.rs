@@ -14,7 +14,7 @@ pub use engine::{
     RequestRule, RequestAction, ResourceType, ConsoleLevel, PermissionType,
     TabState, TabGroup, TabGroupChanges, TabCloseReason, TabChanges,
     DownloadId, ContextMenuParams, ProtocolRequest, ProtocolResponse,
-    ProtocolHandler, WindowHandle, Workspace, AsyncResult,
+    ProtocolHandler, WindowHandle, Workspace,
 };
 pub use types::*;
 pub use config::*;

@@ -14,8 +14,7 @@ schemars = { workspace = true }
 toml = { workspace = true }
 dirs = { workspace = true }
 tracing = { workspace = true }
-# async-trait = "0.1"  # Disabled due to Windows proc-macro issues
-# Using manual async trait implementation instead
+async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 keyring = { workspace = true }
 global-hotkey = { workspace = true }

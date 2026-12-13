@@ -1,24 +1,24 @@
 //! Wry Tab implementation
 
 use oxide_core::{OxideError, OxideResult, TabId, TabConfig, TabState, ScriptWorld, ScriptResult, ScreenshotFormat, ScreenshotArea, PrintOptions, ResourceUsage, NavigationType};
-use wry::WebView;
+use crate::webview_registry::{WebViewHandle, with_webview, with_webview_mut};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 use ulid::Ulid;
 
-/// Wry tab wrapper
+/// Wry tab wrapper - uses WebViewHandle instead of WebView directly
 pub struct WryTab {
     id: TabId,
     config: TabConfig,
-    webview: WebView,
-    state: Arc<RwLock<TabState>>,
-    navigation_history: Arc<RwLock<Vec<String>>>,
-    history_index: Arc<RwLock<usize>>,
+    webview_handle: WebViewHandle,
+    state: Arc<tokio::sync::RwLock<TabState>>,
+    navigation_history: Arc<tokio::sync::RwLock<Vec<String>>>,
+    history_index: Arc<tokio::sync::RwLock<usize>>,
 }
 
 impl WryTab {
-    pub async fn new(id: TabId, config: TabConfig, webview: WebView) -> OxideResult<Self> {
+    pub async fn new(id: TabId, config: TabConfig, webview_handle: WebViewHandle) -> OxideResult<Self> {
         let initial_url = config.url.clone().unwrap_or_else(|| "oxide://newtab".to_string());
         
         let state = TabState {
@@ -44,10 +44,10 @@ impl WryTab {
         Ok(Self {
             id,
             config,
-            webview,
-            state: Arc::new(RwLock::new(state)),
-            navigation_history: Arc::new(RwLock::new(history)),
-            history_index: Arc::new(RwLock::new(0)),
+            webview_handle,
+            state: Arc::new(tokio::sync::RwLock::new(state)),
+            navigation_history: Arc::new(tokio::sync::RwLock::new(history)),
+            history_index: Arc::new(tokio::sync::RwLock::new(0)),
         })
     }
 
@@ -64,7 +64,10 @@ impl WryTab {
         // Perform navigation based on type
         match navigation_type {
             NavigationType::New => {
-                // webview.load_url(&url);
+                // Load URL in webview
+                let _ = crate::webview_registry::with_webview_mut(self.webview_handle, |webview| {
+                    webview.load_url(&url);
+                });
                 self.add_to_history(url).await;
             }
             NavigationType::Back => {
@@ -74,7 +77,9 @@ impl WryTab {
                 self.go_forward_internal().await?;
             }
             NavigationType::Reload | NavigationType::ReloadBypassCache => {
-                // webview.reload();
+                let _ = crate::webview_registry::with_webview_mut(self.webview_handle, |webview| {
+                    webview.reload();
+                });
             }
         }
         
@@ -98,7 +103,9 @@ impl WryTab {
         if *index > 0 {
             *index -= 1;
             let url = history[*index].clone();
-            // webview.load_url(&url);
+            let _ = crate::webview_registry::with_webview_mut(self.webview_handle, |webview| {
+                webview.load_url(&url);
+            });
         }
         Ok(())
     }
@@ -110,7 +117,9 @@ impl WryTab {
         if *index + 1 < history.len() {
             *index += 1;
             let url = history[*index].clone();
-            // webview.load_url(&url);
+            let _ = crate::webview_registry::with_webview_mut(self.webview_handle, |webview| {
+                webview.load_url(&url);
+            });
         }
         Ok(())
     }
@@ -124,36 +133,62 @@ impl WryTab {
     }
 
     pub async fn reload(&self, bypass_cache: bool) -> OxideResult<()> {
-        // if bypass_cache { webview.reload_bypass_cache(); } else { webview.reload(); }
+        let _ = crate::webview_registry::with_webview_mut(self.webview_handle, |webview| {
+            if bypass_cache {
+                // webview.reload_bypass_cache(); // Not available in wry
+                webview.reload();
+            } else {
+                webview.reload();
+            }
+        });
         Ok(())
     }
 
     pub async fn stop_loading(&self) -> OxideResult<()> {
-        // webview.stop_loading();
+        let _ = crate::webview_registry::with_webview_mut(self.webview_handle, |webview| {
+            webview.stop_loading();
+        });
         Ok(())
     }
 
-    pub async fn execute_script(&self, script: String, world: ScriptWorld) -> OxideResult<ScriptResult> {
-        // In wry, we'd use webview.evaluate_script()
-        // For now, return a placeholder
-        Ok(ScriptResult { value: None, exception: None })
+    pub async fn execute_script(&self, script: String, _world: ScriptWorld) -> OxideResult<ScriptResult> {
+        let result = crate::webview_registry::with_webview_mut(self.webview_handle, |webview| {
+            webview.evaluate_script(&script)
+        });
+        
+        match result {
+            Some(Ok(_)) => Ok(ScriptResult { value: Some(serde_json::json!(null)), exception: None }),
+            Some(Err(e)) => Ok(ScriptResult { value: None, exception: Some(e.to_string()) }),
+            None => Ok(ScriptResult { value: None, exception: Some("WebView not found".into()) }),
+        }
     }
 
-    pub async fn evaluate_script(&self, script: String, world: ScriptWorld) -> OxideResult<serde_json::Value> {
-        // webview.evaluate_script(&script) returns a Result<String, ...>
-        // We'd parse the JSON result
-        Ok(serde_json::json!(null))
+    pub async fn evaluate_script(&self, script: String, _world: ScriptWorld) -> OxideResult<serde_json::Value> {
+        let result = crate::webview_registry::with_webview_mut(self.webview_handle, |webview| {
+            // wry's evaluate_script takes a callback
+            // We'll use a blocking channel to get the result
+            let (tx, rx) = std::sync::mpsc::channel();
+            webview.evaluate_script(&format!("({})();", script), move |result| {
+                let _ = tx.send(result);
+            });
+            rx.recv().unwrap_or_else(|_| Err("Script evaluation failed".into()))
+        });
+        
+        match result {
+            Some(Ok(result)) => Ok(serde_json::json!(result)),
+            Some(Err(e)) => Err(OxideError::Script(e)),
+            None => Err(OxideError::Script("WebView not found".into())),
+        }
     }
 
     pub async fn get_page_text(&self) -> OxideResult<String> {
-        // Inject script to get text content
-        // webview.evaluate_script("document.body.innerText")
-        Ok("Page text content".into())
+        self.evaluate_script("document.body.innerText".into(), ScriptWorld::Main).await
+            .map(|v| v.as_str().unwrap_or("").to_string())
     }
 
     pub async fn get_page_html(&self) -> OxideResult<String> {
-        // webview.evaluate_script("document.documentElement.outerHTML")
-        Ok("<html><body>Page HTML</body></html>".into())
+        self.evaluate_script("document.documentElement.outerHTML".into(), ScriptWorld::Main).await
+            .map(|v| v.as_str().unwrap_or("").to_string())
     }
 
     pub async fn screenshot(&self, format: ScreenshotFormat, area: Option<ScreenshotArea>) -> OxideResult<Vec<u8>> {
@@ -195,16 +230,20 @@ impl WryTab {
     }
 
     pub async fn open_devtools(&self) -> OxideResult<()> {
-        // webview.open_devtools();
+        let _ = crate::webview_registry::with_webview_mut(self.webview_handle, |webview| {
+            webview.open_devtools();
+        });
         Ok(())
     }
 
     pub async fn close_devtools(&self) -> OxideResult<()> {
-        // webview.close_devtools();
+        let _ = crate::webview_registry::with_webview_mut(self.webview_handle, |webview| {
+            webview.close_devtools();
+        });
         Ok(())
     }
 
-    pub async fn respond_permission(&self, callback_id: u64, allowed: bool) -> OxideResult<()> {
+    pub async fn respond_permission(&self, _callback_id: u64, _allowed: bool) -> OxideResult<()> {
         // Handle permission response
         Ok(())
     }

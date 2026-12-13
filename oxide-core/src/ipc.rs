@@ -13,7 +13,7 @@ use crate::engine::{
 use crate::config::{
     SearchEngine, AgentPermissions, UserscriptConfig, MessengerAccount, LogLevel,
 };
-use crate::{OxideError, OxideResult, AsyncResult};
+use crate::{OxideError, OxideResult};
 
 /// IPC message envelope
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -504,10 +504,10 @@ impl IpcResponse {
 }
 
 /// IPC handler trait for the Rust side
-/// Manual async trait implementation (async_trait not available on Windows)
+#[async_trait::async_trait]
 pub trait IpcHandler: Send + Sync {
-    fn handle_command(&self, command: IpcCommand, correlation_id: String) -> crate::AsyncResult<IpcResponse>;
-    fn handle_event(&self, event: IpcEvent) -> crate::AsyncResult<()>;
+    async fn handle_command(&self, command: IpcCommand, correlation_id: String) -> OxideResult<IpcResponse>;
+    async fn handle_event(&self, event: IpcEvent) -> OxideResult<()>;
 }
 
 /// JavaScript-side IPC types (for webview)

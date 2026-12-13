@@ -2,7 +2,8 @@
 
 use oxide_core::{OxideError, OxideResult, WindowConfig, TabId, TabConfig, WindowHandle};
 use crate::tab::WryTab;
-use wry::{WebViewBuilder, WebView};
+use crate::webview_registry::WebViewHandle;
+use wry::WebViewBuilder;
 use tao::event_loop::EventLoop;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -14,7 +15,7 @@ use ulid::Ulid;
 pub struct WryWindow {
     id: WindowHandle,
     config: WindowConfig,
-    webview: Option<WebView>,
+    webview_handle: Option<WebViewHandle>,
     tabs: Arc<RwLock<HashMap<TabId, Arc<WryTab>>>>,
     active_tab: Option<TabId>,
 }
@@ -23,19 +24,19 @@ impl WryWindow {
     pub async fn new(id: WindowHandle, config: WindowConfig, event_loop: Option<EventLoop<()>>) -> OxideResult<Self> {
         info!("Creating wry window: {}", id.0);
         
-        // Create webview
-        let webview = Self::create_webview(&config, event_loop)?;
+        // Create webview and store in registry
+        let webview_handle = Self::create_webview(&config, event_loop)?;
         
         Ok(Self {
             id,
             config,
-            webview: Some(webview),
+            webview_handle: Some(webview_handle),
             tabs: Arc::new(RwLock::new(HashMap::new())),
             active_tab: None,
         })
     }
 
-    fn create_webview(config: &WindowConfig, event_loop: Option<EventLoop<()>>) -> OxideResult<WebView> {
+    fn create_webview(config: &WindowConfig, event_loop: Option<EventLoop<()>>) -> OxideResult<WebViewHandle> {
         let builder = WebViewBuilder::new()
             .with_title(&config.title)
             .with_inner_size(config.width, config.height)
@@ -57,11 +58,15 @@ impl WryWindow {
             builder.build()?
         };
         
-        Ok(webview)
+        // Store in registry and return handle
+        Ok(crate::webview_registry::store_webview(webview))
     }
 
     pub async fn create_tab(&self, tab_id: TabId, config: TabConfig) -> OxideResult<Arc<WryTab>> {
-        let tab = WryTab::new(tab_id, config, self.webview.as_ref().unwrap().clone()).await?;
+        let webview_handle = self.webview_handle
+            .ok_or_else(|| OxideError::Window("No webview handle".into()))?;
+        
+        let tab = WryTab::new(tab_id, config, webview_handle).await?;
         let tab_arc = Arc::new(tab);
         
         self.tabs.write().await.insert(tab_id, tab_arc.clone());
