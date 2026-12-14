@@ -4,7 +4,7 @@ members = [
     "oxide-core",
     "oxide-shell",
     "oxide-webview",
-    # "oxide-ipc",  # Disabled: needs updates
+    "oxide-ipc",
     # "oxide-engine-wry",  # Disabled: Send/Sync issues with wry WebView on Windows
     "oxide-engine-cef",
     # "oxide-ai",  # Removed: will be reimplemented in Phase 2
@@ -32,7 +32,7 @@ path = "src/main.rs"
 oxide-core = { path = "oxide-core" }
 # oxide-shell = { path = "oxide-shell" }
 oxide-webview = { path = "oxide-webview" }
-# oxide-ipc = { path = "oxide-ipc" }  # Disabled: needs updates
+# oxide-ipc = { path = "oxide-ipc" }
 # oxide-engine-wry = { path = "oxide-engine-wry" }  # Disabled: Send/Sync issues with wry WebView on Windows
 oxide-engine-cef = { path = "oxide-engine-cef" }
 # oxide-ai = { path = "oxide-ai" }  # Removed: will be reimplemented in Phase 2
