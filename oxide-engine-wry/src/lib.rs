@@ -5,10 +5,12 @@ pub mod window;
 pub mod tab;
 pub mod script;
 pub mod protocol;
+pub mod gui_thread;
 
 pub use engine::WryEngine;
 pub use window::WryWindow;
 pub use tab::WryTab;
+pub use gui_thread::{GuiHandle, GuiEvent, GuiCmd, WindowConfig};
 
 use oxide_core::{Engine, EngineInfo, EngineCapabilities, OxideResult};
 use std::sync::Arc;

@@ -1,78 +1,61 @@
-//! Wry Window implementation
+//! Wry Window implementation - GUI thread version
 
 use oxide_core::{OxideError, OxideResult, WindowConfig, TabId, TabConfig, WindowHandle};
 use crate::tab::WryTab;
-use crate::webview_registry::WebViewHandle;
-use wry::WebViewBuilder;
-use tao::event_loop::EventLoop;
+use crate::gui_thread::{GuiHandle, WindowConfig as GuiWindowConfig};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use std::collections::HashMap;
 use tracing::{info, debug};
 use ulid::Ulid;
 
-/// Wry window wrapper
+/// Wry window wrapper - stores GUI thread window ID
 pub struct WryWindow {
     id: WindowHandle,
     config: WindowConfig,
-    webview_handle: Option<WebViewHandle>,
+    gui_window_id: u64,
     tabs: Arc<RwLock<HashMap<TabId, Arc<WryTab>>>>,
     active_tab: Option<TabId>,
 }
 
 impl WryWindow {
-    pub async fn new(id: WindowHandle, config: WindowConfig, event_loop: Option<EventLoop<()>>) -> OxideResult<Self> {
-        info!("Creating wry window: {}", id.0);
+    pub async fn new(gui_handle: &GuiHandle, id: WindowHandle, config: WindowConfig) -> OxideResult<Self> {
+        let gui_config = GuiWindowConfig {
+            title: config.title.clone(),
+            width: config.width,
+            height: config.height,
+            x: config.x,
+            y: config.y,
+            maximized: config.maximized,
+            fullscreen: config.fullscreen,
+            decorations: config.decorations,
+            transparent: config.transparent,
+            always_on_top: config.always_on_top,
+        };
         
-        // Create webview and store in registry
-        let webview_handle = Self::create_webview(&config, event_loop)?;
+        let gui_window_id = gui_handle.create_window(gui_config)?;
         
         Ok(Self {
             id,
             config,
-            webview_handle: Some(webview_handle),
+            gui_window_id,
             tabs: Arc::new(RwLock::new(HashMap::new())),
             active_tab: None,
         })
     }
 
-    fn create_webview(config: &WindowConfig, event_loop: Option<EventLoop<()>>) -> OxideResult<WebViewHandle> {
-        let builder = WebViewBuilder::new()
-            .with_title(&config.title)
-            .with_inner_size(config.width, config.height)
-            .with_decorations(config.decorations)
-            .with_transparent(config.transparent)
-            .with_maximized(config.maximized)
-            .with_fullscreen(config.fullscreen)
-            .with_always_on_top(config.always_on_top);
+    pub async fn create_tab(&self, gui_handle: &GuiHandle, tab_id: TabId, config: TabConfig) -> OxideResult<Arc<WryTab>> {
+        let initial_url = config.url.clone().unwrap_or_else(|| "oxide://newtab".to_string());
         
-        // Set position if specified
-        if let (Some(x), Some(y)) = (config.x, config.y) {
-            builder.with_position(x, y);
-        }
+        let gui_webview_id = gui_handle.create_webview(self.gui_window_id, initial_url.clone())?;
         
-        // Build webview
-        let webview = if let Some(event_loop) = event_loop {
-            builder.build(&event_loop)?
-        } else {
-            builder.build()?
-        };
-        
-        // Store in registry and return handle
-        Ok(crate::webview_registry::store_webview(webview))
-    }
-
-    pub async fn create_tab(&self, tab_id: TabId, config: TabConfig) -> OxideResult<Arc<WryTab>> {
-        let webview_handle = self.webview_handle
-            .ok_or_else(|| OxideError::Window("No webview handle".into()))?;
-        
-        let tab = WryTab::new(tab_id, config, webview_handle).await?;
+        let tab = WryTab::new(tab_id, config, gui_webview_id).await?;
         let tab_arc = Arc::new(tab);
         
         self.tabs.write().await.insert(tab_id, tab_arc.clone());
         
         if self.active_tab.is_none() {
-            // Would activate this tab
+            self.active_tab = Some(tab_id);
         }
         
         Ok(tab_arc)
@@ -84,15 +67,18 @@ impl WryWindow {
     }
 
     pub async fn activate_tab(&self, tab_id: TabId) -> OxideResult<()> {
-        // In a real implementation, this would switch the webview's content
-        // For wry, we'd need to manage multiple webviews or use a single webview with navigation
-        self.active_tab = Some(tab_id);
+        if self.tabs.read().await.contains_key(&tab_id) {
+            self.active_tab = Some(tab_id);
+        }
         Ok(())
     }
 
+    pub async fn get_tab(&self, tab_id: TabId) -> Option<Arc<WryTab>> {
+        self.tabs.read().await.get(&tab_id).cloned()
+    }
+
     pub async fn close(&self) -> OxideResult<()> {
-        info!("Closing wry window: {}", self.id.0);
-        // Webview cleanup would happen here
+        info!("Closing window: {}", self.id.0);
         Ok(())
     }
 }

@@ -17,3 +17,4 @@ http = { workspace = true }
 async-trait = { workspace = true }
 ulid = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v7", "serde"] }
+rand = { workspace = true }

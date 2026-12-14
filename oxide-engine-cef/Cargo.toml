@@ -9,10 +9,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-
-# CEF dependencies would go here when implemented
-# cef = { version = "0.1", features = ["runtime"] }
-
-[features]
-default = []
-# cef = ["cef-sys"]  # Will be enabled when CEF dependencies are added
+cef = { version = "158", features = ["default"] }
+ulid = { workspace = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
