@@ -1,7 +1,7 @@
 //! Main application struct and event loop
 
 use oxide_core::{Config, Engine, EngineInfo, OxideError, OxideResult, WindowConfig, TabConfig, TabId, WindowId, NavigationId, TabBarPosition};
-use oxide_engine_wry::WryEngine;
+use oxide_engine_cef::CefEngine;
 use crate::window::WindowManager;
 use crate::ipc_handler::IpcHandler;
 use crate::hotkeys::HotkeyManager;
@@ -26,8 +26,8 @@ pub struct OxideApp {
 impl OxideApp {
     /// Create a new application instance
     pub async fn new(config: Config) -> OxideResult<Self> {
-        // Create the wry engine
-        let engine = Arc::new(WryEngine::new()?);
+        // Create the CEF engine
+        let engine = Arc::new(CefEngine::new()?);
         
         info!("Engine initialized: {}", engine.info().name);
         
@@ -65,7 +65,7 @@ impl OxideApp {
         info!("Starting event loop");
         
         // Create initial window if configured
-        if self.config.general.startup_behavior != oxide_core::types::StartupBehavior::NewTabPage 
+        if self.config.general.startup_behavior != oxide_core::config::StartupBehavior::NewTabPage 
             || self.config.general.restore_session {
             self.create_initial_window().await?;
         }
@@ -113,8 +113,8 @@ impl OxideApp {
 
     fn get_startup_url(&self) -> String {
         match self.config.general.startup_behavior {
-            oxide_core::types::StartupBehavior::Homepage => self.config.toolbar.home_url.clone(),
-            oxide_core::types::StartupBehavior::NewTabPage => "oxide://newtab".into(),
+            oxide_core::config::StartupBehavior::Homepage => self.config.toolbar.home_url.clone(),
+            oxide_core::config::StartupBehavior::NewTabPage => "oxide://newtab".into(),
             _ => "oxide://newtab".into(),
         }
     }

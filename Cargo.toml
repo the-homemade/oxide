@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "oxide-core",
-    # "oxide-shell",  # Disabled: needs updates
+    "oxide-shell",
     "oxide-webview",
     # "oxide-ipc",  # Disabled: needs updates
     # "oxide-engine-wry",  # Disabled: Send/Sync issues with wry WebView on Windows
@@ -30,7 +30,7 @@ path = "src/main.rs"
 
 [dependencies]
 oxide-core = { path = "oxide-core" }
-# oxide-shell = { path = "oxide-shell" }  # Disabled: needs updates
+# oxide-shell = { path = "oxide-shell" }
 oxide-webview = { path = "oxide-webview" }
 # oxide-ipc = { path = "oxide-ipc" }  # Disabled: needs updates
 # oxide-engine-wry = { path = "oxide-engine-wry" }  # Disabled: Send/Sync issues with wry WebView on Windows
