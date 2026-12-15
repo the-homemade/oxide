@@ -1,0 +1,1037 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>oxide browser — privacy-focused, ai-enhanced web browser</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=VT323&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #0d0c0a;
+      --bg-elevated: #141210;
+      --bg-card: #1a1612;
+      --fg: #f5ede3;
+      --fg-muted: #9a8a7a;
+      --fg-subtle: #6b5b4b;
+      --accent: #00ff41;
+      --accent-dim: #00cc33;
+      --accent-glow: rgba(0, 255, 65, 0.35);
+      --border: #2d251f;
+      --border-bright: #3a3028;
+      --card-shadow: 0 8px 32px rgba(0,0,0,0.4), 0 0 0 1px var(--border);
+      --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+      --font-mono: 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+      --font-vcr: 'VT323', monospace;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #faf8f5;
+        --bg-elevated: #ffffff;
+        --bg-card: #f5f0ea;
+        --fg: #1a1612;
+        --fg-muted: #6b5b4b;
+        --fg-subtle: #9a8a7a;
+        --accent: #00aa2e;
+        --accent-dim: #008824;
+        --accent-glow: rgba(0, 170, 46, 0.25);
+        --border: #e8e0d4;
+        --border-bright: #d4c4b0;
+        --card-shadow: 0 8px 32px rgba(0,0,0,0.08), 0 0 0 1px var(--border);
+      }
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.7;
+      min-height: 100vh;
+      font-size: 16px;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    /* background texture */
+    body::before {
+      content: '';
+      position: fixed;
+      inset: 0;
+      background-image:
+        radial-gradient(ellipse 80% 50% at 50% -20%, var(--accent-glow), transparent),
+        radial-gradient(circle at 20% 80%, rgba(255,170,0,0.03), transparent);
+      pointer-events: none;
+      z-index: -1;
+    }
+
+    /* noise overlay */
+    body::after {
+      content: '';
+      position: fixed;
+      inset: 0;
+      background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)'/%3E%3C/svg%3E");
+      opacity: 0.03;
+      pointer-events: none;
+      z-index: -1;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+      border-bottom: 1px solid transparent;
+      transition: border-color 0.2s ease, color 0.2s ease;
+    }
+
+    a:hover {
+      color: var(--accent-dim);
+      border-bottom-color: var(--accent);
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+      background: var(--bg-card);
+      padding: 0.15em 0.4em;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+    }
+
+    pre {
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      line-height: 1.6;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.25rem;
+      overflow-x: auto;
+      margin: 1.5rem 0;
+      position: relative;
+    }
+
+    pre::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 1px;
+      background: linear-gradient(90deg, transparent, var(--accent), transparent);
+    }
+
+    pre code {
+      background: transparent;
+      padding: 0;
+      border: none;
+      font-size: inherit;
+    }
+
+    h1, h2, h3, h4 {
+      font-weight: 600;
+      line-height: 1.3;
+      color: var(--fg);
+    }
+
+    h1 {
+      font-size: clamp(2.5rem, 5vw, 4rem);
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      margin-bottom: 1rem;
+    }
+
+    h2 {
+      font-size: clamp(1.75rem, 3vw, 2.25rem);
+      margin: 3rem 0 1.5rem;
+      padding-bottom: 0.5rem;
+      border-bottom: 1px solid var(--border);
+      position: relative;
+    }
+
+    h2::after {
+      content: '';
+      position: absolute;
+      bottom: -1px;
+      left: 0;
+      width: 60px;
+      height: 2px;
+      background: var(--accent);
+      border-radius: 2px;
+    }
+
+    h3 {
+      font-size: 1.25rem;
+      margin: 2rem 0 1rem;
+    }
+
+    p {
+      margin: 1rem 0;
+      color: var(--fg-muted);
+    }
+
+    ul, ol {
+      margin: 1rem 0;
+      padding-left: 1.5rem;
+    }
+
+    li {
+      margin: 0.5rem 0;
+      color: var(--fg-muted);
+    }
+
+    li strong {
+      color: var(--fg);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 1.5rem 0;
+      font-size: 0.9rem;
+    }
+
+    th, td {
+      padding: 0.75rem 1rem;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      font-weight: 600;
+      color: var(--fg);
+      background: var(--bg-elevated);
+    }
+
+    tr:hover td {
+      background: var(--bg-card);
+    }
+
+    .container {
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 4rem 2rem;
+    }
+
+    .header {
+      text-align: center;
+      margin-bottom: 4rem;
+      padding-bottom: 3rem;
+      border-bottom: 1px solid var(--border);
+      position: relative;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.75rem;
+      margin-bottom: 1.5rem;
+    }
+
+    .brand-mark {
+      font-family: var(--font-vcr);
+      font-size: 2.5rem;
+      font-weight: 400;
+      color: var(--accent);
+      text-shadow: 0 0 20px var(--accent-glow), 0 0 40px var(--accent-glow);
+      letter-spacing: -0.02em;
+      animation: pulse 3s ease-in-out infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { text-shadow: 0 0 20px var(--accent-glow), 0 0 40px var(--accent-glow); }
+      50% { text-shadow: 0 0 30px var(--accent-glow), 0 0 60px var(--accent-glow); }
+    }
+
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 0.75rem;
+      margin: 1.5rem 0;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.5rem 1rem;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 9999px;
+      font-size: 0.8rem;
+      font-weight: 500;
+      color: var(--fg-muted);
+      transition: all 0.2s ease;
+    }
+
+    .badge:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+      transform: translateY(-2px);
+      box-shadow: 0 4px 16px var(--accent-glow);
+    }
+
+    .badge.accent {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: rgba(0, 255, 65, 0.05);
+    }
+
+    .tagline {
+      font-size: 1.25rem;
+      color: var(--fg-muted);
+      max-width: 600px;
+      margin: 1.5rem auto 0;
+      font-weight: 300;
+    }
+
+    .section {
+      margin-bottom: 3rem;
+    }
+
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1.5rem;
+      margin: 2rem 0;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.5rem;
+      transition: all 0.3s ease;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .card::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, var(--accent), transparent);
+      opacity: 0;
+      transition: opacity 0.3s ease;
+    }
+
+    .card:hover {
+      border-color: var(--border-bright);
+      transform: translateY(-4px);
+      box-shadow: var(--card-shadow);
+    }
+
+    .card:hover::before {
+      opacity: 1;
+    }
+
+    .card h3 {
+      margin-top: 0;
+      font-size: 1.1rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .card-icon {
+      font-size: 1.5rem;
+      line-height: 1;
+    }
+
+    .phase-header {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+      padding-bottom: 1rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .phase-number {
+      font-family: var(--font-mono);
+      font-size: 3rem;
+      font-weight: 600;
+      color: var(--accent);
+      opacity: 0.3;
+      line-height: 1;
+    }
+
+    .phase-title {
+      flex: 1;
+    }
+
+    .phase-title h2 {
+      margin: 0;
+      border: none;
+      font-size: 1.75rem;
+    }
+
+    .phase-title h2::after {
+      display: none;
+    }
+
+    .phase-status {
+      padding: 0.25rem 0.75rem;
+      border-radius: 9999px;
+      font-size: 0.7rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .status-done {
+      background: rgba(0, 204, 102, 0.15);
+      color: #00cc66;
+      border: 1px solid rgba(0, 204, 102, 0.3);
+    }
+
+    .status-progress {
+      background: rgba(255, 170, 0, 0.15);
+      color: #ffaa00;
+      border: 1px solid rgba(255, 170, 0, 0.3);
+    }
+
+    .status-planned {
+      background: rgba(154, 138, 122, 0.15);
+      color: var(--fg-muted);
+      border: 1px solid var(--border);
+    }
+
+    .arch-tree {
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.5rem;
+      overflow-x: auto;
+      line-height: 1.8;
+      white-space: pre;
+      color: var(--fg-muted);
+    }
+
+    .arch-tree span.key {
+      color: var(--accent);
+    }
+
+    .arch-tree span.comment {
+      color: var(--fg-subtle);
+    }
+
+    .cmd-block {
+      position: relative;
+    }
+
+    .cmd-block pre {
+      border-radius: 8px 8px 0 0;
+      border-bottom: none;
+      margin-bottom: 0;
+    }
+
+    .cmd-output {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-top: none;
+      border-radius: 0 0 8px 8px;
+      padding: 1rem 1.25rem;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: var(--fg-subtle);
+      margin-bottom: 1.5rem;
+    }
+
+    .cmd-output .prompt {
+      color: var(--accent);
+    }
+
+    .footer {
+      text-align: center;
+      padding: 3rem 0;
+      border-top: 1px solid var(--border);
+      margin-top: 2rem;
+      color: var(--fg-subtle);
+      font-size: 0.9rem;
+    }
+
+    .footer .brand-mark {
+      font-size: 1.5rem;
+      animation: none;
+      text-shadow: 0 0 12px var(--accent-glow);
+    }
+
+    .toc {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.5rem;
+      margin: 2rem 0;
+      position: sticky;
+      top: 2rem;
+    }
+
+    .toc h3 {
+      margin: 0 0 1rem;
+      font-size: 1rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--fg-subtle);
+    }
+
+    .toc ul {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+      columns: 2;
+      column-gap: 2rem;
+    }
+
+    .toc li {
+      margin: 0.35rem 0;
+    }
+
+    .toc a {
+      color: var(--fg-muted);
+      border-bottom: none;
+      font-size: 0.9rem;
+      transition: color 0.2s ease;
+    }
+
+    .toc a:hover {
+      color: var(--accent);
+    }
+
+    @media (max-width: 768px) {
+      .container {
+        padding: 2rem 1rem;
+      }
+
+      .toc ul {
+        columns: 1;
+      }
+
+      .brand-mark {
+        font-size: 2rem;
+      }
+    }
+
+    /* scrollbar */
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+
+    ::-webkit-scrollbar-track {
+      background: var(--bg);
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background: var(--border-bright);
+      border-radius: 4px;
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+      background: var(--accent);
+    }
+
+    /* selection */
+    ::selection {
+      background: var(--accent-glow);
+      color: var(--fg);
+    }
+
+    /* focus */
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="brand">
+        <span class="brand-mark">th</span>
+        <span style="font-family: var(--font-vcr); font-size: 1.5rem; color: var(--fg-muted); letter-spacing: 0.1em;">oxide</span>
+      </div>
+      <p class="tagline">a privacy-focused, ai-enhanced web browser built with rust, cef/webview2, and a modern webview ui</p>
+      <div class="badges">
+        <span class="badge accent">rust 1.75+</span>
+        <span class="badge">mit/apache-2.0</span>
+        <span class="badge">build passing</span>
+        <span class="badge">phase 1 complete</span>
+        <span class="badge">phase 3 in progress</span>
+      </div>
+    </header>
+
+    <nav class="toc">
+      <h3>table of contents</h3>
+      <ul>
+        <li><a href="#features">features</a></li>
+        <li><a href="#architecture">architecture</a></li>
+        <li><a href="#quick-start">quick start</a></li>
+        <li><a href="#theming">theming (css variables)</a></li>
+        <li><a href="#keyboard-shortcuts">keyboard shortcuts</a></li>
+        <li><a href="#development">development</a></li>
+        <li><a href="#testing">testing</a></li>
+        <li><a href="#release">release</a></li>
+        <li><a href="#contributing">contributing</a></li>
+        <li><a href="#license">license</a></li>
+      </ul>
+    </nav>
+
+    <section id="features" class="section">
+      <div class="phase-header">
+        <span class="phase-number">01</span>
+        <div class="phase-title">
+          <h2>features</h2>
+        </div>
+        <span class="phase-status status-done">complete</span>
+      </div>
+
+      <h3>phase 1 — core browser</h3>
+      <div class="card-grid">
+        <div class="card">
+          <h3><span class="card-icon">🗂</span> multi-tab browsing</h3>
+          <p>drag-to-reorder, pinning, muting, tab groups, discard</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">🔍</span> address bar</h3>
+          <p>search suggestions, bookmarks, site info, autocomplete</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">📋</span> sidebar</h3>
+          <p>workspaces, messengers, music, reading list, history, downloads, extensions</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">⚡</span> command bar</h3>
+          <p>ctrl+k for rapid actions, fuzzy search, commands</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">🤖</span> ai assistant (phase 2)</h3>
+          <p>page summarization, explanation, translation, chat</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">🎯</span> new tab page</h3>
+          <p>quick links, recent history, search, customizable</p>
+        </div>
+      </div>
+
+      <h3>phase 2 — branding</h3>
+      <div class="card-grid">
+        <div class="card">
+          <h3><span class="card-icon">📺</span> vcr osd mark</h3>
+          <p>"th" in phosphor green (#00ff41) with glow effect</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">🍂</span> autumn dark theme</h3>
+          <p>css custom properties, warm palette, system fonts</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">🔤</span> font stack</h3>
+          <p>inter + jetbrains mono + vcr osd mono fallbacks</p>
+        </div>
+      </div>
+
+      <h3>phase 3 — privacy & security <span style="font-weight:400;color:var(--fg-muted);font-size:0.9em;">(in progress)</span></h3>
+      <div class="card-grid">
+        <div class="card">
+          <h3><span class="card-icon">🛡</span> ad blocker</h3>
+          <p>easylist/easyprivacy request interception in cef</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">🔐</span> vault</h3>
+          <p>encrypted credential storage (passwords, cards, passkeys)</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">☁️</span> sync</h3>
+          <p>end-to-end encrypted cloud sync</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">🚨</span> panic lock</h3>
+          <p>emergency hotkey (clears session, locks vault)</p>
+        </div>
+      </div>
+
+      <h3>phase 4 — extras <span style="font-weight:400;color:var(--fg-muted);font-size:0.9em;">(planned)</span></h3>
+      <div class="card-grid">
+        <div class="card">
+          <h3><span class="card-icon">📦</span> extensions api</h3>
+          <p>manifest v3 compatible framework</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">🎨</span> theme engine</h3>
+          <p>marketplace with custom css variables</p>
+        </div>
+        <div class="card">
+          <h3><span class="card-icon">📱</span> mobile companion</h3>
+          <p>react native app for sync/remote control</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture" class="section">
+      <div class="phase-header">
+        <span class="phase-number">02</span>
+        <div class="phase-title">
+          <h2>architecture</h2>
+        </div>
+      </div>
+
+      <pre class="arch-tree"><span class="key">oxide/</span>
+├── <span class="key">oxide-core/</span>          <span class="comment"># core types, config, ipc protocol, engine trait</span>
+├── <span class="key">oxide-shell/</span>         <span class="comment"># window management (wry/tao), ipc handler, hotkeys</span>
+├── <span class="key">oxide-engine-cef/</span>    <span class="comment"># cef engine implementation (stub)</span>
+├── <span class="key">oxide-engine-wry/</span>    <span class="comment"># wry/webview2 engine (disabled: send/sync issues)</span>
+├── <span class="key">oxide-webview/</span>       <span class="comment"># browser ui (html/css/js — runs in webview)</span>
+├── <span class="key">oxide-ipc/</span>           <span class="comment"># ipc runtime (invoke, events, channels)</span>
+├── <span class="key">oxide-ai/</span>            <span class="comment"># ai integration (phase 2)</span>
+├── <span class="key">oxide-privacy/</span>       <span class="comment"># ad blocker, vault, sync, panic lock (phase 3)</span>
+├── <span class="key">oxide-extensions/</span>    <span class="comment"># extensions framework (phase 4)</span>
+├── <span class="key">oxide-themes/</span>        <span class="comment"># theme engine (phase 4)</span>
+└── <span class="key">oxide-crypto/</span>        <span class="comment"># cryptographic primitives</span></pre>
+
+      <h3>tech stack</h3>
+      <table>
+        <thead>
+          <tr><th>layer</th><th>technology</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>language</td><td>rust 2021 edition</td></tr>
+          <tr><td>async runtime</td><td>tokio</td></tr>
+          <tr><td>windowing</td><td>wry (webview2 on windows) + tao</td></tr>
+          <tr><td>web engine</td><td>cef (primary) / webview2 (fallback)</td></tr>
+          <tr><td>ui</td><td>html5 + css variables + vanilla js (es modules)</td></tr>
+          <tr><td>config</td><td>toml + serde</td></tr>
+          <tr><td>logging</td><td>tracing + tracing-subscriber</td></tr>
+          <tr><td>crypto</td><td>chacha20poly1305, argon2, x25519-dalek</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="quick-start" class="section">
+      <div class="phase-header">
+        <span class="phase-number">03</span>
+        <div class="phase-title">
+          <h2>quick start</h2>
+        </div>
+      </div>
+
+      <h3>prerequisites</h3>
+      <ul>
+        <li><strong>rust 1.75+</strong> (<code>rustup update</code>)</li>
+        <li><strong>windows 10/11</strong> (webview2 runtime required)</li>
+        <li><strong>visual studio build tools</strong> (for cef linking)</li>
+      </ul>
+
+      <h3>build &amp; run</h3>
+      <div class="cmd-block">
+        <pre><code># clone
+git clone https://github.com/your-org/oxide.git
+cd oxide
+
+# build (debug)
+cargo build --bin oxide
+
+# run
+cargo run --bin oxide
+
+# release build
+cargo build --release --bin oxide
+./target/release/oxide</code></pre>
+      </div>
+
+      <h3>configuration</h3>
+      <p>config file: <code>%appdata%\oxide\config.toml</code> (windows) / <code>~/.config/oxide/config.toml</code> (linux/macos)</p>
+      <pre><code># example config.toml
+[window]
+width = 1280
+height = 800
+tab_bar_position = "top"
+
+[theme]
+name = "autumn"
+custom_css = ""
+
+[privacy]
+adblock_enabled = true
+adblock_lists = ["easylist", "easyprivacy"]
+panic_lock_hotkey = "ctrl+shift+x"
+
+[sync]
+enabled = false
+endpoint = "https://sync.oxide-browser.org"</code></pre>
+    </section>
+
+    <section id="theming" class="section">
+      <div class="phase-header">
+        <span class="phase-number">04</span>
+        <div class="phase-title">
+          <h2>theming (css variables)</h2>
+        </div>
+      </div>
+
+      <p>oxide uses a <strong>css custom property</strong> theme system. the default <strong>autumn dark</strong> theme:</p>
+
+      <pre><code>/* themes/autumn.css */
+:root {
+  /* base */
+  --bg-primary: #1a1612;
+  --bg-secondary: #231d18;
+  --bg-tertiary: #2d251f;
+  --bg-hover: #3a3028;
+  --bg-active: #45382e;
+
+  /* text */
+  --fg-primary: #f5ede3;
+  --fg-secondary: #d4c4b0;
+  --fg-muted: #9a8a7a;
+  --fg-inverse: #1a1612;
+
+  /* accent (phosphor green) */
+  --accent-primary: #00ff41;
+  --accent-secondary: #00cc33;
+  --accent-muted: #004411;
+  --accent-glow: rgba(0, 255, 65, 0.4);
+
+  /* semantic */
+  --border-primary: #3a3028;
+  --border-focus: #00ff41;
+  --danger: #ff3333;
+  --warning: #ffaa00;
+  --success: #00cc66;
+  --info: #0099ff;
+
+  /* shadows &amp; effects */
+  --shadow-sm: 0 1px 2px rgba(0,0,0,0.3);
+  --shadow-md: 0 4px 12px rgba(0,0,0,0.4);
+  --shadow-lg: 0 8px 24px rgba(0,0,0,0.5);
+  --glow-accent: 0 0 12px var(--accent-glow);
+
+  /* typography */
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", Consolas, monospace;
+  --font-vcr: "VCR OSD Mono", "VT323", monospace;
+
+  /* spacing */
+  --space-xs: 2px;
+  --space-sm: 4px;
+  --space-md: 8px;
+  --space-lg: 12px;
+  --space-xl: 16px;
+  --space-2xl: 24px;
+
+  /* radius */
+  --radius-sm: 3px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-full: 9999px;
+
+  /* transitions */
+  --transition-fast: 80ms ease;
+  --transition-normal: 160ms ease;
+  --transition-slow: 240ms ease;
+
+  /* z-index */
+  --z-dropdown: 100;
+  --z-modal: 200;
+  --z-toast: 300;
+  --z-tooltip: 400;
+}
+
+/* brand mark — "th" in vcr osd */
+.brand-mark {
+  font-family: var(--font-vcr);
+  font-size: 1.125rem;
+  font-weight: 400;
+  color: var(--accent-primary);
+  text-shadow: var(--glow-accent);
+  letter-spacing: -0.02em;
+  user-select: none;
+}</code></pre>
+
+      <h3>adding a custom theme</h3>
+      <ol>
+        <li>create <code>themes/my-theme.css</code> with your <code>:root</code> overrides</li>
+        <li>add to <code>index.html</code>:
+          <pre><code>&lt;link rel="stylesheet" id="theme-stylesheet" href="themes/my-theme.css"&gt;</code></pre>
+        </li>
+        <li>switch via settings → appearance → theme</li>
+      </ol>
+    </section>
+
+    <section id="keyboard-shortcuts" class="section">
+      <div class="phase-header">
+        <span class="phase-number">05</span>
+        <div class="phase-title">
+          <h2>keyboard shortcuts</h2>
+        </div>
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>shortcut</th><th>action</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>ctrl+t</code></td><td>new tab</td></tr>
+          <tr><td><code>ctrl+w</code></td><td>close tab</td></tr>
+          <tr><td><code>ctrl+shift+t</code></td><td>reopen closed tab</td></tr>
+          <tr><td><code>ctrl+tab</code> / <code>ctrl+shift+tab</code></td><td>next / previous tab</td></tr>
+          <tr><td><code>ctrl+1-9</code></td><td>switch to tab 1-9</td></tr>
+          <tr><td><code>ctrl+l</code></td><td>focus address bar</td></tr>
+          <tr><td><code>ctrl+k</code></td><td>open command bar</td></tr>
+          <tr><td><code>ctrl+shift+b</code></td><td>toggle sidebar</td></tr>
+          <tr><td><code>ctrl+h</code></td><td>open history panel</td></tr>
+          <tr><td><code>ctrl+j</code></td><td>open downloads panel</td></tr>
+          <tr><td><code>ctrl+shift+x</code></td><td><strong>panic lock</strong> (phase 3)</td></tr>
+          <tr><td><code>f5</code> / <code>ctrl+r</code></td><td>reload</td></tr>
+          <tr><td><code>ctrl+shift+i</code></td><td>devtools</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="development" class="section">
+      <div class="phase-header">
+        <span class="phase-number">06</span>
+        <div class="phase-title">
+          <h2>development</h2>
+        </div>
+      </div>
+
+      <h3>project structure (key files)</h3>
+      <pre class="arch-tree"><span class="key">oxide-webview/</span>
+├── <span class="key">index.html</span>           <span class="comment"># main html structure</span>
+├── <span class="key">app.js</span>               <span class="comment"># app entry point, state, initialization</span>
+├── <span class="key">ipc.js</span>               <span class="comment"># ipc bridge (window.__oxide_invoke)</span>
+├── <span class="key">tabs.js</span>              <span class="comment"># tab strip management</span>
+├── <span class="key">navigation.js</span>        <span class="comment"># address bar, navigation</span>
+├── <span class="key">sidebar.js</span>           <span class="comment"># sidebar panels</span>
+├── <span class="key">themes.js</span>            <span class="comment"># theme switching</span>
+├── <span class="key">shortcuts.js</span>         <span class="comment"># keyboard shortcuts</span>
+├── <span class="key">styles/</span>
+│   ├── <span class="key">main.css</span>         <span class="comment"># core styles (css variables)</span>
+│   └── <span class="key">components.css</span>   <span class="comment"># component styles</span>
+└── <span class="key">themes/</span>
+    ├── <span class="key">autumn.css</span>       <span class="comment"># default warm dark theme</span>
+    └── ...</pre>
+
+      <h3>ipc protocol (webview ↔ rust)</h3>
+      <pre><code>// webview → rust (invoke)
+await window.oxide.invoke('TabCreate', { window_id, config });
+await window.oxide.invoke('Navigate', { window_id, tab_id, url: 'https://example.com' });
+
+// rust → webview (events)
+window.__oxide_on('TabCreated', (data) => { ... });
+window.__oxide_on('NavigationComplete', (data) => { ... });</code></pre>
+
+      <h3>adding a new ipc command</h3>
+      <ol>
+        <li><strong>define</strong> in <code>oxide-core/src/ipc.rs</code> → <code>IpcCommand</code> enum</li>
+        <li><strong>handle</strong> in <code>oxide-shell/src/ipc_handler.rs</code> → <code>handle_command</code></li>
+        <li><strong>expose</strong> in <code>oxide-webview/ipc.js</code> → <code>window.oxide.&lt;command&gt;</code></li>
+        <li><strong>call</strong> from ui: <code>await window.oxide.invoke('CommandName', { ... })</code></li>
+      </ol>
+    </section>
+
+    <section id="testing" class="section">
+      <div class="phase-header">
+        <span class="phase-number">07</span>
+        <div class="phase-title">
+          <h2>testing</h2>
+        </div>
+      </div>
+
+      <div class="cmd-block">
+        <pre><code># unit tests
+cargo test --workspace
+
+# integration tests (requires running browser)
+cargo test --test integration -- --nocapture
+
+# lint
+cargo clippy --workspace -- -D warnings
+
+# format
+cargo fmt --all --check</code></pre>
+    </section>
+
+    <section id="release" class="section">
+      <div class="phase-header">
+        <span class="phase-number">08</span>
+        <div class="phase-title">
+          <h2>release</h2>
+        </div>
+      </div>
+
+      <h3>windows (msi installer)</h3>
+      <pre><code>cargo install cargo-wix
+cargo wix --bin oxide</code></pre>
+
+      <h3>portable zip</h3>
+      <pre><code>cargo build --release --bin oxide
+# package target/release/oxide.exe with oxide-webview/ assets</code></pre>
+    </section>
+
+    <section id="contributing" class="section">
+      <div class="phase-header">
+        <span class="phase-number">09</span>
+        <div class="phase-title">
+          <h2>contributing</h2>
+        </div>
+      </div>
+
+      <ol>
+        <li>fork the repository</li>
+        <li>create a feature branch: <code>git checkout -b feature/amazing-feature</code></li>
+        <li>commit changes: <code>git commit -m 'feat: add amazing feature'</code></li>
+        <li>push: <code>git push origin feature/amazing-feature</code></li>
+        <li>open a pull request</li>
+      </ol>
+
+      <h3>commit convention (conventional commits)</h3>
+      <pre><code>feat:     new feature
+fix:      bug fix
+docs:     documentation only
+style:    formatting, missing semicolons, etc.
+refactor: code change that neither fixes a bug nor adds a feature
+perf:     performance improvement
+test:     adding missing tests
+chore:    maintenance tasks</code></pre>
+
+      <p>example: <code>git commit -m 'feat(privacy): implement ad blocker request interception'</code></p>
+    </section>
+
+    <section id="license" class="section">
+      <div class="phase-header">
+        <span class="phase-number">10</span>
+        <div class="phase-title">
+          <h2>license</h2>
+        </div>
+      </div>
+
+      <p>dual-licensed under <strong>mit or apache-2.0</strong> at your option.</p>
+      <p>see <a href="license-mit">license-mit</a> and <a href="license-apache">license-apache</a>.</p>
+    </section>
+
+    <footer class="footer">
+      <div class="brand">
+        <span class="brand-mark">th</span>
+      </div>
+      <p>built with rust</p>
+    </footer>
+  </div>
+</body>
+</html>
