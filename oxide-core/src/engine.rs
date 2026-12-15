@@ -271,6 +271,21 @@ pub trait Engine: Send + Sync + 'static {
     /// Set up request interception (for ad blocking) — returns false if not supported
     async fn set_request_interceptor(&self, window: WindowId, enabled: bool, rules: Vec<RequestRule>) -> OxideResult<bool>;
 
+    /// Get ad block statistics
+    async fn adblock_get_stats(&self, window: WindowId) -> OxideResult<AdBlockStats>;
+
+    /// Add domain to ad block allowlist
+    async fn adblock_add_allowlist(&self, window: WindowId, domain: String) -> OxideResult<()>;
+
+    /// Remove domain from ad block allowlist
+    async fn adblock_remove_allowlist(&self, window: WindowId, domain: String) -> OxideResult<()>;
+
+    /// Add custom ad block rule
+    async fn adblock_add_rule(&self, window: WindowId, rule: RequestRule) -> OxideResult<()>;
+
+    /// Remove ad block rule by ID
+    async fn adblock_remove_rule(&self, window: WindowId, rule_id: String) -> OxideResult<()>;
+
     /// Respond to a permission request
     async fn respond_permission(&self, window: WindowId, tab_id: TabId, callback_id: u64, allowed: bool) -> OxideResult<()>;
 

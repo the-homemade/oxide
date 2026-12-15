@@ -42,11 +42,11 @@ use oxide_core::{
     ScreenshotFormat, ScreenshotArea, PrintOptions, ResourceType,
     RequestRule, RequestAction, ProtocolHandler, ProtocolRequest, ProtocolResponse,
     NavigationType, ConsoleLevel, PermissionType, ContextMenuParams,
-    WindowId, DownloadId,
+    WindowId, DownloadId, AdBlockStats,
 };
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::{info, debug, warn, error};
 use ulid::Ulid;
@@ -54,6 +54,8 @@ use std::time::Duration;
 use rand::Rng;
 use serde_json;
 use tokio::sync::mpsc;
+use regex::Regex;
+use url::Url;
 
 /// CEF Engine implementation
 pub struct CefEngine {
@@ -70,6 +72,252 @@ pub struct CefEngine {
 struct RequestInterceptor {
     enabled: bool,
     rules: Vec<RequestRule>,
+    compiled_rules: Vec<CompiledRule>,
+    allowlist: HashSet<String>,
+    stats: AdBlockStats,
+}
+
+/// A compiled filter rule for efficient matching
+struct CompiledRule {
+    pattern: String,
+    regex: Regex,
+    action: RequestAction,
+    resource_types: Option<Vec<ResourceType>>,
+    domains: Option<Vec<String>>,
+    third_party: Option<bool>,
+    is_exception: bool,
+}
+
+/// Ad block filter list parser
+struct FilterListParser {
+    rules: Vec<CompiledRule>,
+}
+
+impl FilterListParser {
+    fn new() -> Self {
+        Self { rules: Vec::new() }
+    }
+
+    /// Parse EasyList/EasyPrivacy format filter lists
+    fn parse(&mut self, content: &str) {
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+                continue;
+            }
+            if let Some(rule) = self.parse_rule(line) {
+                self.rules.push(rule);
+            }
+        }
+    }
+
+    fn parse_rule(&self, line: &str) -> Option<CompiledRule> {
+        // Handle exception rules (@@)
+        let is_exception = line.starts_with("@@");
+        let rule_str = if is_exception { &line[2..] } else { line };
+
+        // Parse options (e.g., $domain=example.com,third-party,script)
+        let (pattern, options) = if let Some(idx) = rule_str.rfind('$') {
+            (&rule_str[..idx], &rule_str[idx+1..])
+        } else {
+            (rule_str, "")
+        };
+
+        let mut resource_types = None;
+        let mut domains = None;
+        let mut third_party = None;
+
+        for opt in options.split(',') {
+            let opt = opt.trim();
+            if opt.starts_with("domain=") {
+                let domain_list: Vec<String> = opt[7..].split('|').map(|s| s.to_string()).collect();
+                domains = Some(domain_list);
+            } else if opt == "third-party" {
+                third_party = Some(true);
+            } else if opt == "~third-party" {
+                third_party = Some(false);
+            } else {
+                // Resource type options
+                let rt = match opt {
+                    "script" => ResourceType::Script,
+                    "image" => ResourceType::Image,
+                    "stylesheet" => ResourceType::Stylesheet,
+                    "object" => ResourceType::Object,
+                    "subdocument" => ResourceType::SubFrame,
+                    "xmlhttprequest" => ResourceType::XmlHttpRequest,
+                    "fetch" => ResourceType::Other,
+                    "websocket" => ResourceType::WebSocket,
+                    "media" => ResourceType::Media,
+                    "font" => ResourceType::Font,
+                    "other" => ResourceType::Other,
+                    _ => continue,
+                };
+                resource_types.get_or_insert_with(Vec::new).push(rt);
+            }
+        }
+
+        // Convert filter pattern to regex
+        let regex_pattern = self.glob_to_regex(pattern);
+        let regex = Regex::new(&regex_pattern).ok()?;
+
+        Some(CompiledRule {
+            pattern: pattern.to_string(),
+            regex,
+            action: if is_exception { RequestAction::Allow } else { RequestAction::Block },
+            resource_types,
+            domains,
+            third_party,
+            is_exception,
+        })
+    }
+
+    /// Convert Adblock Plus filter syntax to regex
+    fn glob_to_regex(&self, pattern: &str) -> String {
+        let mut regex = String::with_capacity(pattern.len() * 2);
+        regex.push('^');
+
+        let mut chars = pattern.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '*' => regex.push_str(".*"),
+                '|' => {
+                    if regex.ends_with('^') {
+                        // Beginning anchor
+                        regex.push_str("^");
+                    } else if chars.peek() == Some(&'|') {
+                        chars.next();
+                        regex.push_str("$");
+                    } else {
+                        regex.push_str(r"\|");
+                    }
+                }
+                '^' => regex.push_str(r"([^a-zA-Z0-9_.%-]|$)"),
+                '.' => regex.push_str(r"\."),
+                '?' => regex.push_str(r"\?"),
+                '+' => regex.push_str(r"\+"),
+                '(' => regex.push_str(r"\("),
+                ')' => regex.push_str(r"\)"),
+                '[' => regex.push_str(r"\["),
+                ']' => regex.push_str(r"\]"),
+                '{' => regex.push_str(r"\{"),
+                '}' => regex.push_str(r"\}"),
+                c => regex.push(c),
+            }
+        }
+
+        regex.push('$');
+        regex
+    }
+
+    fn take_rules(&mut self) -> Vec<CompiledRule> {
+        std::mem::take(&mut self.rules)
+    }
+}
+
+impl RequestInterceptor {
+    fn new(rules: Vec<RequestRule>) -> Self {
+        let mut parser = FilterListParser::new();
+        
+        // Convert RequestRules to filter list format
+        for rule in &rules {
+            let is_exception = matches!(rule.action, RequestAction::Allow);
+            let filter_str = if is_exception { "@@" } else { "" };
+            let filter_str = format!("{}{}", filter_str, rule.pattern);
+            parser.parse(&filter_str);
+        }
+
+        Self {
+            enabled: true,
+            rules,
+            compiled_rules: parser.take_rules(),
+            allowlist: HashSet::new(),
+            stats: AdBlockStats::default(),
+        }
+    }
+
+    /// Check if a request should be blocked
+    fn should_block(&mut self, url: &str, resource_type: ResourceType, request_domain: &str, first_party_domain: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+
+        let is_third_party = request_domain != first_party_domain;
+
+        // Check allowlist first
+        if self.allowlist.contains(request_domain) {
+            return false;
+        }
+
+        // Parse URL for matching
+        let parsed_url = Url::parse(url).ok();
+
+        // Check compiled rules in order
+        for rule in &self.compiled_rules {
+            // Check resource type
+            if let Some(types) = &rule.resource_types {
+                if !types.contains(&resource_type) {
+                    continue;
+                }
+            }
+
+            // Check domains
+            if let Some(domains) = &rule.domains {
+                let mut matched = false;
+                for domain in domains {
+                    if domain.starts_with('~') {
+                        if request_domain == &domain[1..] {
+                            matched = false;
+                            break;
+                        }
+                    } else if request_domain.ends_with(domain) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    continue;
+                }
+            }
+
+            // Check third-party
+            if let Some(tp) = rule.third_party {
+                if tp != is_third_party {
+                    continue;
+                }
+            }
+
+            // Check URL pattern
+            if let Some(parsed) = &parsed_url {
+                if rule.regex.is_match(url) || rule.regex.is_match(parsed.as_str()) {
+                    if rule.is_exception {
+                        return false; // Exception rule allows
+                    }
+                    self.stats.total_blocked += 1;
+                    match resource_type {
+                        ResourceType::Script | ResourceType::XmlHttpRequest => self.stats.ads_blocked += 1,
+                        ResourceType::Image | ResourceType::Media => self.stats.trackers_blocked += 1,
+                        ResourceType::Font | ResourceType::Stylesheet => {},
+                        _ => self.stats.trackers_blocked += 1,
+                    }
+                    return true; // Block
+                }
+            }
+        }
+
+        false
+    }
+
+    fn add_allowlist(&mut self, domain: String) {
+        self.allowlist.insert(domain);
+    }
+
+    fn remove_allowlist(&mut self, domain: &str) {
+        self.allowlist.remove(domain);
+    }
+
+    fn get_stats(&self) -> AdBlockStats {
+        self.stats.clone()
+    }
 }
 
 /// CEF Window wrapper
@@ -691,13 +939,70 @@ impl Engine for CefEngine {
         let mut interceptor = self.request_interceptor.write().await;
         if enabled {
             let rule_count = rules.len();
-            *interceptor = Some(RequestInterceptor { enabled: true, rules });
+            *interceptor = Some(RequestInterceptor::new(rules));
             info!("Request interceptor enabled with {} rules", rule_count);
         } else {
             *interceptor = None;
             info!("Request interceptor disabled");
         }
         Ok(true)
+    }
+
+    async fn adblock_get_stats(&self, _window: WindowId) -> OxideResult<AdBlockStats> {
+        let interceptor = self.request_interceptor.read().await;
+        if let Some(ref interceptor) = *interceptor {
+            Ok(interceptor.get_stats())
+        } else {
+            Ok(AdBlockStats::default())
+        }
+    }
+
+    async fn adblock_add_allowlist(&self, _window: WindowId, domain: String) -> OxideResult<()> {
+        let mut interceptor = self.request_interceptor.write().await;
+        if let Some(ref mut interceptor) = *interceptor {
+            interceptor.add_allowlist(domain);
+        }
+        Ok(())
+    }
+
+    async fn adblock_remove_allowlist(&self, _window: WindowId, domain: String) -> OxideResult<()> {
+        let mut interceptor = self.request_interceptor.write().await;
+        if let Some(ref mut interceptor) = *interceptor {
+            interceptor.remove_allowlist(&domain);
+        }
+        Ok(())
+    }
+
+    async fn adblock_add_rule(&self, _window: WindowId, rule: RequestRule) -> OxideResult<()> {
+        let mut interceptor = self.request_interceptor.write().await;
+        if let Some(ref mut interceptor) = *interceptor {
+            interceptor.rules.push(rule.clone());
+            // Recompile rules
+            let mut parser = FilterListParser::new();
+            for r in &interceptor.rules {
+                let is_exception = matches!(r.action, RequestAction::Allow);
+                let filter_str = if is_exception { "@@" } else { "" };
+                parser.parse(&format!("{}{}", filter_str, r.pattern));
+            }
+            interceptor.compiled_rules = parser.take_rules();
+        }
+        Ok(())
+    }
+
+    async fn adblock_remove_rule(&self, _window: WindowId, rule_id: String) -> OxideResult<()> {
+        let mut interceptor = self.request_interceptor.write().await;
+        if let Some(ref mut interceptor) = *interceptor {
+            interceptor.rules.retain(|r| r.id.to_string() != rule_id);
+            // Recompile rules
+            let mut parser = FilterListParser::new();
+            for r in &interceptor.rules {
+                let is_exception = matches!(r.action, RequestAction::Allow);
+                let filter_str = if is_exception { "@@" } else { "" };
+                parser.parse(&format!("{}{}", filter_str, r.pattern));
+            }
+            interceptor.compiled_rules = parser.take_rules();
+        }
+        Ok(())
     }
 
     async fn respond_permission(&self, _window: WindowId, tab_id: TabId, callback_id: u64, allowed: bool) -> OxideResult<()> {

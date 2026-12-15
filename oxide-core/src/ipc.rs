@@ -153,14 +153,14 @@ pub enum IpcCommand {
     AgentGetStatus { request_id: String },
 
     // Privacy/Adblock
-    AdblockGetStats,
-    AdblockSetEnabled { enabled: bool },
-    AdblockAddRule { rule: RequestRule },
-    AdblockRemoveRule { rule_id: String },
-    AdblockUpdateRule { rule_id: String, changes: RequestRuleChanges },
-    AdblockGetRules,
-    AdblockAddAllowlist { domain: String },
-    AdblockRemoveAllowlist { domain: String },
+    AdblockGetStats { window_id: WindowId },
+    AdblockSetEnabled { window_id: WindowId, enabled: bool },
+    AdblockAddRule { window_id: WindowId, rule: RequestRule },
+    AdblockRemoveRule { window_id: WindowId, rule_id: String },
+    AdblockUpdateRule { window_id: WindowId, rule_id: String, changes: RequestRuleChanges },
+    AdblockGetRules { window_id: WindowId },
+    AdblockAddAllowlist { window_id: WindowId, domain: String },
+    AdblockRemoveAllowlist { window_id: WindowId, domain: String },
     AdblockElementPickerStart { window_id: WindowId, tab_id: TabId },
     AdblockElementPickerCancel { window_id: WindowId },
 

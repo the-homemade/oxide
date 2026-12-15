@@ -115,6 +115,12 @@ bip39 = "2.2"
 uuid = { version = "1.8", features = ["v4", "v7", "serde"] }
 ulid = "1.0"
 
+# Regex for ad blocking patterns
+regex = "1.10"
+
+# URL parsing
+url = "2.5"
+
 # CSS/HTML parsing for readability
 tl = "0.7"
 selectors = "0.25"

@@ -247,6 +247,30 @@ impl IpcHandler {
                 tracing::info!("SetZoomFactor requested: window={}, tab={}, zoom={}", wid, tab_id, zoom_factor);
                 Ok(serde_json::json!({ "zoom_factor": zoom_factor }))
             }
+            AdblockGetStats { window_id: wid } => {
+                let stats = engine.adblock_get_stats(wid).await?;
+                Ok(serde_json::to_value(stats)?)
+            }
+            AdblockSetEnabled { window_id: wid, enabled } => {
+                let _ = engine.set_request_interceptor(wid, enabled, vec![]).await?;
+                Ok(serde_json::json!({ "enabled": enabled }))
+            }
+            AdblockAddRule { window_id: wid, rule } => {
+                engine.adblock_add_rule(wid, rule).await?;
+                Ok(serde_json::json!({}))
+            }
+            AdblockRemoveRule { window_id: wid, rule_id } => {
+                engine.adblock_remove_rule(wid, rule_id).await?;
+                Ok(serde_json::json!({}))
+            }
+            AdblockAddAllowlist { window_id: wid, domain } => {
+                engine.adblock_add_allowlist(wid, domain).await?;
+                Ok(serde_json::json!({}))
+            }
+            AdblockRemoveAllowlist { window_id: wid, domain } => {
+                engine.adblock_remove_allowlist(wid, domain).await?;
+                Ok(serde_json::json!({}))
+            }
             TabGroupCreate { window_id: wid, label, color, tab_ids } => {
                 let group_id = engine.create_tab_group(wid, label, color, tab_ids).await?;
                 Ok(serde_json::json!({ "group_id": group_id }))
@@ -341,6 +365,30 @@ impl IpcHandler {
                 // This is a placeholder - actual implementation would set WebView2 ZoomFactor
                 tracing::info!("SetZoomFactor requested: window={}, tab={}, zoom={}", wid, tab_id, zoom_factor);
                 Ok(serde_json::json!({ "zoom_factor": zoom_factor }))
+            }
+            AdblockGetStats { window_id: wid } => {
+                let stats = self.engine.adblock_get_stats(wid).await?;
+                Ok(serde_json::to_value(stats)?)
+            }
+            AdblockSetEnabled { window_id: wid, enabled } => {
+                let _ = self.engine.set_request_interceptor(wid, enabled, vec![]).await?;
+                Ok(serde_json::json!({ "enabled": enabled }))
+            }
+            AdblockAddRule { window_id: wid, rule } => {
+                self.engine.adblock_add_rule(wid, rule).await?;
+                Ok(serde_json::json!({}))
+            }
+            AdblockRemoveRule { window_id: wid, rule_id } => {
+                self.engine.adblock_remove_rule(wid, rule_id).await?;
+                Ok(serde_json::json!({}))
+            }
+            AdblockAddAllowlist { window_id: wid, domain } => {
+                self.engine.adblock_add_allowlist(wid, domain).await?;
+                Ok(serde_json::json!({}))
+            }
+            AdblockRemoveAllowlist { window_id: wid, domain } => {
+                self.engine.adblock_remove_allowlist(wid, domain).await?;
+                Ok(serde_json::json!({}))
             }
             TabGroupCreate { window_id: wid, label, color, tab_ids } => {
                 let group_id = self.engine.create_tab_group(wid, label, color, tab_ids).await?;

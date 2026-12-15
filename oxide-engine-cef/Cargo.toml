@@ -13,3 +13,5 @@ cef = { version = "158", features = ["default"] }
 ulid = { workspace = true }
 rand = { workspace = true }
 serde_json = { workspace = true }
+regex = { workspace = true }
+url = { workspace = true }
