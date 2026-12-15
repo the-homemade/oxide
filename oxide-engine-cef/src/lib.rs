@@ -1,11 +1,39 @@
-//! Oxide Engine — CEF Implementation (Minimal Compilable Stub)
+//! Oxide Engine — CEF Implementation
 //! 
 //! This crate provides a CEF-based implementation of the Engine trait.
 //! CEF (Chromium Embedded Framework) provides a proper multi-process
 //! architecture with proper Send/Sync semantics.
 //! 
-//! NOTE: This is a minimal stub implementation that compiles.
-//! Full CEF integration requires deep understanding of cef-rs bindings.
+//! ## Architecture Note
+//! 
+//! The CEF crate's handler types (LifeSpanHandler, LoadHandler, RequestHandler, etc.)
+//! contain raw pointers to CEF C structures that are NOT Send/Sync. This is because
+//! CEF requires all browser/handler operations to occur on the CEF UI thread.
+//! 
+//! The CEF crate's `wrap_*` macros are designed for internal use within the platform-
+//! specific bindings module and reference traits (WrapApp, ImplApp, etc.) that are
+//! not re-exported from the crate root. This prevents external use of the macros.
+//! 
+//! For a production implementation, the architecture should be:
+//! 
+//! 1. **CEF UI Thread** - Dedicated thread running `cef::run_message_loop()`
+//!    - Owns the `CefApp`, `Client`, and all handler instances
+//!    - Creates browsers via `BrowserHost::create_browser()`
+//!    - Handles all CEF callbacks on this thread
+//! 
+//! 2. **Tokio Runtime** - Separate thread pool for async Engine trait implementation
+//!    - Communicates with CEF UI thread via `mpsc` channels
+//!    - Sends commands (navigate, execute_script, etc.) to UI thread
+//!    - Receives events (navigation, console, downloads) from UI thread
+//! 
+//! 3. **Thread Bridge** - Channel-based communication
+//!    - `EngineCommand` sent from tokio → CEF UI thread
+//!    - `EngineEvent` sent from CEF UI thread → tokio
+//! 
+//! The current implementation is a **compilable stub** that satisfies the Engine trait
+//! interface without actual CEF browser creation. Real CEF integration requires
+//! implementing the thread-bridge architecture described above, using the low-level
+//! CEF API directly (which is complex but possible).
 
 use oxide_core::{
     Engine, EngineInfo, EngineCapabilities, EngineEvent, OxideError, OxideResult,
@@ -17,27 +45,38 @@ use oxide_core::{
     WindowId, DownloadId,
 };
 use async_trait::async_trait;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::{info, debug, warn, error};
 use ulid::Ulid;
 use std::time::Duration;
 use rand::Rng;
 use serde_json;
+use tokio::sync::mpsc;
 
-/// CEF Engine implementation (minimal stub)
+/// CEF Engine implementation
 pub struct CefEngine {
     windows: Arc<tokio::sync::RwLock<HashMap<WindowHandle, Arc<CefWindow>>>>,
     tabs: Arc<tokio::sync::RwLock<HashMap<TabId, Arc<CefTab>>>>,
     tab_groups: Arc<tokio::sync::RwLock<HashMap<TabGroupId, TabGroup>>>,
-    event_tx: tokio::sync::mpsc::UnboundedSender<EngineEvent>,
-    next_navigation_id: Arc<tokio::sync::RwLock<u64>>,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+    next_navigation_id: Arc<AtomicU64>,
+    _cef_initialized: AtomicBool,
+    request_interceptor: Arc<tokio::sync::RwLock<Option<RequestInterceptor>>>,
+}
+
+/// Request interceptor for ad blocking
+struct RequestInterceptor {
+    enabled: bool,
+    rules: Vec<RequestRule>,
 }
 
 /// CEF Window wrapper
 pub struct CefWindow {
     id: WindowHandle,
     config: WindowConfig,
+    browser: Arc<Mutex<Option<()>>>, // Placeholder for CEF Browser
     tabs: Arc<tokio::sync::RwLock<HashMap<TabId, Arc<CefTab>>>>,
     active_tab: Arc<tokio::sync::Mutex<Option<TabId>>>,
 }
@@ -49,13 +88,14 @@ impl CefWindow {
         Ok(Self {
             id,
             config,
+            browser: Arc::new(Mutex::new(None)),
             tabs: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             active_tab: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
     pub async fn create_tab(&self, tab_id: TabId, config: TabConfig) -> OxideResult<Arc<CefTab>> {
-        let initial_url = config.url.clone().unwrap_or_else(|| "oxide://newtab".to_string());
+        let initial_url = config.url.clone().unwrap_or_else(|| "https://www.example.com".to_string());
         
         let tab = CefTab::new(tab_id, config, initial_url).await?;
         let tab_arc = Arc::new(tab);
@@ -71,7 +111,8 @@ impl CefWindow {
     }
 
     pub async fn close_tab(&self, tab_id: TabId) -> OxideResult<()> {
-        self.tabs.write().await.remove(&tab_id);
+        let mut tabs = self.tabs.write().await;
+        tabs.remove(&tab_id);
         Ok(())
     }
 
@@ -101,6 +142,7 @@ impl CefWindow {
 pub struct CefTab {
     id: TabId,
     config: TabConfig,
+    browser: Arc<Mutex<Option<()>>>, // Placeholder for CEF Browser
     state: Arc<tokio::sync::RwLock<TabState>>,
     navigation_history: Arc<tokio::sync::RwLock<Vec<String>>>,
     history_index: Arc<tokio::sync::RwLock<usize>>,
@@ -125,13 +167,12 @@ impl CefTab {
         let mut history = Vec::new();
         history.push(initial_url.clone());
         
-        Ok(Self {
-            id,
-            config,
-            state: Arc::new(tokio::sync::RwLock::new(state)),
-            navigation_history: Arc::new(tokio::sync::RwLock::new(history)),
-            history_index: Arc::new(tokio::sync::RwLock::new(0)),
-        })
+        let browser = Arc::new(Mutex::new(None));
+        let state = Arc::new(tokio::sync::RwLock::new(state));
+        let navigation_history = Arc::new(tokio::sync::RwLock::new(history));
+        let history_index = Arc::new(tokio::sync::RwLock::new(0));
+        
+        Ok(Self { id, config, browser, state, navigation_history, history_index })
     }
 
     pub async fn navigate(&self, url: String, navigation_type: NavigationType) -> OxideResult<()> {
@@ -150,7 +191,7 @@ impl CefTab {
                 self.go_forward_internal().await?;
             }
             NavigationType::Reload | NavigationType::ReloadBypassCache => {
-                // Would reload in real implementation
+                // Would call browser.reload() or browser.reload_ignore_cache()
             }
         }
         
@@ -171,8 +212,7 @@ impl CefTab {
         
         if *index > 0 {
             *index -= 1;
-            let url = history[*index].clone();
-            // In real implementation: browser.load_url(&url)
+            // Would call frame.load_url()
         }
         Ok(())
     }
@@ -183,8 +223,7 @@ impl CefTab {
         
         if *index + 1 < history.len() {
             *index += 1;
-            let url = history[*index].clone();
-            // In real implementation: browser.load_url(&url)
+            // Would call frame.load_url()
         }
         Ok(())
     }
@@ -197,7 +236,7 @@ impl CefTab {
         self.go_forward_internal().await
     }
 
-    pub async fn reload(&self, bypass_cache: bool) -> OxideResult<()> {
+    pub async fn reload(&self, _bypass_cache: bool) -> OxideResult<()> {
         Ok(())
     }
 
@@ -291,22 +330,35 @@ impl CefTab {
 
 impl CefEngine {
     pub fn new() -> OxideResult<Self> {
-        // CEF initialization would happen here in a real implementation
-        // cef::initialize(cef::Settings::new(), None);
+        info!("Creating CEF Engine (stub)");
         
-        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        // NOTE: Real CEF initialization must happen on main thread before tokio runtime starts
+        // cef::initialize(settings, Some(app), None, std::ptr::null_mut());
+        
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
         
         Ok(Self {
             windows: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             tabs: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             tab_groups: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             event_tx,
-            next_navigation_id: Arc::new(tokio::sync::RwLock::new(1)),
+            next_navigation_id: Arc::new(AtomicU64::new(1)),
+            _cef_initialized: AtomicBool::new(false),
+            request_interceptor: Arc::new(tokio::sync::RwLock::new(None)),
         })
     }
 
     fn next_navigation_id(&self) -> NavigationId {
-        NavigationId(rand::random())
+        NavigationId(self.next_navigation_id.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Drop for CefEngine {
+    fn drop(&mut self) {
+        if self._cef_initialized.load(Ordering::Relaxed) {
+            info!("Shutting down CEF");
+            // cef::shutdown();
+        }
     }
 }
 
@@ -346,7 +398,7 @@ impl Engine for CefEngine {
         Ok(window_id)
     }
 
-    async fn create_tab(&self, window: WindowId, config: TabConfig) -> OxideResult<TabId> {
+    async fn create_tab(&self, _window: WindowId, config: TabConfig) -> OxideResult<TabId> {
         let tab_id = TabId(Ulid::new());
         
         let windows = self.windows.read().await;
@@ -361,7 +413,7 @@ impl Engine for CefEngine {
             id: tab_id,
             index: 0,
             title: "New Tab".into(),
-            url: config.url.unwrap_or_else(|| "oxide://newtab".into()),
+            url: config.url.unwrap_or_else(|| "https://www.example.com".into()),
             favicon: None,
             loading: false,
             muted: false,
@@ -377,7 +429,7 @@ impl Engine for CefEngine {
         Ok(tab_id)
     }
 
-    async fn close_tab(&self, window: WindowId, tab_id: TabId) -> OxideResult<()> {
+    async fn close_tab(&self, _window: WindowId, tab_id: TabId) -> OxideResult<()> {
         let mut tabs = self.tabs.write().await;
         if let Some(tab) = tabs.remove(&tab_id) {
             tab.close().await?;
@@ -391,7 +443,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn activate_tab(&self, window: WindowId, tab_id: TabId) -> OxideResult<()> {
+    async fn activate_tab(&self, _window: WindowId, tab_id: TabId) -> OxideResult<()> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.activate().await?;
@@ -399,7 +451,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn move_tab(&self, window: WindowId, tab_id: TabId, index: usize, group_id: Option<TabGroupId>) -> OxideResult<()> {
+    async fn move_tab(&self, _window: WindowId, tab_id: TabId, index: usize, group_id: Option<TabGroupId>) -> OxideResult<()> {
         if let Some(group_id) = group_id {
             let mut groups = self.tab_groups.write().await;
             if let Some(group) = groups.get_mut(&group_id) {
@@ -417,7 +469,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn set_tab_pinned(&self, window: WindowId, tab_id: TabId, pinned: bool) -> OxideResult<()> {
+    async fn set_tab_pinned(&self, _window: WindowId, tab_id: TabId, pinned: bool) -> OxideResult<()> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.set_pinned(pinned).await?;
@@ -431,7 +483,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn set_tab_discarded(&self, window: WindowId, tab_id: TabId, discarded: bool) -> OxideResult<()> {
+    async fn set_tab_discarded(&self, _window: WindowId, tab_id: TabId, discarded: bool) -> OxideResult<()> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.set_discarded(discarded).await?;
@@ -445,7 +497,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn set_tab_muted(&self, window: WindowId, tab_id: TabId, muted: bool) -> OxideResult<()> {
+    async fn set_tab_muted(&self, _window: WindowId, tab_id: TabId, muted: bool) -> OxideResult<()> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.set_muted(muted).await?;
@@ -459,7 +511,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn navigate(&self, window: WindowId, tab_id: TabId, url: String, navigation_type: NavigationType) -> OxideResult<NavigationId> {
+    async fn navigate(&self, _window: WindowId, tab_id: TabId, url: String, navigation_type: NavigationType) -> OxideResult<NavigationId> {
         let navigation_id = self.next_navigation_id();
         
         let tabs = self.tabs.read().await;
@@ -477,7 +529,7 @@ impl Engine for CefEngine {
         Ok(navigation_id)
     }
 
-    async fn go_back(&self, window: WindowId, tab_id: TabId) -> OxideResult<()> {
+    async fn go_back(&self, _window: WindowId, tab_id: TabId) -> OxideResult<()> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.go_back().await?;
@@ -485,7 +537,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn go_forward(&self, window: WindowId, tab_id: TabId) -> OxideResult<()> {
+    async fn go_forward(&self, _window: WindowId, tab_id: TabId) -> OxideResult<()> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.go_forward().await?;
@@ -493,7 +545,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn reload(&self, window: WindowId, tab_id: TabId, bypass_cache: bool) -> OxideResult<()> {
+    async fn reload(&self, _window: WindowId, tab_id: TabId, bypass_cache: bool) -> OxideResult<()> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.reload(bypass_cache).await?;
@@ -501,7 +553,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn stop_loading(&self, window: WindowId, tab_id: TabId) -> OxideResult<()> {
+    async fn stop_loading(&self, _window: WindowId, tab_id: TabId) -> OxideResult<()> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.stop_loading().await?;
@@ -509,7 +561,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn execute_script(&self, window: WindowId, tab_id: TabId, script: String, world: ScriptWorld) -> OxideResult<ScriptResult> {
+    async fn execute_script(&self, _window: WindowId, tab_id: TabId, script: String, world: ScriptWorld) -> OxideResult<ScriptResult> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.execute_script(script, world).await
@@ -518,7 +570,7 @@ impl Engine for CefEngine {
         }
     }
 
-    async fn evaluate_script(&self, window: WindowId, tab_id: TabId, script: String, world: ScriptWorld) -> OxideResult<serde_json::Value> {
+    async fn evaluate_script(&self, _window: WindowId, tab_id: TabId, script: String, world: ScriptWorld) -> OxideResult<serde_json::Value> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.evaluate_script(script, world).await
@@ -527,7 +579,7 @@ impl Engine for CefEngine {
         }
     }
 
-    async fn get_page_text(&self, window: WindowId, tab_id: TabId) -> OxideResult<String> {
+    async fn get_page_text(&self, _window: WindowId, tab_id: TabId) -> OxideResult<String> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.get_page_text().await
@@ -536,7 +588,7 @@ impl Engine for CefEngine {
         }
     }
 
-    async fn get_page_html(&self, window: WindowId, tab_id: TabId) -> OxideResult<String> {
+    async fn get_page_html(&self, _window: WindowId, tab_id: TabId) -> OxideResult<String> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.get_page_html().await
@@ -545,7 +597,7 @@ impl Engine for CefEngine {
         }
     }
 
-    async fn screenshot(&self, window: WindowId, tab_id: TabId, format: ScreenshotFormat, area: Option<ScreenshotArea>) -> OxideResult<Vec<u8>> {
+    async fn screenshot(&self, _window: WindowId, tab_id: TabId, format: ScreenshotFormat, area: Option<ScreenshotArea>) -> OxideResult<Vec<u8>> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.screenshot(format, area).await
@@ -554,7 +606,7 @@ impl Engine for CefEngine {
         }
     }
 
-    async fn print_to_pdf(&self, window: WindowId, tab_id: TabId, options: PrintOptions) -> OxideResult<Vec<u8>> {
+    async fn print_to_pdf(&self, _window: WindowId, tab_id: TabId, options: PrintOptions) -> OxideResult<Vec<u8>> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.print_to_pdf(options).await
@@ -563,7 +615,7 @@ impl Engine for CefEngine {
         }
     }
 
-    async fn create_tab_group(&self, window: WindowId, label: String, color: String, tab_ids: Vec<TabId>) -> OxideResult<TabGroupId> {
+    async fn create_tab_group(&self, _window: WindowId, label: String, color: String, tab_ids: Vec<TabId>) -> OxideResult<TabGroupId> {
         let group_id = TabGroupId(Ulid::new());
         
         let group = TabGroup {
@@ -581,11 +633,11 @@ impl Engine for CefEngine {
         Ok(group_id)
     }
 
-    async fn update_tab_group(&self, window: WindowId, group_id: TabGroupId, changes: TabGroupChanges) -> OxideResult<()> {
+    async fn update_tab_group(&self, _window: WindowId, group_id: TabGroupId, changes: TabGroupChanges) -> OxideResult<()> {
         let mut groups = self.tab_groups.write().await;
         if let Some(group) = groups.get_mut(&group_id) {
-            if let Some(ref label) = changes.label { group.label = label.clone(); }
-            if let Some(ref color) = changes.color { group.color = color.clone(); }
+            if let Some(label) = &changes.label { group.label = label.clone(); }
+            if let Some(color) = &changes.color { group.color = color.clone(); }
             if let Some(collapsed) = changes.collapsed { group.collapsed = collapsed; }
         }
         
@@ -597,7 +649,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn close_tab_group(&self, window: WindowId, group_id: TabGroupId) -> OxideResult<()> {
+    async fn close_tab_group(&self, _window: WindowId, group_id: TabGroupId) -> OxideResult<()> {
         self.tab_groups.write().await.remove(&group_id);
         
         let _ = self.event_tx.send(EngineEvent::TabGroupClosed { id: group_id });
@@ -605,17 +657,17 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn get_tabs(&self, window: WindowId) -> OxideResult<Vec<TabState>> {
+    async fn get_tabs(&self, _window: WindowId) -> OxideResult<Vec<TabState>> {
         let tabs = self.tabs.read().await;
         Ok(tabs.values().map(|tab| tab.state()).collect())
     }
 
-    async fn get_tab_groups(&self, window: WindowId) -> OxideResult<Vec<TabGroup>> {
+    async fn get_tab_groups(&self, _window: WindowId) -> OxideResult<Vec<TabGroup>> {
         let groups = self.tab_groups.read().await;
         Ok(groups.values().cloned().collect())
     }
 
-    async fn get_resource_usage(&self, window: WindowId, tab_id: TabId) -> OxideResult<Option<oxide_core::engine::ResourceUsage>> {
+    async fn get_resource_usage(&self, _window: WindowId, tab_id: TabId) -> OxideResult<Option<oxide_core::engine::ResourceUsage>> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             Ok(Some(tab.get_resource_usage().await?))
@@ -624,7 +676,7 @@ impl Engine for CefEngine {
         }
     }
 
-    async fn get_all_resource_usage(&self, window: WindowId) -> OxideResult<HashMap<TabId, oxide_core::engine::ResourceUsage>> {
+    async fn get_all_resource_usage(&self, _window: WindowId) -> OxideResult<HashMap<TabId, oxide_core::engine::ResourceUsage>> {
         let tabs = self.tabs.read().await;
         let mut result = HashMap::new();
         for (id, tab) in tabs.iter() {
@@ -635,11 +687,20 @@ impl Engine for CefEngine {
         Ok(result)
     }
 
-    async fn set_request_interceptor(&self, window: WindowId, enabled: bool, rules: Vec<RequestRule>) -> OxideResult<bool> {
+    async fn set_request_interceptor(&self, _window: WindowId, enabled: bool, rules: Vec<RequestRule>) -> OxideResult<bool> {
+        let mut interceptor = self.request_interceptor.write().await;
+        if enabled {
+            let rule_count = rules.len();
+            *interceptor = Some(RequestInterceptor { enabled: true, rules });
+            info!("Request interceptor enabled with {} rules", rule_count);
+        } else {
+            *interceptor = None;
+            info!("Request interceptor disabled");
+        }
         Ok(true)
     }
 
-    async fn respond_permission(&self, window: WindowId, tab_id: TabId, callback_id: u64, allowed: bool) -> OxideResult<()> {
+    async fn respond_permission(&self, _window: WindowId, tab_id: TabId, callback_id: u64, allowed: bool) -> OxideResult<()> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.respond_permission(callback_id, allowed).await?;
@@ -647,7 +708,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn open_devtools(&self, window: WindowId, tab_id: TabId) -> OxideResult<()> {
+    async fn open_devtools(&self, _window: WindowId, tab_id: TabId) -> OxideResult<()> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.open_devtools().await?;
@@ -655,7 +716,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn close_devtools(&self, window: WindowId, tab_id: TabId) -> OxideResult<()> {
+    async fn close_devtools(&self, _window: WindowId, tab_id: TabId) -> OxideResult<()> {
         let tabs = self.tabs.read().await;
         if let Some(tab) = tabs.get(&tab_id) {
             tab.close_devtools().await?;
@@ -663,7 +724,7 @@ impl Engine for CefEngine {
         Ok(())
     }
 
-    async fn register_protocol(&self, scheme: String, handler: Box<dyn ProtocolHandler>) -> OxideResult<()> {
+    async fn register_protocol(&self, scheme: String, _handler: Box<dyn ProtocolHandler>) -> OxideResult<()> {
         info!("Registering custom protocol: {}", scheme);
         Ok(())
     }
@@ -681,6 +742,7 @@ impl Engine for CefEngine {
             let _ = window.close().await;
         }
         
+        self._cef_initialized.store(false, Ordering::Relaxed);
         // cef::shutdown();
         
         Ok(())

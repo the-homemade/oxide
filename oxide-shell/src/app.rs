@@ -77,7 +77,7 @@ impl OxideApp {
             }
             
             // Check if all windows closed
-            if self.window_manager.window_count() == 0 {
+            if self.window_manager.get_window_count().await == 0 {
                 info!("All windows closed, shutting down");
                 break;
             }
@@ -122,30 +122,44 @@ impl OxideApp {
     /// Handle internal commands
     async fn handle_command(&mut self, command: AppCommand) -> OxideResult<()> {
         use AppCommand::*;
+        use oxide_core::ipc::IpcResponse;
         
         match command {
             CreateWindow { config, response_tx } => {
-                let window_id = self.create_window(config).await?;
-                let _ = response_tx.send(Ok(window_id));
+                let result = self.create_window(config).await
+                    .map(|id| IpcResponse::ok("".into(), serde_json::to_value(id).unwrap()).unwrap())
+                    .unwrap_or_else(|e: OxideError| IpcResponse::err("".into(), e.to_string()));
+                let _ = response_tx.send(result);
             }
             CloseWindow { window_id, response_tx } => {
-                let result = self.close_window(window_id).await;
+                let result = self.close_window(window_id).await
+                    .map(|_| IpcResponse::ok("".into(), serde_json::json!({})).unwrap())
+                    .unwrap_or_else(|e: OxideError| IpcResponse::err("".into(), e.to_string()));
                 let _ = response_tx.send(result);
             }
             CreateTab { window_id, config, response_tx } => {
-                let result = self.create_tab(window_id, config).await;
+                let result = self.create_tab(window_id, config).await
+                    .map(|id| IpcResponse::ok("".into(), serde_json::to_value(id).unwrap()).unwrap())
+                    .unwrap_or_else(|e: OxideError| IpcResponse::err("".into(), e.to_string()));
                 let _ = response_tx.send(result);
             }
             CloseTab { window_id, tab_id, response_tx } => {
-                let result = self.close_tab(window_id, tab_id).await;
+                let result = self.close_tab(window_id, tab_id).await
+                    .map(|_| IpcResponse::ok("".into(), serde_json::json!({})).unwrap())
+                    .unwrap_or_else(|e: OxideError| IpcResponse::err("".into(), e.to_string()));
                 let _ = response_tx.send(result);
             }
             Navigate { window_id, tab_id, url, response_tx } => {
-                let result = self.navigate(window_id, tab_id, url).await;
+                let result = self.navigate(window_id, tab_id, url).await
+                    .map(|id| IpcResponse::ok("".into(), serde_json::to_value(id).unwrap()).unwrap())
+                    .unwrap_or_else(|e: OxideError| IpcResponse::err("".into(), e.to_string()));
                 let _ = response_tx.send(result);
             }
             Shutdown { response_tx } => {
-                let _ = response_tx.send(Ok(()));
+                let result = Ok(())
+                    .map(|_| IpcResponse::ok("".into(), serde_json::json!({})).unwrap())
+                    .unwrap_or_else(|e: OxideError| IpcResponse::err("".into(), e.to_string()));
+                let _ = response_tx.send(result);
                 // Signal shutdown by closing all windows
                 let windows = self.window_manager.get_all_windows().await;
                 for window_id in windows {
@@ -153,11 +167,15 @@ impl OxideApp {
                 }
             }
             HandleIpcMessage { window_id, message, response_tx } => {
-                let result = self.ipc_handler.handle_message(window_id, message).await;
+                let result = self.ipc_handler.handle_message(window_id, message).await
+                    .map(|_| IpcResponse::ok("".into(), serde_json::json!({})).unwrap())
+                    .unwrap_or_else(|e: OxideError| IpcResponse::err("".into(), e.to_string()));
                 let _ = response_tx.send(result);
             }
             HotkeyTriggered { action, response_tx } => {
-                let result = self.handle_hotkey(action).await;
+                let result = self.handle_hotkey(action).await
+                    .map(|_| IpcResponse::ok("".into(), serde_json::json!({})).unwrap())
+                    .unwrap_or_else(|e: OxideError| IpcResponse::err("".into(), e.to_string()));
                 let _ = response_tx.send(result);
             }
         }
@@ -252,39 +270,39 @@ impl OxideApp {
 pub enum AppCommand {
     CreateWindow {
         config: WindowConfig,
-        response_tx: tokio::sync::oneshot::Sender<OxideResult<WindowId>>,
+        response_tx: tokio::sync::oneshot::Sender<oxide_core::ipc::IpcResponse>,
     },
     CloseWindow {
         window_id: WindowId,
-        response_tx: tokio::sync::oneshot::Sender<OxideResult<()>>,
+        response_tx: tokio::sync::oneshot::Sender<oxide_core::ipc::IpcResponse>,
     },
     CreateTab {
         window_id: WindowId,
         config: TabConfig,
-        response_tx: tokio::sync::oneshot::Sender<OxideResult<TabId>>,
+        response_tx: tokio::sync::oneshot::Sender<oxide_core::ipc::IpcResponse>,
     },
     CloseTab {
         window_id: WindowId,
         tab_id: TabId,
-        response_tx: tokio::sync::oneshot::Sender<OxideResult<()>>,
+        response_tx: tokio::sync::oneshot::Sender<oxide_core::ipc::IpcResponse>,
     },
     Navigate {
         window_id: WindowId,
         tab_id: TabId,
         url: String,
-        response_tx: tokio::sync::oneshot::Sender<OxideResult<NavigationId>>,
+        response_tx: tokio::sync::oneshot::Sender<oxide_core::ipc::IpcResponse>,
     },
     Shutdown {
-        response_tx: tokio::sync::oneshot::Sender<OxideResult<()>>,
+        response_tx: tokio::sync::oneshot::Sender<oxide_core::ipc::IpcResponse>,
     },
     HandleIpcMessage {
         window_id: WindowId,
         message: oxide_core::ipc::IpcMessage,
-        response_tx: tokio::sync::oneshot::Sender<OxideResult<()>>,
+        response_tx: tokio::sync::oneshot::Sender<oxide_core::ipc::IpcResponse>,
     },
     HotkeyTriggered {
         action: HotkeyAction,
-        response_tx: tokio::sync::oneshot::Sender<OxideResult<()>>,
+        response_tx: tokio::sync::oneshot::Sender<oxide_core::ipc::IpcResponse>,
     },
 }
 

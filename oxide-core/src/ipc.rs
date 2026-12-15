@@ -102,6 +102,9 @@ pub enum IpcCommand {
     // Settings
     ConfigGet { path: String },
     ConfigSet { path: String, value: serde_json::Value },
+    
+    // WebView2 zoom control (for DPI scaling)
+    SetZoomFactor { window_id: WindowId, tab_id: TabId, zoom_factor: f64 },
     ConfigGetAll,
     ConfigReset { path: String },
 

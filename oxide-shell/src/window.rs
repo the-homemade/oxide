@@ -1,11 +1,10 @@
 //! Window management
 
-use oxide_core::{Engine, OxideError, OxideResult, WindowConfig, TabId, WindowId, TabState, TabGroup, TabGroupId, ResourceUsage};
-use tokio::sync::{mpsc, RwLock};
+use oxide_core::{Engine, OxideError, OxideResult, WindowConfig, TabId, WindowId, TabState, TabGroup, TabGroupId};
+use tokio::sync::mpsc;
 use std::sync::Arc;
 use std::collections::HashMap;
-use tracing::{info, debug, warn};
-use crate::app::AppCommand;
+use tracing::info;
 
 /// Manages browser windows
 #[derive(Clone)]
@@ -36,7 +35,7 @@ impl WindowManager {
         info!("Creating window: {}", window_id);
         
         // Create the actual window via engine
-        let window_handle = engine.create_window(config.clone()).await?;
+        let _window_handle = engine.create_window(config.clone()).await?;
         
         let state = WindowState {
             id: window_id,

@@ -34,6 +34,9 @@ export const state = {
 export async function initializeApp() {
     console.log('[Oxide] Initializing browser UI...');
     
+    // Fix WebView2 DPI scaling - must run before UI initialization
+    fixWebViewDPI();
+    
     // Initialize IPC first
     await initializeIPC();
     
@@ -64,6 +67,78 @@ export async function initializeApp() {
     setupGlobalListeners();
     
     console.log('[Oxide] Browser UI initialized');
+}
+
+// Fix WebView2 DPI scaling blur - forces web content to render at native resolution
+function fixWebViewDPI() {
+    // Detect actual device pixel ratio
+    const dpr = window.devicePixelRatio || 1;
+    console.log('[Oxide] Device Pixel Ratio:', dpr);
+    
+    // Set CSS custom property for use in stylesheets
+    document.documentElement.style.setProperty('--device-pixel-ratio', dpr);
+    
+    // FORCE WebView2 content to render at native resolution
+    // The key fix: WebView2's ZoomFactor affects web content rendering
+    // When DPR != 1, we need to compensate with inverse zoom
+    if (window.chrome?.webview) {
+        // Set WebView2 zoom to compensate for DPI scaling
+        // ZoomFactor of 1/DPR makes web content render at native pixels
+        const zoomFactor = 1 / dpr;
+        console.log('[Oxide] Setting WebView2 zoom factor to:', zoomFactor);
+        
+        window.chrome.webview.postMessage({
+            type: 'command',
+            payload: {
+                cmd: 'set_zoom_factor',
+                data: { zoom_factor: zoomFactor },
+                correlation_id: '0'
+            }
+        });
+        
+        // Also set CSS zoom on the document as fallback
+        document.body.style.zoom = zoomFactor;
+        document.documentElement.style.zoom = zoomFactor;
+    }
+    
+    // Handle zoom changes
+    let lastZoom = dpr;
+    setInterval(() => {
+        const currentZoom = window.devicePixelRatio || 1;
+        if (Math.abs(currentZoom - lastZoom) > 0.01) {
+            lastZoom = currentZoom;
+            document.documentElement.style.setProperty('--device-pixel-ratio', currentZoom);
+            console.log('[Oxide] DPR changed:', currentZoom);
+            
+            // Update WebView2 zoom
+            if (window.chrome?.webview) {
+                const newZoomFactor = 1 / currentZoom;
+                window.chrome.webview.postMessage({
+                    type: 'command',
+                    payload: {
+                        cmd: 'set_zoom_factor',
+                        data: { zoom_factor: newZoomFactor },
+                        correlation_id: '0'
+                    }
+                });
+                document.body.style.zoom = newZoomFactor;
+                document.documentElement.style.zoom = newZoomFactor;
+            }
+        }
+    }, 1000);
+    
+    // Also apply transform scale as alternative method
+    // This can help when CSS zoom doesn't work
+    const applyTransformScale = () => {
+        const scale = 1 / dpr;
+        document.body.style.transformOrigin = '0 0';
+        document.body.style.transform = `scale(${scale})`;
+        document.body.style.width = `${100 * dpr}%`;
+        document.body.style.height = `${100 * dpr}%`;
+    };
+    
+    // Try transform approach if CSS zoom doesn't work
+    // applyTransformScale(); // Uncomment if needed
 }
 
 async function loadConfig() {

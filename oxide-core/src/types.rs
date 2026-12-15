@@ -211,7 +211,7 @@ pub struct Keybind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", content = "value")]
 pub enum KeybindAction {
     Command(String),  // Command palette command ID
     TabAction(TabAction),
@@ -222,7 +222,7 @@ pub enum KeybindAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum TabAction {
     New,
     Close,
@@ -233,11 +233,11 @@ pub enum TabAction {
     MoveLeft,
     MoveRight,
     MoveToWindow,
-    SelectByIndex(u8),  // 1-9
+    SelectByIndex { index: u8 },  // 1-9
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum WindowAction {
     New,
     NewPrivate,
@@ -250,7 +250,7 @@ pub enum WindowAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum NavAction {
     Back,
     Forward,
@@ -262,7 +262,7 @@ pub enum NavAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum PanelAction {
     ToggleAi,
     ToggleSidebar,
@@ -275,7 +275,7 @@ pub enum PanelAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub enum KeybindWhen {
     Always,
     AddressBarFocused,

@@ -2,11 +2,43 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <title>Oxide</title>
     <link rel="icon" type="image/png" href="favicon.png">
     <link rel="stylesheet" href="styles/main.css">
     <link rel="stylesheet" id="theme-stylesheet" href="themes/autumn.css">
+    <style>
+        /* Force crisp rendering at native device pixel ratio */
+        :root {
+            --device-pixel-ratio: 1;
+        }
+        @media (-webkit-min-device-pixel-ratio: 1.25), (min-resolution: 120dpi) {
+            :root { --device-pixel-ratio: 1.25; }
+        }
+        @media (-webkit-min-device-pixel-ratio: 1.5), (min-resolution: 144dpi) {
+            :root { --device-pixel-ratio: 1.5; }
+        }
+        @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) {
+            :root { --device-pixel-ratio: 2; }
+        }
+        @media (-webkit-min-device-pixel-ratio: 2.5), (min-resolution: 240dpi) {
+            :root { --device-pixel-ratio: 2.5; }
+        }
+        @media (-webkit-min-device-pixel-ratio: 3), (min-resolution: 288dpi) {
+            :root { --device-pixel-ratio: 3; }
+        }
+        /* Ensure crisp text rendering */
+        * {
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+            text-rendering: optimizeLegibility;
+        }
+        html, body {
+            zoom: 1;
+            -webkit-text-size-adjust: 100%;
+        }
+    </style>
 </head>
 <body>
     <!-- Top Chrome -->
@@ -70,6 +102,7 @@
                     </svg>
                     <input 
                         id="address-bar" 
+                        name="address-bar"
                         class="addressbar-input" 
                         type="url" 
                         placeholder="Search or enter address"
@@ -268,7 +301,7 @@
             <div class="panel-header">
                 <h3>History</h3>
                 <div class="panel-header-actions">
-                    <input type="search" class="panel-search" placeholder="Search history..." aria-label="Search history">
+                    <input type="search" id="history-search" name="history-search" class="panel-search" placeholder="Search history..." aria-label="Search history">
                     <button id="clear-history-btn" class="panel-action-btn danger" aria-label="Clear history">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                             <polyline points="3 6 5 6 21 6"></polyline>
@@ -411,6 +444,7 @@
                 </button>
                 <textarea 
                     id="ai-input" 
+                    name="ai-input"
                     class="ai-input" 
                     placeholder="Ask me anything..." 
                     aria-label="Message"
@@ -440,6 +474,7 @@
                 </svg>
                 <input 
                     id="command-bar-input" 
+                    name="command-bar-input"
                     class="command-bar-input" 
                     type="search" 
                     placeholder="Type a command or search..." 

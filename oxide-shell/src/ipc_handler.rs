@@ -10,12 +10,17 @@ use serde_json;
 use std::collections::HashMap;
 use crate::app::AppCommand;
 
+/// Type for sending messages to webviews
+type WebviewSender = Arc<dyn Fn(WindowId, IpcMessage) -> std::pin::Pin<Box<dyn std::future::Future<Output = OxideResult<()>> + Send>> + Send + Sync>;
+
 /// IPC message handler
+#[derive(Clone)]
 pub struct IpcHandler {
     engine: Arc<dyn Engine>,
     window_manager: WindowManager,
     app_command_tx: mpsc::UnboundedSender<AppCommand>,
     pending_requests: Arc<tokio::sync::RwLock<HashMap<String, tokio::sync::oneshot::Sender<IpcResponse>>>>,
+    webview_sender: Option<WebviewSender>,
 }
 
 impl IpcHandler {
@@ -29,7 +34,13 @@ impl IpcHandler {
             window_manager,
             app_command_tx,
             pending_requests: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            webview_sender: None,
         }
+    }
+
+    /// Set the webview sender for sending messages back to the webview
+    pub fn set_webview_sender(&mut self, sender: WebviewSender) {
+        self.webview_sender = Some(sender);
     }
 
     /// Handle an incoming IPC message from the webview
@@ -54,59 +65,79 @@ impl IpcHandler {
         // Generate correlation ID for response
         let correlation_id = ulid::Ulid::new().to_string();
         
-        // Create response channel
-        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-        self.pending_requests.write().await.insert(correlation_id.clone(), response_tx);
+        // Check if this is a standard command that goes through app.rs
+        let is_standard = matches!(command, 
+            IpcCommand::WindowCreate { .. } |
+            IpcCommand::WindowClose { .. } |
+            IpcCommand::TabCreate { .. } |
+            IpcCommand::TabClose { .. } |
+            IpcCommand::Navigate { .. }
+        );
         
-        // Forward to engine/app as AppCommand
-        let app_command = self.convert_command(window_id, command, correlation_id.clone())?;
-        
-        self.app_command_tx.send(app_command)
-            .map_err(|_| OxideError::Ipc("App command channel closed".into()))?;
-        
-        // Wait for response
-        let response = response_rx.await
-            .map_err(|_| OxideError::Ipc("Response channel closed".into()))?;
-        
-        // Send response back to webview
-        self.send_to_webview(window_id, IpcMessage::Response(response)).await?;
+        if is_standard {
+            // Create response channel for app.rs to send result back
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            
+            // Forward to engine/app as AppCommand with response channel
+            let app_command = self.convert_command(window_id, command, correlation_id.clone(), response_tx)?;
+            
+            self.app_command_tx.send(app_command)
+                .map_err(|_| OxideError::Ipc("App command channel closed".into()))?;
+            
+            // Wait for response from app.rs
+            let response = response_rx.await
+                .map_err(|_| OxideError::Ipc("Response channel closed".into()))?;
+            
+            // Send response back to webview
+            self.send_to_webview(window_id, IpcMessage::Response(response)).await?;
+        } else {
+            // Handle directly via engine using instance method (has access to webview sender)
+            let correlation_id_for_engine = correlation_id.clone();
+            let self_clone = self.clone();
+            tokio::spawn(async move {
+                let _ = self_clone.handle_engine_command(window_id, command, correlation_id_for_engine).await;
+            });
+            
+            // Send empty response to webview (the real response will come from handle_engine_command)
+            let response = IpcResponse::ok(correlation_id, serde_json::json!({})).unwrap();
+            self.send_to_webview(window_id, IpcMessage::Response(response)).await?;
+        }
         
         Ok(())
     }
 
-    fn convert_command(&self, window_id: WindowId, command: IpcCommand, correlation_id: String) -> OxideResult<AppCommand> {
+    fn convert_command(&self, window_id: WindowId, command: IpcCommand, correlation_id: String, response_tx: tokio::sync::oneshot::Sender<IpcResponse>) -> OxideResult<AppCommand> {
         use IpcCommand::*;
         use crate::app::AppCommand;
         
         let app_cmd = match command {
             WindowCreate { config } => AppCommand::CreateWindow {
                 config,
-                response_tx: self.create_response_sender(correlation_id),
+                response_tx,
             },
             WindowClose { window_id: wid } => AppCommand::CloseWindow {
                 window_id: wid,
-                response_tx: self.create_response_sender(correlation_id),
+                response_tx,
             },
             TabCreate { window_id: wid, config } => AppCommand::CreateTab {
                 window_id: wid,
                 config,
-                response_tx: self.create_response_sender(correlation_id),
+                response_tx,
             },
             TabClose { window_id: wid, tab_id } => AppCommand::CloseTab {
                 window_id: wid,
                 tab_id,
-                response_tx: self.create_response_sender(correlation_id),
+                response_tx,
             },
             Navigate { window_id: wid, tab_id, url } => AppCommand::Navigate {
                 window_id: wid,
                 tab_id,
                 url,
-                response_tx: self.create_response_sender(correlation_id),
+                response_tx,
             },
             // For other commands, handle directly via engine
             _ => {
-                // Handle directly
-                tokio::spawn(self.handle_engine_command(window_id, command, correlation_id));
+                // Return a dummy command; handle_engine_command will be called by handle_command
                 return Ok(AppCommand::Shutdown { response_tx: tokio::sync::oneshot::channel().0 }); // dummy
             }
         };
@@ -114,18 +145,122 @@ impl IpcHandler {
         Ok(app_cmd)
     }
 
-    fn create_response_sender(&self, correlation_id: String) -> tokio::sync::oneshot::Sender<OxideResult<()>> {
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        tx
-    }
-
     async fn handle_engine_command(&self, window_id: WindowId, command: IpcCommand, correlation_id: String) {
         let response = match self.execute_engine_command(window_id, command).await {
-            Ok(data) => IpcResponse::ok(correlation_id, data).unwrap_or_else(|e| IpcResponse::err(correlation_id, e.to_string())),
+            Ok(data) => IpcResponse::ok(correlation_id.clone(), data).unwrap_or_else(|e| IpcResponse::err(correlation_id, e.to_string())),
             Err(e) => IpcResponse::err(correlation_id, e.to_string()),
         };
         
         let _ = self.send_to_webview(window_id, IpcMessage::Response(response)).await;
+    }
+    
+    /// Static version for use in spawned tasks
+    async fn handle_engine_command_static(engine: Arc<dyn oxide_core::Engine>, window_id: WindowId, command: IpcCommand, correlation_id: String) {
+        let response = match Self::execute_engine_command_static(&engine, window_id, command).await {
+            Ok(data) => IpcResponse::ok(correlation_id.clone(), data).unwrap_or_else(|e| IpcResponse::err(correlation_id, e.to_string())),
+            Err(e) => IpcResponse::err(correlation_id, e.to_string()),
+        };
+        
+        // Note: Can't send to webview without IpcHandler reference
+        // In a real implementation, this would use a channel to send back to IpcHandler
+        // For now, we just log
+        tracing::debug!("Engine command completed: {:?}", response);
+    }
+    
+    /// Static version of execute_engine_command
+    async fn execute_engine_command_static(engine: &Arc<dyn oxide_core::Engine>, window_id: WindowId, command: IpcCommand) -> OxideResult<serde_json::Value> {
+        use IpcCommand::*;
+        
+        match command {
+            TabActivate { window_id: wid, tab_id } => {
+                engine.activate_tab(wid, tab_id).await?;
+                Ok(serde_json::json!({}))
+            }
+            TabMove { window_id: wid, tab_id, index, group_id } => {
+                engine.move_tab(wid, tab_id, index, group_id).await?;
+                Ok(serde_json::json!({}))
+            }
+            TabPin { window_id: wid, tab_id, pinned } => {
+                engine.set_tab_pinned(wid, tab_id, pinned).await?;
+                Ok(serde_json::json!({}))
+            }
+            TabMute { window_id: wid, tab_id, muted } => {
+                engine.set_tab_muted(wid, tab_id, muted).await?;
+                Ok(serde_json::json!({}))
+            }
+            TabDiscard { window_id: wid, tab_id, discarded } => {
+                engine.set_tab_discarded(wid, tab_id, discarded).await?;
+                Ok(serde_json::json!({}))
+            }
+            TabReload { window_id: wid, tab_id, bypass_cache } => {
+                engine.reload(wid, tab_id, bypass_cache).await?;
+                Ok(serde_json::json!({}))
+            }
+            TabGoBack { window_id: wid, tab_id } => {
+                engine.go_back(wid, tab_id).await?;
+                Ok(serde_json::json!({}))
+            }
+            TabGoForward { window_id: wid, tab_id } => {
+                engine.go_forward(wid, tab_id).await?;
+                Ok(serde_json::json!({}))
+            }
+            TabStop { window_id: wid, tab_id } => {
+                engine.stop_loading(wid, tab_id).await?;
+                Ok(serde_json::json!({}))
+            }
+            ExecuteScript { window_id: wid, tab_id, script, world } => {
+                let result = engine.execute_script(wid, tab_id, script, world).await?;
+                Ok(serde_json::to_value(result)?)
+            }
+            EvaluateScript { window_id: wid, tab_id, script, world } => {
+                let result = engine.evaluate_script(wid, tab_id, script, world).await?;
+                Ok(result)
+            }
+            GetPageText { window_id: wid, tab_id } => {
+                let text = engine.get_page_text(wid, tab_id).await?;
+                Ok(serde_json::json!({ "text": text }))
+            }
+            GetPageHtml { window_id: wid, tab_id } => {
+                let html = engine.get_page_html(wid, tab_id).await?;
+                Ok(serde_json::json!({ "html": html }))
+            }
+            Screenshot { window_id: wid, tab_id, format, area } => {
+                let data = engine.screenshot(wid, tab_id, format, area).await?;
+                Ok(serde_json::json!({ "data": data }))
+            }
+            PrintToPdf { window_id: wid, tab_id, options } => {
+                let data = engine.print_to_pdf(wid, tab_id, options).await?;
+                Ok(serde_json::json!({ "data": data }))
+            }
+            OpenDevTools { window_id: wid, tab_id } => {
+                engine.open_devtools(wid, tab_id).await?;
+                Ok(serde_json::json!({}))
+            }
+            CloseDevTools { window_id: wid, tab_id } => {
+                engine.close_devtools(wid, tab_id).await?;
+                Ok(serde_json::json!({}))
+            }
+            SetZoomFactor { window_id: wid, tab_id, zoom_factor } => {
+                // Note: WebView2 zoom is typically controlled from the webview side
+                // This is a placeholder - actual implementation would set WebView2 ZoomFactor
+                // For now, we just acknowledge the command
+                tracing::info!("SetZoomFactor requested: window={}, tab={}, zoom={}", wid, tab_id, zoom_factor);
+                Ok(serde_json::json!({ "zoom_factor": zoom_factor }))
+            }
+            TabGroupCreate { window_id: wid, label, color, tab_ids } => {
+                let group_id = engine.create_tab_group(wid, label, color, tab_ids).await?;
+                Ok(serde_json::json!({ "group_id": group_id }))
+            }
+            TabGroupUpdate { window_id: wid, group_id, changes } => {
+                engine.update_tab_group(wid, group_id, changes).await?;
+                Ok(serde_json::json!({}))
+            }
+            TabGroupClose { window_id: wid, group_id } => {
+                engine.close_tab_group(wid, group_id).await?;
+                Ok(serde_json::json!({}))
+            }
+            _ => Err(oxide_core::OxideError::Ipc("Command not implemented".into())),
+        }
     }
 
     async fn execute_engine_command(&self, window_id: WindowId, command: IpcCommand) -> OxideResult<serde_json::Value> {
@@ -201,6 +336,12 @@ impl IpcHandler {
                 self.engine.close_devtools(wid, tab_id).await?;
                 Ok(serde_json::json!({}))
             }
+            SetZoomFactor { window_id: wid, tab_id, zoom_factor } => {
+                // Note: WebView2 zoom is typically controlled from the webview side
+                // This is a placeholder - actual implementation would set WebView2 ZoomFactor
+                tracing::info!("SetZoomFactor requested: window={}, tab={}, zoom={}", wid, tab_id, zoom_factor);
+                Ok(serde_json::json!({ "zoom_factor": zoom_factor }))
+            }
             TabGroupCreate { window_id: wid, label, color, tab_ids } => {
                 let group_id = self.engine.create_tab_group(wid, label, color, tab_ids).await?;
                 Ok(serde_json::json!({ "group_id": group_id }))
@@ -231,13 +372,25 @@ impl IpcHandler {
 
     /// Send a message to the webview
     async fn send_to_webview(&self, window_id: WindowId, message: IpcMessage) -> OxideResult<()> {
-        // In a real implementation, this would use wry's IPC mechanism
-        // For now, we'll use the window manager to get the webview and send
-        debug!("Sending to webview {}: {:?}", window_id, message);
+        if let Some(sender) = &self.webview_sender {
+            sender(window_id, message).await
+        } else {
+            debug!("No webview sender configured, dropping message to {}: {:?}", window_id, message);
+            Ok(())
+        }
+    }
+
+    /// Receive a message from the webview (called from CEF/wry message handler)
+    /// This is the entry point for webview → Rust communication
+    pub async fn receive_from_webview(&self, window_id: WindowId, raw_message: String) -> OxideResult<()> {
+        debug!("Received from webview {}: {}", window_id, raw_message);
         
-        // This would be implemented with wry's `webview.evaluate_script` or custom protocol
-        // For now, we just log
-        Ok(())
+        // Parse the message
+        let message: IpcMessage = serde_json::from_str(&raw_message)
+            .map_err(|e| OxideError::Ipc(format!("Failed to parse webview message: {}", e)))?;
+        
+        // Handle the message
+        self.handle_message(window_id, message).await
     }
 
     /// Trigger panic lock
@@ -262,9 +415,10 @@ impl IpcHandlerTrait for IpcHandler {
     async fn handle_command(&self, command: IpcCommand, correlation_id: String) -> OxideResult<IpcResponse> {
         // This is used for direct command handling
         let window_id = WindowId(ulid::Ulid::new()); // Would need actual window ID
-        self.execute_engine_command(window_id, command).await
-            .map(|data| IpcResponse::ok(correlation_id, data).unwrap())
-            .unwrap_or_else(|e| IpcResponse::err(correlation_id, e.to_string()))
+        let cid = correlation_id.clone();
+        Ok(self.execute_engine_command(window_id, command).await
+            .map(|data| IpcResponse::ok(cid, data).unwrap())
+            .unwrap_or_else(|e| IpcResponse::err(correlation_id, e.to_string())))
     }
 
     async fn handle_event(&self, event: IpcEvent) -> OxideResult<()> {

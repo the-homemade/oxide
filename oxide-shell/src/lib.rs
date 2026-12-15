@@ -2,12 +2,14 @@
 
 pub mod app;
 pub mod window;
+pub mod wry_window;
 pub mod ipc_handler;
 pub mod hotkeys;
 pub mod logging;
 
 pub use app::OxideApp;
 pub use window::WindowManager;
+pub use wry_window::WryWindowManager;
 pub use logging::init_logging;
 
 use oxide_core::{Config, OxideResult};
