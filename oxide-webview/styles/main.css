@@ -11,6 +11,16 @@
     padding: 0;
 }
 
+/* Ensure hidden attribute works */
+[hidden] {
+    display: none !important;
+}
+
+/* Command bar hidden state - higher specificity */
+.command-bar[hidden] {
+    display: none !important;
+}
+
 :root {
     /* These are overridden by theme files */
     --bg: #1E1510;
