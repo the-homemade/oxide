@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>oxide browser — privacy-focused, ai-enhanced web browser</title>
+  <title>oxide browser — privacy-focused web browser</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=VT323&display=swap" rel="stylesheet">
@@ -567,7 +567,7 @@
         <span class="brand-mark">th</span>
         <span style="font-family: var(--font-vcr); font-size: 1.5rem; color: var(--fg-muted); letter-spacing: 0.1em;">oxide</span>
       </div>
-      <p class="tagline">a privacy-focused, ai-enhanced web browser built with rust, cef/webview2, and a modern webview ui</p>
+      <p class="tagline">a privacy-focused web browser built with rust, cef/webview2, and a modern webview ui</p>
       <div class="badges">
         <span class="badge accent">rust 1.75+</span>
         <span class="badge">mit/apache-2.0</span>
@@ -619,10 +619,6 @@
         <div class="card">
           <h3><span class="card-icon">⚡</span> command bar</h3>
           <p>ctrl+k for rapid actions, fuzzy search, commands</p>
-        </div>
-        <div class="card">
-          <h3><span class="card-icon">🤖</span> ai assistant (phase 2)</h3>
-          <p>page summarization, explanation, translation, chat</p>
         </div>
         <div class="card">
           <h3><span class="card-icon">🎯</span> new tab page</h3>
@@ -698,7 +694,6 @@
 ├── <span class="key">oxide-engine-wry/</span>    <span class="comment"># wry/webview2 engine (disabled: send/sync issues)</span>
 ├── <span class="key">oxide-webview/</span>       <span class="comment"># browser ui (html/css/js — runs in webview)</span>
 ├── <span class="key">oxide-ipc/</span>           <span class="comment"># ipc runtime (invoke, events, channels)</span>
-├── <span class="key">oxide-ai/</span>            <span class="comment"># ai integration (phase 2)</span>
 ├── <span class="key">oxide-privacy/</span>       <span class="comment"># ad blocker, vault, sync, panic lock (phase 3)</span>
 ├── <span class="key">oxide-extensions/</span>    <span class="comment"># extensions framework (phase 4)</span>
 ├── <span class="key">oxide-themes/</span>        <span class="comment"># theme engine (phase 4)</span>

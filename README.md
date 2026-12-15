@@ -1,6 +1,6 @@
 # oxide browser
 
-> a privacy-focused, ai-enhanced web browser built with rust, cef/webview2, and a modern webview ui.
+> a privacy-focused web browser built with rust, cef/webview2, and a modern webview ui.
 
 [![rust](https://img.shields.io/badge/rust-1.75+-orange.svg)](https://www.rust-lang.org)
 [![license](https://img.shields.io/badge/license-mit%2Fapache--2.0-blue.svg)](license)
@@ -16,7 +16,6 @@
 - **sidebar** with workspaces, messengers, music, reading list, history, downloads, extensions
 - **new tab page** with quick links, recent history, search
 - **command bar** (ctrl+k) for rapid actions
-- **ai assistant panel** (phase 2) — page summarization, explanation, translation
 
 ### phase 2 — branding
 - **"th" vcr osd mark** in phosphor green (#00ff41)
@@ -46,7 +45,6 @@ oxide/
 ├── oxide-engine-wry/    # wry/webview2 engine (disabled: send/sync issues)
 ├── oxide-webview/       # browser ui (html/css/js — runs in webview)
 ├── oxide-ipc/           # ipc runtime (invoke, events, channels)
-├── oxide-ai/            # ai integration (phase 2)
 ├── oxide-privacy/       # ad blocker, vault, sync, panic lock (phase 3)
 ├── oxide-extensions/    # extensions framework (phase 4)
 ├── oxide-themes/        # theme engine (phase 4)
