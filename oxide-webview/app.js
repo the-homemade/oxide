@@ -3,9 +3,8 @@
 
 import { initializeTabs } from './tabs.js';
 import { initializeNavigation } from './navigation.js';
-import { initializeSidebar } from './sidebar.js';
-import { initializeAI } from './ai.js';
-import { initializeCommandBar } from './commandbar.js';
+import { initializePageFrame } from './pageFrame.js';
+import { getNewTabPageDataUrl, updateTopBarSpeedDial } from './newTabPage.js';
 import { initializeShortcuts } from './shortcuts.js';
 import { initializeThemes } from './themes.js';
 import { initializeSettings } from './settings.js';
@@ -14,8 +13,6 @@ import { initializeModals } from './modals.js';
 import { initializeContextMenus } from './contextmenus.js';
 import { initializeDragDrop } from './dragdrop.js';
 import { initializeIPC } from './ipc.js';
-import { initializePageFrame } from './pageFrame.js';
-import { getNewTabPageDataUrl } from './newTabPage.js';
 import { getVersion } from './version.js';
 
 // Global state
@@ -24,10 +21,7 @@ export const state = {
     tabs: new Map(),
     activeTabId: null,
     activeWindowId: null,
-    sidebarOpen: true,
-    sidebarCollapsed: false,
-    aiPanelOpen: false,
-    commandBarOpen: false,
+    verticalTabsCollapsed: false,
     theme: 'autumn',
     config: null,
 };
@@ -49,9 +43,6 @@ export async function initializeApp() {
     initializeTabs();
     initializeNavigation();
     initializePageFrame();  // Initialize iframe for page content
-    initializeSidebar();
-    initializeAI();
-    initializeCommandBar();
     initializeShortcuts();
     initializeThemes();
     initializeSettings();
@@ -74,81 +65,18 @@ export async function initializeApp() {
 
 // Fix WebView2 DPI scaling blur - forces web content to render at native resolution
 function fixWebViewDPI() {
-    // Detect actual device pixel ratio
     const dpr = window.devicePixelRatio || 1;
     console.log('[Oxide] Device Pixel Ratio:', dpr);
-    
-    // Set CSS custom property for use in stylesheets
     document.documentElement.style.setProperty('--device-pixel-ratio', dpr);
-    
-    // FORCE WebView2 content to render at native resolution
-    // The key fix: WebView2's ZoomFactor affects web content rendering
-    // When DPR != 1, we need to compensate with inverse zoom
-    if (window.chrome?.webview) {
-        // Set WebView2 zoom to compensate for DPI scaling
-        // ZoomFactor of 1/DPR makes web content render at native pixels
-        const zoomFactor = 1 / dpr;
-        console.log('[Oxide] Setting WebView2 zoom factor to:', zoomFactor);
-        
-        window.chrome.webview.postMessage({
-            type: 'command',
-            payload: {
-                cmd: 'set_zoom_factor',
-                data: { zoom_factor: zoomFactor },
-                correlation_id: '0'
-            }
-        });
-        
-        // Also set CSS zoom on the document as fallback
-        document.body.style.zoom = zoomFactor;
-        document.documentElement.style.zoom = zoomFactor;
-    }
-    
-    // Handle zoom changes
-    let lastZoom = dpr;
-    setInterval(() => {
-        const currentZoom = window.devicePixelRatio || 1;
-        if (Math.abs(currentZoom - lastZoom) > 0.01) {
-            lastZoom = currentZoom;
-            document.documentElement.style.setProperty('--device-pixel-ratio', currentZoom);
-            console.log('[Oxide] DPR changed:', currentZoom);
-            
-            // Update WebView2 zoom
-            if (window.chrome?.webview) {
-                const newZoomFactor = 1 / currentZoom;
-                window.chrome.webview.postMessage({
-                    type: 'command',
-                    payload: {
-                        cmd: 'set_zoom_factor',
-                        data: { zoom_factor: newZoomFactor },
-                        correlation_id: '0'
-                    }
-                });
-                document.body.style.zoom = newZoomFactor;
-                document.documentElement.style.zoom = newZoomFactor;
-            }
-        }
-    }, 1000);
-    
-    // Also apply transform scale as alternative method
-    // This can help when CSS zoom doesn't work
-    const applyTransformScale = () => {
-        const scale = 1 / dpr;
-        document.body.style.transformOrigin = '0 0';
-        document.body.style.transform = `scale(${scale})`;
-        document.body.style.width = `${100 * dpr}%`;
-        document.body.style.height = `${100 * dpr}%`;
-    };
-    
-    // Try transform approach if CSS zoom doesn't work
-    // applyTransformScale(); // Uncomment if needed
+    document.body.style.zoom = 1 / dpr;
 }
 
+// Load configuration from Rust
 async function loadConfig() {
     try {
-        if (window.oxide?.config?.getAll) {
-            state.config = await window.oxide.config.getAll();
-            applyConfig(state.config);
+        if (window.oxide?.config?.get) {
+            state.config = await window.oxide.config.get();
+            console.log('[Oxide] Config loaded:', state.config);
         }
     } catch (e) {
         console.warn('[Oxide] Failed to load config:', e);
@@ -158,28 +86,34 @@ async function loadConfig() {
 
 function getDefaultConfig() {
     return {
-        tabs: { tab_bar_position: 'top', vertical_tabs_collapsed: false },
-        sidebar: { position: 'left', width: 280, collapsed_width: 48 },
-        appearance: { theme_id: 'autumn', theme_mode: 'system' },
-        shortcuts: { command_bar_enabled: true, command_bar_shortcut: 'Ctrl+K' },
+        appearance: { theme_id: 'autumn' },
+        toolbar: {
+            home_url: 'https://duckduckgo.com',
+            shortcuts: [
+                { title: 'GitHub', url: 'https://github.com', icon: '🐙' },
+                { title: 'YouTube', url: 'https://youtube.com', icon: '▶️' },
+                { title: 'Twitter', url: 'https://twitter.com', icon: '🐦' },
+                { title: 'Reddit', url: 'https://reddit.com', icon: '🤖' },
+                { title: 'Gmail', url: 'https://mail.google.com', icon: '✉️' },
+                { title: 'Wikipedia', url: 'https://wikipedia.org', icon: '📖' },
+            ],
+        },
+        search: {
+            default_engine: 'duckduckgo',
+            engines: [
+                { id: 'duckduckgo', name: 'DuckDuckGo', url: 'https://duckduckgo.com/?q={query}', suggest_url_template: 'https://duckduckgo.com/ac/?q={query}&type=list' },
+                { id: 'google', name: 'Google', url: 'https://www.google.com/search?q={query}', suggest_url_template: 'https://suggestqueries.google.com/complete/search?client=firefox&q={query}' },
+                { id: 'bing', name: 'Bing', url: 'https://www.bing.com/search?q={query}', suggest_url_template: 'https://api.bing.com/osjson.aspx?query={query}' },
+            ],
+        },
+        webPanels: [
+            { id: 'spotify', title: 'Spotify', url: 'https://open.spotify.com', icon: '🎵' },
+            { id: 'youtube', title: 'YouTube', url: 'https://youtube.com', icon: '▶️' },
+            { id: 'github', title: 'GitHub', url: 'https://github.com', icon: '🐙' },
+            { id: 'twitter', title: 'Twitter', url: 'https://twitter.com', icon: '🐦' },
+            { id: 'gmail', title: 'Gmail', url: 'https://mail.google.com', icon: '✉️' },
+        ],
     };
-}
-
-function applyConfig(config) {
-    // Apply tab bar position
-    if (config.tabs?.tab_bar_position) {
-        document.body.dataset.tabPosition = config.tabs.tab_bar_position;
-    }
-    
-    // Apply sidebar position
-    if (config.sidebar?.position) {
-        document.body.dataset.sidebarPosition = config.sidebar.position;
-    }
-    
-    // Apply theme
-    if (config.appearance?.theme_id) {
-        state.theme = config.appearance.theme_id;
-    }
 }
 
 async function createInitialTab() {
@@ -220,176 +154,120 @@ function setupGlobalListeners() {
         // Tab events
         window.oxide.on('tab:created', ({ tab }) => {
             state.tabs.set(tab.id, tab);
-            renderTab(tab);
+            // Tab UI is rendered by tabs.js via initializeTabs
         });
         
         window.oxide.on('tab:updated', ({ tab_id, changes }) => {
             const tab = state.tabs.get(tab_id);
             if (tab) {
                 Object.assign(tab, changes);
-                updateTabUI(tab_id, changes);
+                // Update tab UI
+                import('./tabs.js').then(({ updateTabUI }) => updateTabUI(tab_id, changes));
             }
         });
         
         window.oxide.on('tab:closed', ({ id }) => {
             state.tabs.delete(id);
-            removeTabUI(id);
+            import('./tabs.js').then(({ removeTabUI }) => removeTabUI(id));
         });
         
         window.oxide.on('tab:activated', ({ tab_id }) => {
             state.activeTabId = tab_id;
-            updateActiveTab(tab_id);
+            import('./tabs.js').then(({ updateActiveTab }) => updateActiveTab(tab_id));
         });
         
         // Navigation events
         window.oxide.on('nav:started', ({ tab_id, url }) => {
-            updateTabLoading(tab_id, true);
-            updateAddressBar(url, tab_id);
+            import('./tabs.js').then(({ updateTabLoading }) => updateTabLoading(tab_id, true));
+            import('./navigation.js').then(({ updateAddressBar }) => updateAddressBar(url, tab_id));
         });
         
         window.oxide.on('nav:finished', ({ tab_id, url, success, error }) => {
-            updateTabLoading(tab_id, false);
+            import('./tabs.js').then(({ updateTabLoading }) => updateTabLoading(tab_id, false));
             if (!success) {
-                showToast(`Navigation failed: ${error}`, 'danger');
+                import('./toasts.js').then(({ showToast }) => showToast(`Navigation failed: ${error}`, 'danger'));
             }
-        });
-        
-        // AI events
-        window.oxide.on('ai:token', ({ request_id, delta, done }) => {
-            appendAIResponse(request_id, delta, done);
-        });
-        
-        window.oxide.on('agent:step', ({ request_id, step }) => {
-            updateAgentStep(request_id, step);
-        });
-        
-        // Resource events
-        window.oxide.on('resources:update', ({ tabs }) => {
-            updateResourcesUI(tabs);
-        });
-        
-        // Adblock events
-        window.oxide.on('adblock:stats', (stats) => {
-            updateAdblockStats(stats);
         });
     }
 }
 
 function handleGlobalKeydown(e) {
-    // Command bar
-    if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
-        e.preventDefault();
-        toggleCommandBar();
-    }
-    
-    // AI panel
-    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'A') {
-        e.preventDefault();
-        toggleAIPanel();
-    }
-    
-    // Sidebar toggle
-    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'B') {
-        e.preventDefault();
-        toggleSidebar();
-    }
-    
-    // New tab
+    // Ctrl+T = New tab
     if ((e.ctrlKey || e.metaKey) && e.key === 't') {
         e.preventDefault();
-        createNewTab();
+        import('./tabs.js').then(({ createNewTab }) => createNewTab());
     }
     
-    // Close tab
+    // Ctrl+W = Close tab
     if ((e.ctrlKey || e.metaKey) && e.key === 'w') {
         e.preventDefault();
-        closeActiveTab();
+        if (state.activeTabId) {
+            import('./tabs.js').then(({ closeTab }) => closeTab(state.activeTabId));
+        }
     }
     
-    // Reopen closed tab
+    // Ctrl+Shift+T = Reopen closed tab
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 't') {
         e.preventDefault();
-        reopenClosedTab();
-    }
-    
-    // Tab switching
-    if ((e.ctrlKey || e.metaKey) && e.key >= '1' && e.key <= '9') {
-        e.preventDefault();
-        switchToTabIndex(parseInt(e.key, 10) - 1);
-    }
-    
-    // Escape key
-    if (e.key === 'Escape') {
-        if (state.commandBarOpen) {
-            closeCommandBar();
-        } else if (state.aiPanelOpen) {
-            closeAIPanel();
-        } else if (document.activeElement?.tagName === 'INPUT') {
-            document.activeElement.blur();
+        if (window.oxide?.tabs?.reopenClosed) {
+            window.oxide.tabs.reopenClosed().catch(console.error);
         }
+    }
+    
+    // Ctrl+L = Focus address bar
+    if ((e.ctrlKey || e.metaKey) && e.key === 'l') {
+        e.preventDefault();
+        document.getElementById('address-bar')?.focus();
+    }
+    
+    // Ctrl+B = Toggle vertical tabs collapse
+    if ((e.ctrlKey || e.metaKey) && e.key === 'b') {
+        e.preventDefault();
+        toggleVerticalTabsCollapse();
+    }
+}
+
+function toggleVerticalTabsCollapse() {
+    state.verticalTabsCollapsed = !state.verticalTabsCollapsed;
+    const verticalTabs = document.getElementById('vertical-tabs');
+    verticalTabs?.classList.toggle('collapsed', state.verticalTabsCollapsed);
+    
+    // Save state
+    if (window.oxide?.config?.setVerticalTabsCollapsed) {
+        window.oxide.config.setVerticalTabsCollapsed(state.verticalTabsCollapsed).catch(console.error);
     }
 }
 
 function handleConfigChange(path, value) {
-    switch (path) {
-        case 'tabs.tab_bar_position':
-            document.body.dataset.tabPosition = value;
-            break;
-        case 'sidebar.position':
-            document.body.dataset.sidebarPosition = value;
-            break;
-        case 'appearance.theme_id':
-            state.theme = value;
-            applyTheme(value);
-            break;
-        case 'shortcuts.command_bar_enabled':
-            // Command bar handled by toggle
-            break;
+    if (!state.config) return;
+    
+    const keys = path.split('.');
+    let obj = state.config;
+    for (let i = 0; i < keys.length - 1; i++) {
+        obj = obj[keys[i]];
+        if (!obj) return;
+    }
+    obj[keys[keys.length - 1]] = value;
+    
+    // Handle specific config changes
+    if (path === 'appearance.theme_id') {
+        applyTheme(value);
     }
 }
 
 function applyTheme(themeId) {
+    state.theme = themeId;
     const link = document.getElementById('theme-stylesheet');
     if (link) {
         link.href = `themes/${themeId}.css`;
     }
-    document.body.dataset.theme = themeId;
-}
-
-// Export for other modules
-export function getActiveTabId() {
-    return state.activeTabId;
-}
-
-export function getActiveWindowId() {
-    return state.activeWindowId;
-}
-
-export function getState() {
-    return state;
+    
+    // Update top bar speed dial if on new tab
+    const activeTab = state.tabs.get(state.activeTabId);
+    const isNewTab = activeTab?.url?.startsWith('data:text/html');
+    updateTopBarSpeedDial(state.config, isNewTab);
 }
 
 export function showToast(message, type = 'info') {
-    // Import dynamically to avoid circular dependency
     import('./toasts.js').then(({ showToast: toast }) => toast(message, type));
-}
-
-export function openModal(content, options = {}) {
-    import('./modals.js').then(({ openModal: modal }) => modal(content, options));
-}
-
-export function closeModal() {
-    import('./modals.js').then(({ closeModal: modal }) => modal());
-}
-
-// Initialize when DOM is ready
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initializeApp);
-} else {
-    initializeApp();
-}
-
-// Version getter
-export function getVersion() {
-    return '__OXIDE_VERSION__'; // Replaced at build time
 }

@@ -1,38 +1,18 @@
-// Oxide Browser — Navigation Toolbar
+// Oxide Browser — Navigation (Address Bar in Sidebar)
 
 import { state, showToast } from './app.js';
 import { navigateFrame, reloadFrame, goBackFrame, goForwardFrame, getFrameUrl } from './pageFrame.js';
 
 const elements = {
-    backBtn: null,
-    forwardBtn: null,
-    reloadBtn: null,
-    homeBtn: null,
     addressBar: null,
     searchSuggestions: null,
-    starBtn: null,
-    siteInfoBtn: null,
-    extensionsContainer: null,
 };
 
 export function initializeNavigation() {
-    elements.backBtn = document.getElementById('back-btn');
-    elements.forwardBtn = document.getElementById('forward-btn');
-    elements.reloadBtn = document.getElementById('reload-btn');
-    elements.homeBtn = document.getElementById('home-btn');
     elements.addressBar = document.getElementById('address-bar');
     elements.searchSuggestions = document.getElementById('search-suggestions');
-    elements.starBtn = document.getElementById('star-btn');
-    elements.siteInfoBtn = document.getElementById('site-info-btn');
-    elements.extensionsContainer = document.getElementById('extensions-container');
     
     if (!elements.addressBar) return;
-    
-    // Navigation buttons
-    elements.backBtn?.addEventListener('click', goBack);
-    elements.forwardBtn?.addEventListener('click', goForward);
-    elements.reloadBtn?.addEventListener('click', reload);
-    elements.homeBtn?.addEventListener('click', goHome);
     
     // Address bar
     elements.addressBar.addEventListener('focus', onAddressBarFocus);
@@ -40,51 +20,12 @@ export function initializeNavigation() {
     elements.addressBar.addEventListener('keydown', onAddressBarKeydown);
     elements.addressBar.addEventListener('input', onAddressBarInput);
     
-    // Star/bookmark button
-    elements.starBtn?.addEventListener('click', toggleBookmark);
-    
-    // Site info
-    elements.siteInfoBtn?.addEventListener('click', showSiteInfo);
-    
     // Click outside to close suggestions
     document.addEventListener('click', (e) => {
         if (!e.target.closest('.addressbar-wrapper') && !e.target.closest('.search-suggestions')) {
             hideSuggestions();
         }
     });
-}
-
-function goBack() {
-    goBackFrame();
-    // Also notify Rust for history tracking
-    const tabId = state.activeTabId;
-    if (tabId && window.oxide?.tabs?.goBack) {
-        window.oxide.tabs.goBack(tabId).catch(console.error);
-    }
-}
-
-function goForward() {
-    goForwardFrame();
-    // Also notify Rust for history tracking
-    const tabId = state.activeTabId;
-    if (tabId && window.oxide?.tabs?.goForward) {
-        window.oxide.tabs.goForward(tabId).catch(console.error);
-    }
-}
-
-function reload() {
-    reloadFrame(false);
-    // Also notify Rust
-    const tabId = state.activeTabId;
-    if (tabId && window.oxide?.tabs?.reload) {
-        window.oxide.tabs.reload(tabId, false).catch(console.error);
-    }
-}
-
-function goHome() {
-    const tabId = state.activeTabId;
-    const homeUrl = state.config?.toolbar?.home_url || 'https://duckduckgo.com';
-    navigateToUrl(tabId, homeUrl);
 }
 
 function onAddressBarFocus() {
@@ -209,7 +150,7 @@ function showSuggestions(query) {
             <div class="search-suggestion" data-url="oxide://settings">
                 <svg class="search-suggestion-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <circle cx="12" cy="12" r="3"></circle>
-                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06-.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06-.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
                 </svg>
                 <span class="search-suggestion-text">Settings</span>
             </div>
@@ -305,17 +246,10 @@ function focusSuggestion(direction) {
     }
 }
 
-function toggleBookmark() {
-    const tabId = state.activeTabId;
-    if (!tabId) return;
-    
-    // Would toggle bookmark for current page
-    showToast('Bookmark toggled', 'success');
-}
-
-function showSiteInfo() {
-    // Would show site permissions, connection info, etc.
-    showToast('Site info panel coming soon', 'info');
+export function updateAddressBar(url, tabId) {
+    if (elements.addressBar && tabId === state.activeTabId) {
+        elements.addressBar.value = url;
+    }
 }
 
 function escapeHtml(text) {

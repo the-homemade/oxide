@@ -9,250 +9,87 @@
     <link rel="stylesheet" href="styles/main.css">
     <link rel="stylesheet" id="theme-stylesheet" href="themes/autumn.css">
     <style>
-        /* Force crisp rendering at native device pixel ratio */
-        :root {
-            --device-pixel-ratio: 1;
-        }
-        @media (-webkit-min-device-pixel-ratio: 1.25), (min-resolution: 120dpi) {
-            :root { --device-pixel-ratio: 1.25; }
-        }
-        @media (-webkit-min-device-pixel-ratio: 1.5), (min-resolution: 144dpi) {
-            :root { --device-pixel-ratio: 1.5; }
-        }
-        @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) {
-            :root { --device-pixel-ratio: 2; }
-        }
-        @media (-webkit-min-device-pixel-ratio: 2.5), (min-resolution: 240dpi) {
-            :root { --device-pixel-ratio: 2.5; }
-        }
-        @media (-webkit-min-device-pixel-ratio: 3), (min-resolution: 288dpi) {
-            :root { --device-pixel-ratio: 3; }
-        }
-        /* Ensure crisp text rendering */
-        * {
-            -webkit-font-smoothing: antialiased;
-            -moz-osx-font-smoothing: grayscale;
-            text-rendering: optimizeLegibility;
-        }
-        html, body {
-            zoom: 1;
-            -webkit-text-size-adjust: 100%;
-        }
+        :root { --device-pixel-ratio: 1; }
+        @media (-webkit-min-device-pixel-ratio: 1.25), (min-resolution: 120dpi) { :root { --device-pixel-ratio: 1.25; } }
+        @media (-webkit-min-device-pixel-ratio: 1.5), (min-resolution: 144dpi) { :root { --device-pixel-ratio: 1.5; } }
+        @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) { :root { --device-pixel-ratio: 2; } }
+        * { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility; }
+        html, body { zoom: 1; -webkit-text-size-adjust: 100%; }
     </style>
 </head>
 <body>
-    <!-- Top Chrome -->
-    <header id="browser-chrome" class="chrome-top" role="banner">
-        <!-- Tab Strip -->
-        <div id="tab-strip" class="tab-strip" role="tablist" aria-label="Browser tabs">
-            <button id="new-tab-btn" class="tab-new" aria-label="New tab (Ctrl+T)" title="New tab (Ctrl+T)">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <line x1="12" y1="5" x2="12" y2="19"></line>
-                    <line x1="5" y1="12" x2="19" y2="12"></line>
-                </svg>
-            </button>
-            
-            <div id="tabs-container" class="tabs-container">
-                <!-- Tabs inserted here -->
-            </div>
-            
-            <div id="tab-groups-bar" class="tab-groups-bar" hidden>
-                <!-- Tab group labels -->
-            </div>
+    <!-- Top Bar -->
+    <header id="top-bar" class="top-bar" role="banner">
+        <div class="top-bar-left">
+            <span class="logo" aria-label="Oxide">Oxide</span>
         </div>
-        
-        <!-- Navigation Toolbar -->
-        <div id="toolbar" class="toolbar" role="toolbar" aria-label="Navigation">
-            <!-- Brand mark: "th" in VCR OSD style -->
-            <div class="toolbar-group toolbar-brand" aria-label="Oxide Browser">
-                <span class="brand-mark" aria-hidden="true">th</span>
-            </div>
-            
-            <div class="toolbar-group toolbar-nav">
-                <button id="back-btn" class="toolbar-btn" aria-label="Back (Alt+Left)" title="Back (Alt+Left)" disabled>
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M19 12H5M12 19l-7-7 7-7"></path>
-                    </svg>
-                </button>
-                <button id="forward-btn" class="toolbar-btn" aria-label="Forward (Alt+Right)" title="Forward (Alt+Right)" disabled>
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M5 12h14M12 5l7 7-7 7"></path>
-                    </svg>
-                </button>
-                <button id="reload-btn" class="toolbar-btn" aria-label="Reload (F5)" title="Reload (F5)">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M23 4v6h-6"></path>
-                        <path d="M1 20v-6h6"></path>
-                        <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
-                    </svg>
-                </button>
-                <button id="home-btn" class="toolbar-btn" aria-label="Home" title="Home" hidden>
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
-                        <polyline points="9 22 9 12 15 12 15 22"></polyline>
-                    </svg>
-                </button>
-            </div>
-            
-            <div class="toolbar-group toolbar-addressbar" role="search">
-                <div class="addressbar-wrapper">
-                    <svg class="addressbar-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                        <circle cx="11" cy="11" r="8"></circle>
-                        <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-                    </svg>
-                    <input 
-                        id="address-bar" 
-                        name="address-bar"
-                        class="addressbar-input" 
-                        type="url" 
-                        placeholder="Search or enter address"
-                        aria-label="Address bar (Ctrl+L)"
-                        autocomplete="off"
-                        spellcheck="false"
-                    >
-                    <div id="addressbar-actions" class="addressbar-actions" hidden>
-                        <button id="star-btn" class="addressbar-btn" aria-label="Bookmark this page (Ctrl+D)" title="Bookmark (Ctrl+D)">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
-                            </svg>
-                        </button>
-                        <button id="site-info-btn" class="addressbar-btn" aria-label="Site information">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <circle cx="12" cy="12" r="10"></circle>
-                                <line x1="12" y1="16" x2="12" y2="12"></line>
-                                <line x1="12" y1="8" x2="12.01" y2="8"></line>
-                            </svg>
-                        </button>
-                    </div>
-                </div>
-                
-                <!-- Search suggestions dropdown -->
-                <div id="search-suggestions" class="search-suggestions" hidden role="listbox" aria-label="Search suggestions"></div>
-            </div>
-            
-            <div class="toolbar-group toolbar-extensions">
-                <div id="extensions-container" class="extensions-container"></div>
-                <button id="extensions-menu-btn" class="toolbar-btn" aria-label="Extensions" title="Extensions">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-                    </svg>
-                </button>
-                <button id="profile-btn" class="toolbar-btn profile-btn" aria-label="Profile menu" title="Profile">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
-                        <circle cx="12" cy="7" r="4"></circle>
-                    </svg>
-                </button>
-            </div>
+        <div class="top-bar-center">
+            <!-- Speed dial / recent sites shown on new tab only -->
+            <div id="speed-dial" class="speed-dial" hidden></div>
         </div>
-        
-        <!-- Bookmarks Bar -->
-        <div id="bookmarks-bar" class="bookmarks-bar" role="toolbar" aria-label="Bookmarks" hidden>
-            <div id="bookmarks-bar-content" class="bookmarks-bar-content"></div>
-            <button id="bookmarks-chevron" class="bookmarks-chevron" aria-label="Show more bookmarks" hidden>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M12 5v14M19 12H5"></path>
+        <div class="top-bar-right">
+            <button id="settings-btn" class="icon-btn" aria-label="Settings" title="Settings">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="3"></circle>
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
                 </svg>
             </button>
         </div>
     </header>
-    
-    <!-- Sidebar / Left Rail -->
-    <aside id="sidebar" class="sidebar" role="complementary" aria-label="Sidebar">
-        <div id="sidebar-header" class="sidebar-header">
-            <button id="sidebar-toggle" class="sidebar-toggle" aria-label="Collapse sidebar" title="Collapse sidebar (Ctrl+Shift+B)">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M15 18l-6-6 6-6"></path>
+
+    <!-- Vertical Tabs Sidebar -->
+    <aside id="vertical-tabs" class="vertical-tabs" role="complementary" aria-label="Vertical tabs">
+        <div class="vertical-tabs-header">
+            <button id="new-tab-btn" class="vertical-tab new-tab-btn" aria-label="New tab (Ctrl+T)" title="New tab (Ctrl+T)">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <line x1="12" y1="5" x2="12" y2="19"></line>
+                    <line x1="5" y1="12" x2="19" y2="12"></line>
                 </svg>
             </button>
-            <h2 class="sidebar-title">Oxide</h2>
         </div>
         
-        <nav id="sidebar-nav" class="sidebar-nav" role="navigation" aria-label="Sidebar sections">
-            <div class="sidebar-section">
-                <button id="nav-bookmarks" class="sidebar-item" data-panel="bookmarks" aria-label="Bookmarks" title="Bookmarks (Ctrl+Shift+B)">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
-                    </svg>
-                    <span class="sidebar-label">Bookmarks</span>
-                </button>
-                <button id="nav-history" class="sidebar-item" data-panel="history" aria-label="History" title="History (Ctrl+H)">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <circle cx="12" cy="12" r="10"></circle>
-                        <path d="M12 6v6l4 2"></path>
-                    </svg>
-                    <span class="sidebar-label">History</span>
-                </button>
-                <button id="nav-downloads" class="sidebar-item" data-panel="downloads" aria-label="Downloads" title="Downloads (Ctrl+J)">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                        <polyline points="7 10 12 15 17 10"></polyline>
-                        <line x1="12" y1="15" x2="12" y2="3"></line>
-                    </svg>
-                    <span class="sidebar-label">Downloads</span>
-                </button>
-            </div>
-        </nav>
-        
-        <div id="sidebar-footer" class="sidebar-footer">
-            <button id="settings-btn" class="sidebar-item" aria-label="Settings" title="Settings">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <circle cx="12" cy="12" r="3"></circle>
-                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06-.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        <!-- Address Bar in Sidebar -->
+        <div class="vertical-tabs-addressbar" hidden>
+            <div class="addressbar-wrapper">
+                <svg class="addressbar-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
                 </svg>
-                <span class="sidebar-label">Settings</span>
+                <input 
+                    id="address-bar" 
+                    name="address-bar"
+                    class="addressbar-input" 
+                    type="url" 
+                    placeholder="Search or enter address"
+                    aria-label="Address bar (Ctrl+L)"
+                    autocomplete="off"
+                    spellcheck="false"
+                >
+            </div>
+            
+            <!-- Search suggestions dropdown -->
+            <div id="search-suggestions" class="search-suggestions" hidden role="listbox" aria-label="Search suggestions"></div>
+        </div>
+        
+        <div id="tabs-list" class="tabs-list" role="tablist" aria-label="Tabs">
+            <!-- Vertical tabs inserted here -->
+        </div>
+        
+        <div class="vertical-tabs-footer">
+            <div id="web-panels" class="web-panels" role="list" aria-label="Web panels">
+                <!-- Web panels (Spotify, YouTube, etc.) inserted here -->
+            </div>
+            <button id="add-panel-btn" class="add-panel-btn" aria-label="Add web panel" title="Add web panel">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <line x1="12" y1="5" x2="12" y2="19"></line>
+                    <line x1="5" y1="12" x2="19" y2="12"></line>
+                </svg>
             </button>
         </div>
     </aside>
-    
-    <!-- Sidebar Panels -->
-    <div id="sidebar-panels" class="sidebar-panels" role="region" aria-label="Sidebar panels">
-        <div id="panel-bookmarks" class="sidebar-panel" role="tabpanel" aria-label="Bookmarks" hidden>
-            <div class="panel-header">
-                <h3>Bookmarks</h3>
-                <button id="add-bookmark-btn" class="panel-action-btn" aria-label="Bookmark this page">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <line x1="12" y1="5" x2="12" y2="19"></line>
-                        <line x1="5" y1="12" x2="19" y2="12"></line>
-                    </svg>
-                </button>
-            </div>
-            <div id="bookmarks-list" class="bookmarks-list"></div>
-        </div>
-        
-        <div id="panel-history" class="sidebar-panel" role="tabpanel" aria-label="History" hidden>
-            <div class="panel-header">
-                <h3>History</h3>
-                <div class="panel-header-actions">
-                    <input type="search" id="history-search" name="history-search" class="panel-search" placeholder="Search history..." aria-label="Search history">
-                    <button id="clear-history-btn" class="panel-action-btn danger" aria-label="Clear history">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <polyline points="3 6 5 6 21 6"></polyline>
-                            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-                        </svg>
-                    </button>
-                </div>
-            </div>
-            <div id="history-list" class="history-list"></div>
-        </div>
-        
-        <div id="panel-downloads" class="sidebar-panel" role="tabpanel" aria-label="Downloads" hidden>
-            <div class="panel-header">
-                <h3>Downloads</h3>
-                <button id="clear-downloads-btn" class="panel-action-btn" aria-label="Clear downloads">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <polyline points="3 6 5 6 21 6"></polyline>
-                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-                    </svg>
-                </button>
-            </div>
-            <div id="downloads-list" class="downloads-list"></div>
-        </div>
-    </div>
-    
+
     <!-- Webview Container -->
     <main id="webview-container" class="webview-container" role="main">
-        <!-- Page content loads in this iframe -->
         <iframe 
             id="page-frame" 
             class="page-frame" 
@@ -261,39 +98,14 @@
             allowfullscreen
         ></iframe>
     </main>
-    
-    <!-- Command Bar -->
-    <div id="command-bar" class="command-bar" role="dialog" aria-label="Command bar" hidden>
-        <div class="command-bar-backdrop"></div>
-        <div class="command-bar-window">
-            <div class="command-bar-header">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <circle cx="11" cy="11" r="8"></circle>
-                    <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-                </svg>
-                <input 
-                    id="command-bar-input" 
-                    name="command-bar-input"
-                    class="command-bar-input" 
-                    type="search" 
-                    placeholder="Type a command or search..." 
-                    aria-label="Command bar"
-                    autocomplete="off"
-                    spellcheck="false"
-                >
-                <kbd class="command-bar-shortcut">Ctrl+K</kbd>
-            </div>
-            <div id="command-bar-results" class="command-bar-results" role="listbox" aria-label="Commands"></div>
-        </div>
-    </div>
-    
+
     <!-- Modals -->
     <div id="modals-container" class="modals-container"></div>
     
     <!-- Toasts -->
     <div id="toasts-container" class="toasts-container" role="status" aria-live="polite"></div>
     
-    <!-- IPC Script (injected by Rust) -->
+    <!-- IPC Script -->
     <script src="ipc.js"></script>
     
     <!-- Main App Script -->
