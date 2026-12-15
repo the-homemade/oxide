@@ -1,24 +1,31 @@
 // Oxide Browser — Toast Notifications
 
-let container = null;
+const toastsContainer = document.getElementById('toasts-container');
+let toastId = 0;
 
-export function showToast(message, type = 'info', duration = 5000) {
-    if (!container) {
-        container = document.getElementById('toasts-container');
-        if (!container) {
-            container = document.createElement('div');
-            container.id = 'toasts-container';
-            container.className = 'toasts-container';
-            container.setAttribute('role', 'status');
-            container.setAttribute('aria-live', 'polite');
-            document.body.appendChild(container);
-        }
-    }
+export function showToast(message, type = 'info', title = '') {
+    if (!toastsContainer) return;
     
+    const id = 'toast-' + ++toastId;
     const toast = document.createElement('div');
+    toast.id = id;
     toast.className = `toast ${type}`;
+    toast.role = 'alert';
+    toast.ariaLive = 'polite';
+    
+    const icons = {
+        success: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>',
+        danger: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="15" y1="9" x2="9" y2="15"></line><line x1="9" y1="9" x2="15" y2="15"></line></svg>',
+        warning: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>',
+        info: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>',
+    };
+    
     toast.innerHTML = `
-        <div class="toast-content">${escapeHtml(message)}</div>
+        <div class="toast-icon">${icons[type] || icons.info}</div>
+        <div class="toast-content">
+            ${title ? `<div class="toast-title">${escapeHtml(title)}</div>` : ''}
+            <div class="toast-message">${escapeHtml(message)}</div>
+        </div>
         <button class="toast-close" aria-label="Dismiss">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <line x1="18" y1="6" x2="6" y2="18"></line>
@@ -27,28 +34,22 @@ export function showToast(message, type = 'info', duration = 5000) {
         </button>
     `;
     
-    const closeBtn = toast.querySelector('.toast-close');
-    closeBtn.addEventListener('click', () => removeToast(toast));
+    toast.querySelector('.toast-close').addEventListener('click', () => removeToast(id));
     
-    container.appendChild(toast);
+    toastsContainer.appendChild(toast);
     
-    // Trigger animation
-    requestAnimationFrame(() => {
-        toast.style.opacity = '1';
-        toast.style.transform = 'translateX(0)';
-    });
+    // Auto-remove after 5 seconds
+    setTimeout(() => removeToast(id), 5000);
     
-    // Auto-remove
-    if (duration > 0) {
-        setTimeout(() => removeToast(toast), duration);
-    }
-    
-    return toast;
+    return id;
 }
 
-function removeToast(toast) {
-    toast.classList.add('removing');
-    setTimeout(() => toast.remove(), 200);
+function removeToast(id) {
+    const toast = document.getElementById(id);
+    if (toast) {
+        toast.style.animation = 'toast-in 200ms ease-out reverse';
+        setTimeout(() => toast.remove(), 200);
+    }
 }
 
 function escapeHtml(text) {
@@ -57,7 +58,6 @@ function escapeHtml(text) {
     return div.innerHTML;
 }
 
-export function toastSuccess(message, duration) { return showToast(message, 'success', duration); }
-export function toastError(message, duration) { return showToast(message, 'danger', duration); }
-export function toastWarning(message, duration) { return showToast(message, 'warning', duration); }
-export function toastInfo(message, duration) { return showToast(message, 'info', duration); }
+export function initializeToasts() {
+    // Already initialized by showToast
+}

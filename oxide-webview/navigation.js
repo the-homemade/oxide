@@ -1,24 +1,48 @@
-// Oxide Browser — Navigation (Address Bar in Sidebar)
+// Oxide Browser — Navigation Toolbar (Address Bar)
 
 import { state, showToast } from './app.js';
 import { navigateFrame, reloadFrame, goBackFrame, goForwardFrame, getFrameUrl } from './pageFrame.js';
 
 const elements = {
+    backBtn: null,
+    forwardBtn: null,
+    reloadBtn: null,
+    stopBtn: null,
     addressBar: null,
     searchSuggestions: null,
+    starBtn: null,
+    siteInfoBtn: null,
 };
 
 export function initializeNavigation() {
+    elements.backBtn = document.getElementById('back-btn');
+    elements.forwardBtn = document.getElementById('forward-btn');
+    elements.reloadBtn = document.getElementById('reload-btn');
+    elements.stopBtn = document.getElementById('stop-btn');
     elements.addressBar = document.getElementById('address-bar');
     elements.searchSuggestions = document.getElementById('search-suggestions');
+    elements.starBtn = document.getElementById('star-btn');
+    elements.siteInfoBtn = document.getElementById('site-info-btn');
     
     if (!elements.addressBar) return;
+    
+    // Navigation buttons
+    elements.backBtn?.addEventListener('click', goBack);
+    elements.forwardBtn?.addEventListener('click', goForward);
+    elements.reloadBtn?.addEventListener('click', reload);
+    elements.stopBtn?.addEventListener('click', stop);
     
     // Address bar
     elements.addressBar.addEventListener('focus', onAddressBarFocus);
     elements.addressBar.addEventListener('blur', onAddressBarBlur);
     elements.addressBar.addEventListener('keydown', onAddressBarKeydown);
     elements.addressBar.addEventListener('input', onAddressBarInput);
+    
+    // Star/bookmark button
+    elements.starBtn?.addEventListener('click', toggleBookmark);
+    
+    // Site info
+    elements.siteInfoBtn?.addEventListener('click', showSiteInfo);
     
     // Click outside to close suggestions
     document.addEventListener('click', (e) => {
@@ -28,9 +52,46 @@ export function initializeNavigation() {
     });
 }
 
+function goBack() {
+    goBackFrame();
+    const tabId = state.activeTabId;
+    if (tabId && window.oxide?.tabs?.goBack) {
+        window.oxide.tabs.goBack(tabId).catch(console.error);
+    }
+}
+
+function goForward() {
+    goForwardFrame();
+    const tabId = state.activeTabId;
+    if (tabId && window.oxide?.tabs?.goForward) {
+        window.oxide.tabs.goForward(tabId).catch(console.error);
+    }
+}
+
+function reload() {
+    reloadFrame(false);
+    const tabId = state.activeTabId;
+    if (tabId && window.oxide?.tabs?.reload) {
+        window.oxide.tabs.reload(tabId, false).catch(console.error);
+    }
+}
+
+function stop() {
+    const frame = document.getElementById('page-frame');
+    frame?.contentWindow?.stop?.();
+    
+    const tabId = state.activeTabId;
+    if (tabId && window.oxide?.tabs?.stop) {
+        window.oxide.tabs.stop(tabId).catch(console.error);
+    }
+}
+
 function onAddressBarFocus() {
     elements.addressBar?.select();
     showSuggestions('');
+    // Show reload button, hide stop button
+    elements.reloadBtn?.classList.remove('hidden');
+    elements.stopBtn?.classList.add('hidden');
 }
 
 function onAddressBarBlur() {
@@ -250,6 +311,44 @@ export function updateAddressBar(url, tabId) {
     if (elements.addressBar && tabId === state.activeTabId) {
         elements.addressBar.value = url;
     }
+    
+    // Update navigation button states
+    updateNavButtons(tabId);
+}
+
+function updateNavButtons(tabId) {
+    if (!elements.backBtn || !elements.forwardBtn) return;
+    
+    // Would check actual history state from iframe
+    // For now, just enable based on iframe history
+    try {
+        const frame = document.getElementById('page-frame');
+        if (frame?.contentWindow?.history) {
+            elements.backBtn.disabled = frame.contentWindow.history.length <= 1;
+            // Can't easily check forward state
+        }
+    } catch {
+        // Cross-origin, can't access
+    }
+}
+
+function toggleBookmark() {
+    const tabId = state.activeTabId;
+    if (!tabId) return;
+    
+    const tab = state.tabs.get(tabId);
+    if (tab && window.oxide?.bookmarks?.add) {
+        window.oxide.bookmarks.add({
+            title: tab.title,
+            url: tab.url,
+        }).then(() => showToast('Bookmark added', 'success'))
+          .catch(() => showToast('Failed to add bookmark', 'danger'));
+    }
+}
+
+function showSiteInfo() {
+    // Would show site permissions, connection info, etc.
+    showToast('Site info panel coming soon', 'info');
 }
 
 function escapeHtml(text) {

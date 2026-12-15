@@ -1,20 +1,17 @@
-// Oxide Browser — Version Information
-// This file is generated at build time
+// Oxide Browser — Version Info
 
-// Version will be replaced at build time by the build script
-export const VERSION = '__OXIDE_VERSION__';
-export const BUILD_DATE = '__OXIDE_BUILD_DATE__';
-export const COMMIT_HASH = '__OXIDE_COMMIT_HASH__';
-export const RUST_VERSION = '__OXIDE_RUST_VERSION__';
+export const version = '0.1.0';
+export const brandName = 'Oxide';
+export const buildDate = new Date().toISOString().split('T')[0];
 
 export function getVersion() {
-    return VERSION;
+    return version;
 }
 
-export function getFullVersion() {
-    return `${VERSION} (${BUILD_DATE})`;
+export function getBrandName() {
+    return brandName;
 }
 
 export function getUserAgent() {
-    return `Oxide/${VERSION} (${navigator.platform})`;
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Oxide/${version} Chrome/120.0.0.0 Safari/537.36`;
 }

@@ -1,23 +1,21 @@
-// Oxide Browser — Vertical Tab Strip Management
+// Oxide Browser — Horizontal Tab Strip Management
 
 import { state, showToast } from './app.js';
 import { navigateFrame } from './pageFrame.js';
 import { getNewTabPageDataUrl } from './newTabPage.js';
 
 const elements = {
-    tabsList: null,
+    tabsContainer: null,
+    tabGroupsBar: null,
     newTabBtn: null,
-    webPanels: null,
-    addPanelBtn: null,
 };
 
 export function initializeTabs() {
-    elements.tabsList = document.getElementById('tabs-list');
+    elements.tabsContainer = document.getElementById('tabs-container');
+    elements.tabGroupsBar = document.getElementById('tab-groups-bar');
     elements.newTabBtn = document.getElementById('new-tab-btn');
-    elements.webPanels = document.getElementById('web-panels');
-    elements.addPanelBtn = document.getElementById('add-panel-btn');
     
-    if (!elements.tabsList) return;
+    if (!elements.tabsContainer) return;
     
     // New tab button
     elements.newTabBtn?.addEventListener('click', createNewTab);
@@ -30,11 +28,8 @@ export function initializeTabs() {
         updateActiveTab(state.activeTabId);
     }
     
-    // Initialize web panels
-    initializeWebPanels();
-    
-    // Add panel button
-    elements.addPanelBtn?.addEventListener('click', showAddPanelModal);
+    // Set up drag and drop for tab reordering
+    setupTabDragDrop();
 }
 
 function createNewTab() {
@@ -48,17 +43,17 @@ function createNewTab() {
 }
 
 function renderTab(tab) {
-    if (!elements.tabsList) return;
+    if (!elements.tabsContainer) return;
     
     // Check if tab already exists
-    let tabEl = elements.tabsList.querySelector(`[data-tab-id="${tab.id}"]`);
+    let tabEl = elements.tabsContainer.querySelector(`[data-tab-id="${tab.id}"]`);
     if (tabEl) {
         updateTabUI(tab.id, tab);
         return;
     }
     
     tabEl = document.createElement('button');
-    tabEl.className = 'vertical-tab';
+    tabEl.className = 'tab';
     tabEl.dataset.tabId = tab.id;
     tabEl.setAttribute('role', 'tab');
     tabEl.setAttribute('aria-selected', 'false');
@@ -66,19 +61,22 @@ function renderTab(tab) {
     const isActive = tab.id === state.activeTabId;
     const isPinned = tab.pinned;
     const isDiscarded = tab.discarded;
+    const isLoading = tab.loading;
     
     if (isActive) tabEl.classList.add('active');
+    if (isPinned) tabEl.classList.add('pinned');
     if (isDiscarded) tabEl.classList.add('discarded');
     
     // Get favicon or generate letter
     const favicon = tab.favicon || getFaviconLetter(tab.title, tab.url);
     
     tabEl.innerHTML = `
-        <div class="vertical-tab-icon">${favicon.startsWith('<') ? favicon : `<img src="${favicon}" alt="" width="20" height="20">`}</div>
-        <span class="vertical-tab-title" title="${escapeHtml(tab.title)}">${escapeHtml(tab.title)}</span>
+        <div class="tab-favicon" style="background: var(--deep);">${favicon.startsWith('<') ? favicon : `<img src="${favicon}" alt="" width="14" height="14">`}</div>
+        <span class="tab-title" title="${escapeHtml(tab.title)}">${escapeHtml(tab.title)}</span>
+        ${isLoading ? '<div class="tab-loading"></div>' : ''}
         ${!isPinned ? `
-            <button class="vertical-tab-close" aria-label="Close tab" title="Close tab (Ctrl+W)">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <button class="tab-close" aria-label="Close tab" title="Close tab (Ctrl+W)">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <line x1="18" y1="6" x2="6" y2="18"></line>
                     <line x1="6" y1="6" x2="18" y2="18"></line>
                 </svg>
@@ -88,12 +86,12 @@ function renderTab(tab) {
     
     // Click to activate
     tabEl.addEventListener('click', (e) => {
-        if (e.target.closest('.vertical-tab-close')) return;
+        if (e.target.closest('.tab-close')) return;
         activateTab(tab.id);
     });
     
     // Close button
-    tabEl.querySelector('.vertical-tab-close')?.addEventListener('click', (e) => {
+    tabEl.querySelector('.tab-close')?.addEventListener('click', (e) => {
         e.stopPropagation();
         closeTab(tab.id);
     });
@@ -104,14 +102,12 @@ function renderTab(tab) {
         showTabContextMenu(e, tab);
     });
     
-    // Drag and drop
-    setupTabDragDrop(tabEl);
-    
-    elements.tabsList.appendChild(tabEl);
+    // Insert before new tab button
+    elements.tabsContainer.insertBefore(tabEl, elements.newTabBtn);
 }
 
 function updateTabUI(tabId, changes) {
-    const tabEl = elements.tabsList?.querySelector(`[data-tab-id="${tabId}"]`);
+    const tabEl = elements.tabsContainer?.querySelector(`[data-tab-id="${tabId}"]`);
     if (!tabEl) return;
     
     const tab = state.tabs.get(tabId);
@@ -120,41 +116,60 @@ function updateTabUI(tabId, changes) {
     Object.assign(tab, changes);
     
     if (changes.title) {
-        tabEl.querySelector('.vertical-tab-title').textContent = changes.title;
-        tabEl.querySelector('.vertical-tab-title').title = changes.title;
+        tabEl.querySelector('.tab-title').textContent = changes.title;
+        tabEl.querySelector('.tab-title').title = changes.title;
     }
     
     if (changes.favicon) {
-        const iconEl = tabEl.querySelector('.vertical-tab-icon');
+        const faviconEl = tabEl.querySelector('.tab-favicon');
         if (changes.favicon.startsWith('data:') || changes.favicon.startsWith('http')) {
-            iconEl.innerHTML = `<img src="${changes.favicon}" alt="" width="20" height="20">`;
+            faviconEl.innerHTML = `<img src="${changes.favicon}" alt="" width="14" height="14">`;
         } else {
-            iconEl.textContent = changes.favicon;
+            faviconEl.textContent = changes.favicon;
+        }
+    }
+    
+    if (changes.loading !== undefined) {
+        const loadingEl = tabEl.querySelector('.tab-loading');
+        if (changes.loading) {
+            if (!loadingEl) {
+                const newLoading = document.createElement('div');
+                newLoading.className = 'tab-loading';
+                tabEl.insertBefore(newLoading, tabEl.firstChild);
+            }
+        } else if (loadingEl) {
+            loadingEl.remove();
         }
     }
     
     if (changes.pinned !== undefined) {
-        const closeBtn = tabEl.querySelector('.vertical-tab-close');
+        tabEl.classList.toggle('pinned', changes.pinned);
+        const closeBtn = tabEl.querySelector('.tab-close');
         if (closeBtn) closeBtn.style.display = changes.pinned ? 'none' : '';
+        const title = tabEl.querySelector('.tab-title');
+        if (title) title.style.display = changes.pinned ? 'none' : '';
     }
     
     if (changes.discarded !== undefined) {
         tabEl.classList.toggle('discarded', changes.discarded);
+        const favicon = tabEl.querySelector('.tab-favicon');
+        if (favicon) favicon.style.filter = changes.discarded ? 'grayscale(1) opacity(0.5)' : '';
     }
 }
 
 function updateActiveTab(tabId) {
     state.activeTabId = tabId;
     
-    elements.tabsList?.querySelectorAll('.vertical-tab').forEach(el => {
+    elements.tabsContainer?.querySelectorAll('.tab').forEach(el => {
         const isActive = el.dataset.tabId === tabId;
         el.classList.toggle('active', isActive);
         el.setAttribute('aria-selected', isActive);
     });
     
-    // Update iframe
+    // Update address bar and navigate iframe
     const tab = state.tabs.get(tabId);
     if (tab) {
+        import('./navigation.js').then(({ updateAddressBar }) => updateAddressBar(tab.url, tabId));
         navigateFrame(tabId, tab.url);
     }
 }
@@ -172,12 +187,12 @@ function closeTab(tabId) {
 }
 
 function removeTabUI(tabId) {
-    const tabEl = elements.tabsList?.querySelector(`[data-tab-id="${tabId}"]`);
+    const tabEl = elements.tabsContainer?.querySelector(`[data-tab-id="${tabId}"]`);
     tabEl?.remove();
     
     // If we closed the active tab, activate another
     if (tabId === state.activeTabId) {
-        const remaining = elements.tabsList?.querySelector('.vertical-tab:not(.new-tab-btn)');
+        const remaining = elements.tabsContainer?.querySelector('.tab:not(.tab-new)');
         if (remaining) {
             activateTab(remaining.dataset.tabId);
         }
@@ -185,120 +200,129 @@ function removeTabUI(tabId) {
 }
 
 function showTabContextMenu(e, tab) {
-    // Would show context menu
+    // Would show a context menu with options like:
+    // - New tab
+    // - Close tab
+    // - Close other tabs
+    // - Close tabs to the right
+    // - Pin/Unpin
+    // - Mute/Unmute
+    // - Duplicate
+    // - Copy URL
     console.log('Tab context menu for:', tab.id);
 }
 
-function setupTabDragDrop(tabEl) {
-    tabEl.draggable = true;
+function setupTabDragDrop() {
+    let draggedTab = null;
     
-    tabEl.addEventListener('dragstart', (e) => {
-        tabEl.classList.add('dragging');
-        e.dataTransfer.effectAllowed = 'move';
-    });
-    
-    tabEl.addEventListener('dragend', () => {
-        tabEl.classList.remove('dragging');
-    });
-}
-
-elements.tabsList?.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    const target = e.target.closest('.vertical-tab:not(.new-tab-btn)');
-    if (target && !target.classList.contains('dragging')) {
-        const rect = target.getBoundingClientRect();
-        const mid = rect.top + rect.height / 2;
-        target.style.borderTop = '';
-        target.style.borderBottom = '';
-        if (e.clientY < mid) target.style.borderTop = '2px solid var(--accent)';
-        else target.style.borderBottom = '2px solid var(--accent)';
-    }
-});
-
-elements.tabsList?.addEventListener('dragleave', (e) => {
-    const target = e.target.closest('.vertical-tab');
-    if (target) {
-        target.style.borderTop = '';
-        target.style.borderBottom = '';
-    }
-});
-
-elements.tabsList?.addEventListener('drop', (e) => {
-    e.preventDefault();
-    const target = e.target.closest('.vertical-tab:not(.new-tab-btn)');
-    const dragged = elements.tabsList?.querySelector('.vertical-tab.dragging');
-    if (target && dragged && target !== dragged) {
-        target.style.borderTop = '';
-        target.style.borderBottom = '';
-        const draggedId = dragged.dataset.tabId;
-        const targetId = target.dataset.tabId;
-        const tabs = Array.from(elements.tabsList.querySelectorAll('.vertical-tab:not(.new-tab-btn)'));
-        const newIndex = tabs.indexOf(target) + (e.clientY < target.getBoundingClientRect().top + target.getBoundingClientRect().height / 2 ? 0 : 1);
-        if (window.oxide?.tabs?.move) {
-            window.oxide.tabs.move(draggedId, newIndex).catch(console.error);
+    elements.tabsContainer?.addEventListener('dragstart', (e) => {
+        const tab = e.target.closest('.tab');
+        if (tab && !tab.classList.contains('tab-new')) {
+            draggedTab = tab;
+            tab.classList.add('dragging');
+            e.dataTransfer.effectAllowed = 'move';
         }
-    }
-});
-
-/* ==========================================================================
-   Web Panels
-   ========================================================================== */
-
-function initializeWebPanels() {
-    if (!elements.webPanels) return;
+    });
     
-    // Load panels from config
-    const panels = state.config?.webPanels || [
-        { id: 'spotify', title: 'Spotify', url: 'https://open.spotify.com', icon: '🎵' },
-        { id: 'youtube', title: 'YouTube', url: 'https://youtube.com', icon: '▶️' },
-        { id: 'github', title: 'GitHub', url: 'https://github.com', icon: '🐙' },
-    ];
+    elements.tabsContainer?.addEventListener('dragend', (e) => {
+        const tab = e.target.closest('.tab');
+        if (tab) tab.classList.remove('dragging');
+        draggedTab = null;
+    });
     
-    renderWebPanels(panels);
-}
-
-function renderWebPanels(panels) {
-    if (!elements.webPanels) return;
+    elements.tabsContainer?.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        const target = e.target.closest('.tab');
+        if (target && target !== draggedTab && !target.classList.contains('tab-new')) {
+            const rect = target.getBoundingClientRect();
+            const mid = rect.left + rect.width / 2;
+            target.style.borderLeft = '';
+            target.style.borderRight = '';
+            if (e.clientX < mid) {
+                target.style.borderLeft = '2px solid var(--accent)';
+            } else {
+                target.style.borderRight = '2px solid var(--accent)';
+            }
+        }
+    });
     
-    elements.webPanels.innerHTML = panels.map(panel => `
-        <button class="web-panel" data-panel-id="${panel.id}" title="${escapeHtml(panel.title)}">
-            <span class="web-panel-icon">${escapeHtml(panel.icon)}</span>
-            <span class="web-panel-title">${escapeHtml(panel.title)}</span>
-        </button>
-    `).join('');
+    elements.tabsContainer?.addEventListener('dragleave', (e) => {
+        const target = e.target.closest('.tab');
+        if (target) {
+            target.style.borderLeft = '';
+            target.style.borderRight = '';
+        }
+    });
     
-    // Add click handlers
-    elements.webPanels.querySelectorAll('.web-panel').forEach(el => {
-        el.addEventListener('click', () => openWebPanel(el.dataset.panelId));
+    elements.tabsContainer?.addEventListener('drop', (e) => {
+        e.preventDefault();
+        const target = e.target.closest('.tab');
+        if (target && draggedTab && target !== draggedTab && !target.classList.contains('tab-new')) {
+            const rect = target.getBoundingClientRect();
+            const mid = rect.left + rect.width / 2;
+            const before = e.clientX < mid;
+            
+            target.style.borderLeft = '';
+            target.style.borderRight = '';
+            
+            // Move tab
+            if (window.oxide?.tabs?.move) {
+                const draggedId = draggedTab.dataset.tabId;
+                const targetId = target.dataset.tabId;
+                const tabs = Array.from(elements.tabsContainer.querySelectorAll('.tab:not(.tab-new)'));
+                const newIndex = tabs.indexOf(target) + (before ? 0 : 1);
+                window.oxide.tabs.move(draggedId, newIndex).catch(console.error);
+            }
+        }
     });
 }
 
-function openWebPanel(panelId) {
-    // Open in a new tab or in a split view
-    const panel = state.config?.webPanels?.find(p => p.id === panelId);
-    if (panel && window.oxide?.tabs?.create) {
-        window.oxide.tabs.create({ url: panel.url, background: false }).catch(console.error);
+// Tab group rendering
+export function renderTabGroups(groups) {
+    if (!elements.tabGroupsBar) return;
+    
+    elements.tabGroupsBar.innerHTML = '';
+    elements.tabGroupsBar.hidden = groups.length === 0;
+    
+    groups.forEach(group => {
+        const groupEl = document.createElement('button');
+        groupEl.className = 'tab-group-label';
+        groupEl.dataset.groupId = group.id;
+        if (group.collapsed) groupEl.classList.add('collapsed');
+        
+        groupEl.innerHTML = `
+            <span class="tab-group-color" style="background: ${group.color}"></span>
+            <span class="tab-group-name">${escapeHtml(group.label)}</span>
+            <span class="tab-group-count">${group.tab_ids.length}</span>
+            <button class="tab-group-toggle" aria-label="Toggle group">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+            </button>
+        `;
+        
+        groupEl.addEventListener('click', (e) => {
+            if (e.target.closest('.tab-group-toggle')) {
+                toggleTabGroup(group.id);
+            } else {
+                activateTabGroup(group.id);
+            }
+        });
+        
+        elements.tabGroupsBar.appendChild(groupEl);
+    });
+}
+
+function toggleTabGroup(groupId) {
+    if (window.oxide?.tabs?.updateGroup) {
+        window.oxide.tabs.updateGroup(groupId, { collapsed: true }).catch(console.error);
     }
 }
 
-function showAddPanelModal() {
-    // Simple prompt for now
-    const title = prompt('Panel name:');
-    if (!title) return;
-    const url = prompt('URL:');
-    if (!url) return;
-    const icon = prompt('Emoji icon:', '🌐') || '🌐';
-    
-    const newPanel = { id: 'panel-' + Date.now(), title, url, icon };
-    
-    if (window.oxide?.config?.addWebPanel) {
-        window.oxide.config.addWebPanel(newPanel).then(() => {
-            const panels = state.config?.webPanels || [];
-            panels.push(newPanel);
-            renderWebPanels(panels);
-            showToast('Web panel added', 'success');
-        }).catch(e => showToast('Failed to add panel: ' + e.message, 'danger'));
-    }
+function activateTabGroup(groupId) {
+    // Focus first tab in group
+    const group = Array.from(state.tabs.values()).find(t => t.group_id === groupId);
+    if (group) activateTab(group.id);
 }
 
 function getFaviconLetter(title, url) {
@@ -315,4 +339,20 @@ function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
     return div.innerHTML;
+}
+
+export function updateTabLoading(tabId, loading) {
+    const tabEl = elements.tabsContainer?.querySelector(`[data-tab-id="${tabId}"]`);
+    if (!tabEl) return;
+    
+    let loader = tabEl.querySelector('.tab-loading');
+    if (loading) {
+        if (!loader) {
+            loader = document.createElement('div');
+            loader.className = 'tab-loading';
+            tabEl.insertBefore(loader, tabEl.firstChild);
+        }
+    } else if (loader) {
+        loader.remove();
+    }
 }

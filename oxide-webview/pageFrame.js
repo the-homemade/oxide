@@ -195,6 +195,18 @@ export function goForwardFrame() {
 }
 
 /**
+ * Stop loading
+ */
+export function stopFrame() {
+    if (!elements.pageFrame) return;
+    try {
+        elements.pageFrame.contentWindow?.stop?.();
+    } catch (e) {
+        console.log('Cannot stop:', e);
+    }
+}
+
+/**
  * Get current frame URL
  */
 export function getFrameUrl() {
@@ -219,4 +231,28 @@ export function executeInFrame(script) {
     }
 }
 
-export { elements as pageFrameElements };</think>
+/**
+ * Get page text content
+ */
+export async function getPageText() {
+    if (!elements.pageFrame) return '';
+    try {
+        return await elements.pageFrame.contentWindow?.document?.body?.innerText || '';
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * Get page HTML content
+ */
+export async function getPageHtml() {
+    if (!elements.pageFrame) return '';
+    try {
+        return elements.pageFrame.contentWindow?.document?.documentElement?.outerHTML || '';
+    } catch {
+        return '';
+    }
+}
+
+export { elements as pageFrameElements };
