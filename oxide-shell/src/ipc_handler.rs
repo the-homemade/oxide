@@ -1,6 +1,7 @@
 //! IPC Handler — Routes messages between webview and engine
 
-use oxide_core::{Engine, OxideError, OxideResult, WindowId, TabId, TabConfig, NavigationId, TabGroupId, TabGroupChanges, ScriptWorld, ScreenshotFormat, ScreenshotArea, PrintOptions, NavigationType, RequestRule, ProtocolRequest, ProtocolResponse, WindowConfig};
+use oxide_core::{Engine, OxideError, OxideResult, WindowId, TabId, TabConfig, TabGroupId, TabGroupChanges, ScriptWorld, ScreenshotFormat, ScreenshotArea, PrintOptions, NavigationType, RequestRule, ProtocolRequest, ProtocolResponse, WindowConfig};
+use oxide_core::engine::{NavigationId, TabState, TabCloseReason};
 use oxide_core::ipc::{IpcCommand, IpcEvent, IpcMessage, IpcResponse, IpcHandler as IpcHandlerTrait};
 use crate::window::WindowManager;
 use tokio::sync::mpsc;
@@ -9,6 +10,7 @@ use tracing::{debug, error, info, warn};
 use serde_json;
 use std::collections::HashMap;
 use crate::app::AppCommand;
+use rand;
 
 /// Type for sending messages to webviews
 type WebviewSender = Arc<dyn Fn(WindowId, IpcMessage) -> std::pin::Pin<Box<dyn std::future::Future<Output = OxideResult<()>> + Send>> + Send + Sync>;
@@ -79,7 +81,7 @@ impl IpcHandler {
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
             
             // Forward to engine/app as AppCommand with response channel
-            let app_command = self.convert_command(window_id, command, correlation_id.clone(), response_tx)?;
+            let app_command = self.convert_command(window_id, command.clone(), correlation_id.clone(), response_tx)?;
             
             self.app_command_tx.send(app_command)
                 .map_err(|_| OxideError::Ipc("App command channel closed".into()))?;
@@ -90,6 +92,9 @@ impl IpcHandler {
             
             // Send response back to webview
             self.send_to_webview(window_id, IpcMessage::Response(response)).await?;
+            
+            // Emit events for UI synchronization
+            self.emit_command_events(window_id, &command).await?;
         } else {
             // Handle directly via engine using instance method (has access to webview sender)
             let correlation_id_for_engine = correlation_id.clone();
@@ -103,6 +108,69 @@ impl IpcHandler {
             self.send_to_webview(window_id, IpcMessage::Response(response)).await?;
         }
         
+        Ok(())
+    }
+    
+    /// Emit events to webview for UI synchronization after command execution
+    async fn emit_command_events(&self, window_id: WindowId, command: &IpcCommand) -> OxideResult<()> {
+        use IpcCommand::*;
+        use oxide_core::ipc::IpcEvent;
+        
+        match command {
+            TabCreate { config, .. } => {
+                // Tab was created - the webview needs to know the new tab ID
+                // The response already contains the tab ID, but we also emit an event
+                let event = IpcEvent::TabCreated {
+                    window_id,
+                    tab: oxide_core::engine::TabState {
+                        id: oxide_core::types::TabId(ulid::Ulid::new()), // Placeholder, actual ID in response
+                        index: 0,
+                        title: config.url.clone().unwrap_or("New Tab".into()),
+                        url: config.url.clone().unwrap_or("oxide://newtab".into()),
+                        favicon: None,
+                        loading: false,
+                        muted: false,
+                        pinned: config.pinned,
+                        group_id: config.group_id,
+                        is_private: config.private,
+                        discarded: false,
+                    },
+                };
+                self.send_event(window_id, event).await?;
+            }
+            TabClose { tab_id, .. } => {
+                let event = IpcEvent::TabClosed { window_id, tab_id: *tab_id, reason: oxide_core::engine::TabCloseReason::User };
+                self.send_event(window_id, event).await?;
+            }
+            TabActivate { tab_id, .. } => {
+                let event = IpcEvent::TabActivated { window_id, tab_id: *tab_id };
+                self.send_event(window_id, event).await?;
+            }
+            Navigate { tab_id, url, .. } => {
+                // Emit navigation started event
+                let event = IpcEvent::NavigationStarted {
+                    window_id,
+                    tab_id: *tab_id,
+                    navigation_id: oxide_core::engine::NavigationId(rand::random()),
+                    url: url.clone(),
+                    is_main_frame: true,
+                };
+                self.send_event(window_id, event).await?;
+                
+                // Also emit navigation finished (since iframe navigation is handled by JS)
+                // The webview JS will call navigateFrame locally
+                let event = IpcEvent::NavigationFinished {
+                    window_id,
+                    tab_id: *tab_id,
+                    navigation_id: oxide_core::engine::NavigationId(rand::random()),
+                    url: url.clone(),
+                    success: true,
+                    error: None,
+                };
+                self.send_event(window_id, event).await?;
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -146,12 +214,55 @@ impl IpcHandler {
     }
 
     async fn handle_engine_command(&self, window_id: WindowId, command: IpcCommand, correlation_id: String) {
+        let command_clone = command.clone();
         let response = match self.execute_engine_command(window_id, command).await {
             Ok(data) => IpcResponse::ok(correlation_id.clone(), data).unwrap_or_else(|e| IpcResponse::err(correlation_id, e.to_string())),
             Err(e) => IpcResponse::err(correlation_id, e.to_string()),
         };
         
         let _ = self.send_to_webview(window_id, IpcMessage::Response(response)).await;
+        
+        // Emit events for UI synchronization
+        let _ = self.emit_engine_command_events(window_id, &command_clone).await;
+    }
+    
+    /// Emit events for UI synchronization after engine command execution
+    async fn emit_engine_command_events(&self, window_id: WindowId, command: &IpcCommand) -> OxideResult<()> {
+        use IpcCommand::*;
+        use oxide_core::ipc::IpcEvent;
+        
+        match command {
+            TabActivate { tab_id, .. } => {
+                let event = IpcEvent::TabActivated { window_id, tab_id: *tab_id };
+                self.send_event(window_id, event).await?;
+            }
+            TabMove { tab_id, index, group_id, .. } => {
+                let event = IpcEvent::TabMoved { window_id, tab_id: *tab_id, index: *index, group_id: group_id.clone() };
+                self.send_event(window_id, event).await?;
+            }
+            TabPin { tab_id, pinned, .. } => {
+                let event = IpcEvent::TabPinned { window_id, tab_id: *tab_id, pinned: *pinned };
+                self.send_event(window_id, event).await?;
+            }
+            TabMute { tab_id, muted, .. } => {
+                let event = IpcEvent::TabMuted { window_id, tab_id: *tab_id, muted: *muted };
+                self.send_event(window_id, event).await?;
+            }
+            TabDiscard { tab_id, discarded, .. } => {
+                let event = IpcEvent::TabDiscarded { window_id, tab_id: *tab_id, discarded: *discarded };
+                self.send_event(window_id, event).await?;
+            }
+            TabReload { tab_id, .. } => {
+                // Navigation started/finished will be emitted by the engine
+                let _ = tab_id; // suppress unused warning
+            }
+            TabGoBack { tab_id, .. } | TabGoForward { tab_id, .. } => {
+                // Navigation events will be emitted by the engine
+                let _ = tab_id; // suppress unused warning
+            }
+            _ => {}
+        }
+        Ok(())
     }
     
     /// Static version for use in spawned tasks
