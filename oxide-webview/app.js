@@ -14,6 +14,8 @@ import { initializeModals } from './modals.js';
 import { initializeContextMenus } from './contextmenus.js';
 import { initializeDragDrop } from './dragdrop.js';
 import { initializeIPC } from './ipc.js';
+import { initializePageFrame } from './pageFrame.js';
+import { getNewTabPageDataUrl } from './newTabPage.js';
 import { getVersion } from './version.js';
 
 // Global state
@@ -46,6 +48,7 @@ export async function initializeApp() {
     // Initialize UI components
     initializeTabs();
     initializeNavigation();
+    initializePageFrame();  // Initialize iframe for page content
     initializeSidebar();
     initializeAI();
     initializeCommandBar();
@@ -181,13 +184,14 @@ function applyConfig(config) {
 
 async function createInitialTab() {
     try {
+        const newTabUrl = getNewTabPageDataUrl(state.config);
         if (window.oxide?.tabs?.create) {
             const tab = await window.oxide.tabs.create({
-                url: 'oxide://newtab',
+                url: newTabUrl,
                 background: false,
             });
             state.activeTabId = tab;
-            state.tabs.set(tab, { id: tab, url: 'oxide://newtab', title: 'New Tab' });
+            state.tabs.set(tab, { id: tab, url: newTabUrl, title: 'New Tab' });
         }
     } catch (e) {
         console.error('[Oxide] Failed to create initial tab:', e);

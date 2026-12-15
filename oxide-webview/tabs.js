@@ -1,6 +1,8 @@
 // Oxide Browser — Tab Strip Management
 
 import { state, getActiveTabId, showToast } from './app.js';
+import { navigateFrame } from './pageFrame.js';
+import { getNewTabPageDataUrl } from './newTabPage.js';
 
 const containers = {
     tabs: null,
@@ -31,9 +33,10 @@ export function initializeTabs() {
 }
 
 function createNewTab() {
+    const newTabUrl = getNewTabPageDataUrl(state.config);
     if (window.oxide?.tabs?.create) {
         window.oxide.tabs.create({
-            url: 'oxide://newtab',
+            url: newTabUrl,
             background: false,
         }).catch(e => showToast('Failed to create tab: ' + e.message, 'danger'));
     }
@@ -170,10 +173,12 @@ function updateActiveTab(tabId) {
         el.setAttribute('aria-selected', isActive);
     });
     
-    // Update address bar
+    // Update address bar and navigate iframe
     const tab = state.tabs.get(tabId);
     if (tab) {
         updateAddressBar(tab.url, tabId);
+        // Navigate iframe to this tab's URL
+        navigateFrame(tabId, tab.url);
     }
 }
 

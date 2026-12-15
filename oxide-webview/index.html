@@ -170,43 +170,11 @@
         
         <nav id="sidebar-nav" class="sidebar-nav" role="navigation" aria-label="Sidebar sections">
             <div class="sidebar-section">
-                <button id="nav-workspaces" class="sidebar-item" data-panel="workspaces" aria-label="Workspaces" title="Workspaces (Ctrl+Shift+W)">
+                <button id="nav-bookmarks" class="sidebar-item" data-panel="bookmarks" aria-label="Bookmarks" title="Bookmarks (Ctrl+Shift+B)">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <rect x="3" y="3" width="7" height="7" rx="1"></rect>
-                        <rect x="14" y="3" width="7" height="7" rx="1"></rect>
-                        <rect x="3" y="14" width="7" height="7" rx="1"></rect>
-                        <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+                        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
                     </svg>
-                    <span class="sidebar-label">Workspaces</span>
-                </button>
-            </div>
-            
-            <div class="sidebar-section">
-                <button id="nav-messengers" class="sidebar-item" data-panel="messengers" aria-label="Messengers" title="Messengers">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
-                    </svg>
-                    <span class="sidebar-label">Messengers</span>
-                    <span class="sidebar-badge" hidden>0</span>
-                </button>
-                <button id="nav-music" class="sidebar-item" data-panel="music" aria-label="Music" title="Music">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M9 18V5l12-2v13"></path>
-                        <circle cx="6" cy="18" r="3"></circle>
-                        <circle cx="18" cy="16" r="3"></circle>
-                    </svg>
-                    <span class="sidebar-label">Music</span>
-                </button>
-            </div>
-            
-            <div class="sidebar-section">
-                <button id="nav-reading-list" class="sidebar-item" data-panel="reading-list" aria-label="Reading List" title="Reading List">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
-                        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
-                    </svg>
-                    <span class="sidebar-label">Reading List</span>
-                    <span class="sidebar-badge" hidden>0</span>
+                    <span class="sidebar-label">Bookmarks</span>
                 </button>
                 <button id="nav-history" class="sidebar-item" data-panel="history" aria-label="History" title="History (Ctrl+H)">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -222,16 +190,6 @@
                         <line x1="12" y1="15" x2="12" y2="3"></line>
                     </svg>
                     <span class="sidebar-label">Downloads</span>
-                    <span class="sidebar-badge" hidden>0</span>
-                </button>
-            </div>
-            
-            <div class="sidebar-section">
-                <button id="nav-extensions" class="sidebar-item" data-panel="extensions" aria-label="Extensions" title="Extensions">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-                    </svg>
-                    <span class="sidebar-label">Extensions</span>
                 </button>
             </div>
         </nav>
@@ -240,7 +198,7 @@
             <button id="settings-btn" class="sidebar-item" aria-label="Settings" title="Settings">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <circle cx="12" cy="12" r="3"></circle>
-                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06-.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
                 </svg>
                 <span class="sidebar-label">Settings</span>
             </button>
@@ -249,52 +207,17 @@
     
     <!-- Sidebar Panels -->
     <div id="sidebar-panels" class="sidebar-panels" role="region" aria-label="Sidebar panels">
-        <div id="panel-workspaces" class="sidebar-panel" role="tabpanel" aria-label="Workspaces" hidden>
+        <div id="panel-bookmarks" class="sidebar-panel" role="tabpanel" aria-label="Bookmarks" hidden>
             <div class="panel-header">
-                <h3>Workspaces</h3>
-                <button id="new-workspace-btn" class="panel-action-btn" aria-label="New workspace">
+                <h3>Bookmarks</h3>
+                <button id="add-bookmark-btn" class="panel-action-btn" aria-label="Bookmark this page">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <line x1="12" y1="5" x2="12" y2="19"></line>
                         <line x1="5" y1="12" x2="19" y2="12"></line>
                     </svg>
                 </button>
             </div>
-            <div id="workspaces-list" class="workspace-list"></div>
-        </div>
-        
-        <div id="panel-messengers" class="sidebar-panel" role="tabpanel" aria-label="Messengers" hidden>
-            <div class="panel-header">
-                <h3>Messengers</h3>
-                <button id="add-messenger-btn" class="panel-action-btn" aria-label="Add messenger">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <line x1="12" y1="5" x2="12" y2="19"></line>
-                        <line x1="5" y1="12" x2="19" y2="12"></line>
-                    </svg>
-                </button>
-            </div>
-            <div id="messengers-list" class="messenger-list"></div>
-        </div>
-        
-        <div id="panel-music" class="sidebar-panel" role="tabpanel" aria-label="Music" hidden>
-            <div class="panel-header">
-                <h3>Music</h3>
-            </div>
-            <div id="music-player" class="music-player">
-                <div class="music-empty">No music playing</div>
-            </div>
-        </div>
-        
-        <div id="panel-reading-list" class="sidebar-panel" role="tabpanel" aria-label="Reading List" hidden>
-            <div class="panel-header">
-                <h3>Reading List</h3>
-                <button id="add-reading-btn" class="panel-action-btn" aria-label="Add current page">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <line x1="12" y1="5" x2="12" y2="19"></line>
-                        <line x1="5" y1="12" x2="19" y2="12"></line>
-                    </svg>
-                </button>
-            </div>
-            <div id="reading-list" class="reading-list"></div>
+            <div id="bookmarks-list" class="bookmarks-list"></div>
         </div>
         
         <div id="panel-history" class="sidebar-panel" role="tabpanel" aria-label="History" hidden>
@@ -325,143 +248,19 @@
             </div>
             <div id="downloads-list" class="downloads-list"></div>
         </div>
-        
-        <div id="panel-extensions" class="sidebar-panel" role="tabpanel" aria-label="Extensions" hidden>
-            <div class="panel-header">
-                <h3>Extensions</h3>
-                <button id="manage-extensions-btn" class="panel-action-btn" aria-label="Manage extensions">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <circle cx="12" cy="12" r="3"></circle>
-                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
-                    </svg>
-                </button>
-            </div>
-            <div id="extensions-list" class="extensions-list"></div>
-        </div>
     </div>
     
     <!-- Webview Container -->
     <main id="webview-container" class="webview-container" role="main">
-        <!-- The actual webview is embedded here by wry -->
-        <div id="webview-placeholder" class="webview-placeholder">
-            <!-- Webview will be inserted here -->
-        </div>
+        <!-- Page content loads in this iframe -->
+        <iframe 
+            id="page-frame" 
+            class="page-frame" 
+            src="about:blank"
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads allow-top-navigation-by-user-activation"
+            allowfullscreen
+        ></iframe>
     </main>
-    
-    <!-- Right Sidebar (AI Panel) -->
-    <aside id="ai-panel" class="ai-panel" role="complementary" aria-label="AI Assistant" hidden>
-        <div class="ai-panel-header">
-            <h3>AI Assistant</h3>
-            <div class="ai-panel-actions">
-                <button id="ai-model-select" class="ai-model-select" aria-label="Select model">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"></polygon>
-                        <path d="M12 22V12"></path>
-                        <path d="M22 13H12"></path>
-                        <path d="M12 8H2"></path>
-                    </svg>
-                    <span>Llama 3.3 70B</span>
-                </button>
-                <button id="ai-close" class="ai-close" aria-label="Close AI panel">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <line x1="18" y1="6" x2="6" y2="18"></line>
-                        <line x1="6" y1="6" x2="18" y2="18"></line>
-                    </svg>
-                </button>
-            </div>
-        </div>
-        
-        <div id="ai-quick-actions" class="ai-quick-actions" role="toolbar" aria-label="Quick actions">
-            <button class="ai-quick-action" data-action="summarize" aria-label="Summarize page">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                    <polyline points="14 2 14 8 20 8"></polyline>
-                    <line x1="16" y1="13" x2="8" y2="13"></line>
-                    <line x1="16" y1="17" x2="8" y2="17"></line>
-                    <polyline points="10 9 9 9 8 9"></polyline>
-                </svg>
-                <span>Summarize</span>
-            </button>
-            <button class="ai-quick-action" data-action="explain" aria-label="Explain selection">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <circle cx="12" cy="12" r="10"></circle>
-                    <path d="M12 16v-4"></path>
-                    <path d="M12 8h.01"></path>
-                </svg>
-                <span>Explain</span>
-            </button>
-            <button class="ai-quick-action" data-action="translate" aria-label="Translate">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
-                    <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
-                </svg>
-                <span>Translate</span>
-            </button>
-        </div>
-        
-        <div id="ai-chat" class="ai-chat" role="log" aria-label="Chat history" aria-live="polite">
-            <div class="ai-welcome">
-                <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                    <polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"></polygon>
-                    <path d="M12 22V12"></path>
-                    <path d="M22 13H12"></path>
-                    <path d="M12 8H2"></path>
-                </svg>
-                <h4>How can I help?</h4>
-                <p>Ask me anything about this page, or try a quick action above.</p>
-            </div>
-            <!-- Chat messages inserted here -->
-        </div>
-        
-        <div id="ai-agent-status" class="ai-agent-status" hidden role="status" aria-label="Agent status">
-            <div class="agent-status-header">
-                <span class="agent-status-title">Agent Working</span>
-                <div class="agent-status-controls">
-                    <button id="agent-pause" class="agent-btn" aria-label="Pause agent">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <rect x="6" y="4" width="4" height="16"></rect>
-                            <rect x="14" y="4" width="4" height="16"></rect>
-                        </svg>
-                    </button>
-                    <button id="agent-stop" class="agent-btn danger" aria-label="Stop agent">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <rect x="3" y="3" width="18" height="18" rx="2"></rect>
-                        </svg>
-                    </button>
-                </div>
-            </div>
-            <div id="agent-steps" class="agent-steps"></div>
-        </div>
-        
-        <form id="ai-input-form" class="ai-input-form" aria-label="AI input">
-            <div class="ai-input-wrapper">
-                <button id="ai-attach" class="ai-input-btn" aria-label="Attach page context" title="Include page content">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                        <polyline points="17 8 12 3 7 8"></polyline>
-                        <line x1="12" y1="3" x2="12" y2="15"></line>
-                    </svg>
-                </button>
-                <textarea 
-                    id="ai-input" 
-                    name="ai-input"
-                    class="ai-input" 
-                    placeholder="Ask me anything..." 
-                    aria-label="Message"
-                    rows="1"
-                    spellcheck="true"
-                ></textarea>
-            </div>
-            <div class="ai-input-actions">
-                <button type="submit" id="ai-send" class="ai-send-btn" aria-label="Send message">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <line x1="22" y1="2" x2="11" y2="13"></line>
-                        <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
-                    </svg>
-                </button>
-            </div>
-        </form>
-    </aside>
     
     <!-- Command Bar -->
     <div id="command-bar" class="command-bar" role="dialog" aria-label="Command bar" hidden>

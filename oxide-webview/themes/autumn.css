@@ -1,37 +1,177 @@
-/* Oxide Theme — Autumn (Default) */
-/* Warm autumn dark theme */
+/* Oxide Theme — Simple Clean Theme */
+/* Light/Dark mode following system preference */
 
 :root {
-    /* Core Colors */
-    --bg: #1E1510;
-    --bg-elevated: #2A1D14;
-    --surface: #2A1D14;
-    --surface-hover: #34251A;
-    --surface-active: #3D2A1D;
-    --sidebar: #150E0A;
-    --sidebar-hover: #1D120D;
-    --border: #54402E;
-    --border-light: #6B5138;
-    --text: #F4E8D8;
-    --text-muted: #BFA98F;
-    --text-dim: #8B7355;
-    --accent: #EE8434;
-    --accent-hover: #F59B5A;
-    --accent-muted: #EE843420;
-    --danger: #EF4444;
-    --danger-hover: #F87171;
-    --danger-muted: #EF444420;
-    --success: #22C55E;
-    --success-hover: #4ADE80;
-    --success-muted: #22C55E20;
-    --warning: #F59E0B;
-    --warning-hover: #FBBF24;
-    --warning-muted: #F59E0B20;
-    --info: #3B82F6;
-    --info-hover: #60A5FA;
-    --info-muted: #3B82F620;
+    /* Light mode (default) */
+    --bg: #faf9f5;
+    --bg-elevated: #ffffff;
+    --surface: #ffffff;
+    --surface-hover: #f5f4ef;
+    --surface-active: #e8e6e1;
+    --sidebar: #faf9f5;
+    --sidebar-hover: #f0efe9;
+    --border: #e8e6e1;
+    --border-light: #dcdad5;
+    --text: #1f1e1d;
+    --text-muted: #6b6a68;
+    --text-dim: #a8a6a1;
+    --accent: #c4530e;
+    --accent-hover: #b4530e;
+    --accent-muted: #c4530e15;
+    --danger: #dc2626;
+    --danger-hover: #ef4444;
+    --danger-muted: #dc262615;
+    --success: #16a34a;
+    --success-hover: #22c55e;
+    --success-muted: #16a34a15;
+    --warning: #ca8a04;
+    --warning-hover: #eab308;
+    --warning-muted: #ca8a0415;
+    --info: #2563eb;
+    --info-hover: #3b82f6;
+    --info-muted: #2563eb15;
     
-    /* Seasonal Effects */
-    --seasonal-leaf-color: #EE8434;
-    --seasonal-particle-opacity: 0.15;
+    /* Spacing */
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+    --space-6: 24px;
+    --space-8: 32px;
+    
+    /* Border radius */
+    --radius-sm: 4px;
+    --radius: 8px;
+    --radius-lg: 12px;
+    --radius-xl: 16px;
+    --radius-full: 9999px;
+    
+    /* Shadows */
+    --shadow-sm: 0 1px 2px rgba(0,0,0,0.05);
+    --shadow: 0 1px 3px rgba(0,0,0,0.1), 0 1px 2px rgba(0,0,0,0.06);
+    --shadow-lg: 0 10px 15px -3px rgba(0,0,0,0.1), 0 4px 6px -2px rgba(0,0,0,0.05);
+    --shadow-xl: 0 20px 25px -5px rgba(0,0,0,0.1), 0 10px 10px -5px rgba(0,0,0,0.04);
+    
+    /* Transitions */
+    --transition-fast: 100ms ease;
+    --transition: 150ms ease;
+    --transition-slow: 250ms ease;
+    
+    /* Z-index */
+    --z-dropdown: 100;
+    --z-modal: 200;
+    --z-toast: 300;
+    --z-tooltip: 400;
+    --z-command-bar: 500;
+    
+    /* Sidebar */
+    --sidebar-width: 280px;
+    --sidebar-collapsed-width: 56px;
+    --sidebar-panel-width: 360px;
+    
+    /* Tab strip */
+    --tab-height: 36px;
+    --tab-min-width: 180px;
+    --tab-max-width: 280px;
+    --tab-pinned-width: 44px;
+    
+    /* Toolbar */
+    --toolbar-height: 44px;
+    --addressbar-height: 36px;
+}
+
+/* Dark mode */
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg: #1e1d1a;
+        --bg-elevated: #292520;
+        --surface: #292520;
+        --surface-hover: #2f2b25;
+        --surface-active: #3a3530;
+        --sidebar: #1e1d1a;
+        --sidebar-hover: #24221f;
+        --border: #44403c;
+        --border-light: #57534e;
+        --text: #f5f4ef;
+        --text-muted: #a8a6a1;
+        --text-dim: #78716c;
+        --accent: #f59e0b;
+        --accent-hover: #fbbf24;
+        --accent-muted: #f59e0b15;
+        --danger: #ef4444;
+        --danger-hover: #f87171;
+        --danger-muted: #ef444415;
+        --success: #22c55e;
+        --success-hover: #4ade80;
+        --success-muted: #22c55e15;
+        --warning: #f59e0b;
+        --warning-hover: #fbbf24;
+        --warning-muted: #f59e0b15;
+        --info: #3b82f6;
+        --info-hover: #60a5fa;
+        --info-muted: #3b82f615;
+    }
+}
+
+/* Force light mode class */
+html.light {
+    --bg: #faf9f5;
+    --bg-elevated: #ffffff;
+    --surface: #ffffff;
+    --surface-hover: #f5f4ef;
+    --surface-active: #e8e6e1;
+    --sidebar: #faf9f5;
+    --sidebar-hover: #f0efe9;
+    --border: #e8e6e1;
+    --border-light: #dcdad5;
+    --text: #1f1e1d;
+    --text-muted: #6b6a68;
+    --text-dim: #a8a6a1;
+    --accent: #c4530e;
+    --accent-hover: #b4530e;
+    --accent-muted: #c4530e15;
+    --danger: #dc2626;
+    --danger-hover: #ef4444;
+    --danger-muted: #dc262615;
+    --success: #16a34a;
+    --success-hover: #22c55e;
+    --success-muted: #16a34a15;
+    --warning: #ca8a04;
+    --warning-hover: #eab308;
+    --warning-muted: #ca8a0415;
+    --info: #2563eb;
+    --info-hover: #3b82f6;
+    --info-muted: #2563eb15;
+}
+
+/* Force dark mode class */
+html.dark {
+    --bg: #1e1d1a;
+    --bg-elevated: #292520;
+    --surface: #292520;
+    --surface-hover: #2f2b25;
+    --surface-active: #3a3530;
+    --sidebar: #1e1d1a;
+    --sidebar-hover: #24221f;
+    --border: #44403c;
+    --border-light: #57534e;
+    --text: #f5f4ef;
+    --text-muted: #a8a6a1;
+    --text-dim: #78716c;
+    --accent: #f59e0b;
+    --accent-hover: #fbbf24;
+    --accent-muted: #f59e0b15;
+    --danger: #ef4444;
+    --danger-hover: #f87171;
+    --danger-muted: #ef444415;
+    --success: #22c55e;
+    --success-hover: #4ade80;
+    --success-muted: #22c55e15;
+    --warning: #f59e0b;
+    --warning-hover: #fbbf24;
+    --warning-muted: #f59e0b15;
+    --info: #3b82f6;
+    --info-hover: #60a5fa;
+    --info-muted: #3b82f615;
 }

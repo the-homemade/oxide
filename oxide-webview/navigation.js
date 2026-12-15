@@ -1,6 +1,7 @@
 // Oxide Browser — Navigation Toolbar
 
 import { state, showToast } from './app.js';
+import { navigateFrame, reloadFrame, goBackFrame, goForwardFrame, getFrameUrl } from './pageFrame.js';
 
 const elements = {
     backBtn: null,
@@ -54,6 +55,8 @@ export function initializeNavigation() {
 }
 
 function goBack() {
+    goBackFrame();
+    // Also notify Rust for history tracking
     const tabId = state.activeTabId;
     if (tabId && window.oxide?.tabs?.goBack) {
         window.oxide.tabs.goBack(tabId).catch(console.error);
@@ -61,6 +64,8 @@ function goBack() {
 }
 
 function goForward() {
+    goForwardFrame();
+    // Also notify Rust for history tracking
     const tabId = state.activeTabId;
     if (tabId && window.oxide?.tabs?.goForward) {
         window.oxide.tabs.goForward(tabId).catch(console.error);
@@ -68,6 +73,8 @@ function goForward() {
 }
 
 function reload() {
+    reloadFrame(false);
+    // Also notify Rust
     const tabId = state.activeTabId;
     if (tabId && window.oxide?.tabs?.reload) {
         window.oxide.tabs.reload(tabId, false).catch(console.error);
@@ -77,9 +84,7 @@ function reload() {
 function goHome() {
     const tabId = state.activeTabId;
     const homeUrl = state.config?.toolbar?.home_url || 'https://duckduckgo.com';
-    if (tabId && window.oxide?.tabs?.navigate) {
-        window.oxide.tabs.navigate(tabId, homeUrl).catch(console.error);
-    }
+    navigateToUrl(tabId, homeUrl);
 }
 
 function onAddressBarFocus() {
@@ -139,13 +144,20 @@ function navigateFromAddressBar() {
         }
     }
     
+    navigateToUrl(tabId, url);
+    hideSuggestions();
+}
+
+function navigateToUrl(tabId, url) {
+    // Navigate the iframe
+    navigateFrame(tabId, url);
+    
+    // Also notify Rust for state tracking (history, tab state, etc.)
     if (window.oxide?.tabs?.navigate) {
         window.oxide.tabs.navigate(tabId, url).catch(err => {
             showToast('Navigation failed: ' + err.message, 'danger');
         });
     }
-    
-    hideSuggestions();
 }
 
 function handleBang(input, tabId) {
