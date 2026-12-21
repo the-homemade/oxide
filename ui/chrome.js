@@ -410,7 +410,8 @@
     paletteItems: [],
     themeEditorOpen: false,
     themePreview: null,
-    accentOverride: null,
+    themeSavePending: false,
+    themeEditorCreatingNew: false,
   };
 
   function activeTab() { return state.tabs.find((t) => t.id === state.activeTabId) || state.tabs[0] || null; }
@@ -779,8 +780,22 @@
         applyThemeCatalog(ev.catalog || ev);
         break;
       case "ThemeExported": toast("Exported theme to " + (ev.path || "Downloads")); return;
+      case "ThemeSaved":
+        ui.themeSavePending = false;
+        ui.themeEditorCreatingNew = false;
+        if (ui.themeEditorOpen) closeThemeEditor(false);
+        break;
+      case "ThemeDuplicated":
+        if (ev.theme) openThemeEditor(ev.theme);
+        break;
+      case "OverlayClosed":
+        closeChromeOverlays(false);
+        return;
       case "Toast": toast(ev.message || ""); return;
-      case "Error": toast(ev.message || "Something went wrong"); return;
+      case "Error":
+        ui.themeSavePending = false;
+        toast(ev.message || "Something went wrong");
+        return;
       default: console.warn("[oxide] unknown event", name); return;
     }
     renderAll();
@@ -803,6 +818,7 @@
     else if (["togglebookmarksbar", "bookmarksbar"].includes(a)) toggleBookmarksBar();
     else if (["bookmark", "togglebookmark", "bookmarkpage"].includes(a)) toggleBookmark();
     else if (["menu"].includes(a)) togglePopover($("#menu-pop"), $("#menu-btn"));
+    else if (["closeoverlays", "overlayclosed"].includes(a)) closeChromeOverlays(false);
     else if (["commandpalette", "palette", "commands"].includes(a)) openPalette();
     else console.warn("[oxide] unknown shortcut action", action);
   }
@@ -1641,11 +1657,16 @@
   }
 
   function applyAppearance() {
-    applyThemeTokens(ui.themePreview || currentTheme());
-    if (!ui.themePreview && ui.accentOverride) {
-      document.documentElement.style.setProperty("--accent", ui.accentOverride);
+    const theme = ui.themePreview || currentTheme();
+    applyThemeTokens(theme);
+    const custom = !!(theme && theme.builtin === false);
+    const preset = ACCENTS.find((x) => x.id === state.settings.accent);
+    if (!ui.themePreview && !custom && preset) {
+      document.documentElement.setAttribute("data-accent", preset.id);
+      document.documentElement.style.setProperty("--accent", preset.color);
+    } else {
+      document.documentElement.removeAttribute("data-accent");
     }
-    document.documentElement.removeAttribute("data-accent");
   }
 
   // ---------------------------- New tab ----------------------------
@@ -2576,8 +2597,6 @@
       if (seg) { const key = seg.parentElement.dataset.settingSeg; if (key !== "theme") setSetting(key, seg.dataset.value); return; }
       const acc = e.target.closest("[data-accent-pick]");
       if (acc) {
-        const preset = ACCENTS.find((x) => x.id === acc.dataset.accentPick);
-        ui.accentOverride = preset ? preset.color : null;
         setSetting("accent", acc.dataset.accentPick);
         applyAppearance();
         return;
@@ -2727,18 +2746,19 @@
         return;
       }
       if (!mod) {
-        if (e.altKey && key === "ArrowLeft") { e.preventDefault(); navAction("back"); }
-        if (e.altKey && key === "ArrowRight") { e.preventDefault(); navAction("forward"); }
-        if (key === "F5") { e.preventDefault(); navAction("reload"); }
+        if (e.altKey && key === "ArrowLeft") { e.preventDefault(); closeChromeOverlays(true); navAction("back"); }
+        if (e.altKey && key === "ArrowRight") { e.preventDefault(); closeChromeOverlays(true); navAction("forward"); }
+        if (key === "F5") { e.preventDefault(); closeChromeOverlays(true); navAction("reload"); }
         if (key === "F3") { e.preventDefault(); if (!ui.findOpen) openFind(); else findStep(e.shiftKey ? -1 : 1); }
         return;
       }
       const k = key.toLowerCase();
+      if (k === "k" && !e.shiftKey && !e.altKey) { e.preventDefault(); if (ui.paletteOpen) closePalette(); else openPalette(); return; }
+      closeChromeOverlays(true);
       if (k === "t" && e.shiftKey) { e.preventDefault(); reopenClosedTab(); return; }
       if (k === "t") { e.preventDefault(); newTab(); return; }
       if (k === "w") { e.preventDefault(); const t = activeTab(); if (t) closeTab(t.id); return; }
       if (k === "l") { e.preventDefault(); focusAddress(); return; }
-      if (k === "k" && !e.shiftKey && !e.altKey) { e.preventDefault(); if (ui.paletteOpen) closePalette(); else openPalette(); return; }
       if (k === "f") { e.preventDefault(); openFind(); return; }
       if (k === "r" && e.altKey) { e.preventDefault(); sendIpc("reader.toggle"); return; }
       if (k === "r" && !e.altKey) { e.preventDefault(); navAction("reload"); return; }
@@ -2926,7 +2946,6 @@
     state.themes = themes.map((t) => Object.assign({ builtin: false, author: "", description: "" }, t, { colors: Object.assign({}, t.colors || {}) }));
     if (catalog.active) state.settings.activeTheme = String(catalog.active);
     state.themeCanEdit = catalog.can_edit !== false && !state.private;
-    ui.accentOverride = null;
     applyAppearance();
   }
   function themeById(id) {
@@ -2940,12 +2959,14 @@
     const active = state.settings.activeTheme || "warm-autumn";
     const edit = canEditThemes();
     let html = '<div class="card"><h3>Themes</h3><p class="card-desc">Apply a built-in palette or a custom <code>.tob</code> theme. Colors are applied as CSS tokens only.</p>';
-    html += '<div class="theme-toolbar">';
-    html += '<button class="btn small" data-theme-act="import"' + (edit ? "" : " disabled") + ">Import .tob</button>";
-    html += '<button class="btn small" data-theme-act="export-current">Export current .tob</button>';
-    html += '<button class="btn small" data-theme-act="new"' + (edit ? "" : " disabled") + ">New custom theme</button>";
-    html += "</div>";
-    if (state.private) html += '<p class="card-desc">Private windows can switch themes for this session. Saving, importing, and deleting custom themes is disabled.</p>';
+    if (edit) {
+      html += '<div class="theme-toolbar">';
+      html += '<button class="btn small" data-theme-act="import">Import .tob</button>';
+      html += '<button class="btn small" data-theme-act="export-current">Export current .tob</button>';
+      html += '<button class="btn small" data-theme-act="new">New custom theme</button>';
+      html += "</div>";
+    }
+    if (state.private) html += '<p class="card-desc">Private windows can switch themes for this session. Saving, importing, exporting, and deleting custom themes is disabled.</p>';
     html += '<div class="theme-grid">';
     html += themes.map((t) => {
       const c = t.colors || {};
@@ -2959,10 +2980,10 @@
         (isActive ? '<span class="theme-badge active">Active</span>' : "") + "</div>" +
         '<div class="theme-actions">' +
         '<button class="btn small" data-theme-act="apply">Apply</button>' +
-        '<button class="btn small" data-theme-act="duplicate"' + (edit ? "" : " disabled") + ">Duplicate &amp; Customize</button>" +
-        (!t.builtin ? '<button class="btn small" data-theme-act="edit"' + (edit ? "" : " disabled") + ">Edit</button>" : "") +
-        (!t.builtin ? '<button class="btn small" data-theme-act="delete"' + (edit ? "" : " disabled") + ">Delete</button>" : "") +
-        '<button class="btn small" data-theme-act="export">Export .tob</button>' +
+        (edit ? '<button class="btn small" data-theme-act="duplicate">Duplicate &amp; Customize</button>' : "") +
+        (edit && !t.builtin ? '<button class="btn small" data-theme-act="edit">Edit</button>' : "") +
+        (edit && !t.builtin ? '<button class="btn small" data-theme-act="delete">Delete</button>' : "") +
+        (edit ? '<button class="btn small" data-theme-act="export">Export .tob</button>' : "") +
         "</div></article>";
     }).join("");
     html += "</div></div>";
@@ -2978,7 +2999,7 @@
     const id = card ? card.dataset.themeId : (state.settings.activeTheme || "warm-autumn");
     if (act === "import") { const inp = $("#theme-import-input"); if (inp) inp.click(); return true; }
     if (act === "export-current") { exportTheme(state.settings.activeTheme || "warm-autumn"); return true; }
-    if (act === "new") { openThemeEditor(null); return true; }
+    if (act === "new") { openThemeEditor(null, true); return true; }
     if (act === "apply") { applyThemeId(id); return true; }
     if (act === "duplicate") { duplicateTheme(id); return true; }
     if (act === "edit") { openThemeEditor(themeById(id)); return true; }
@@ -2987,7 +3008,6 @@
     return true;
   }
   function applyThemeId(id) {
-    ui.accentOverride = null;
     ui.themePreview = null;
     state.settings.activeTheme = id;
     sendIpc("themes.apply", { id });
@@ -2995,6 +3015,7 @@
     renderAll();
   }
   function exportTheme(id) {
+    if (state.private) { toast("Themes cannot be exported from a private window"); return; }
     sendIpc("themes.export", { id });
     if (demoMode) toast("Export writes a .tob file from the native app");
   }
@@ -3008,7 +3029,7 @@
       copy.id = (src.id || "theme") + "-copy";
       copy.name = (src.name || "Theme") + " Copy";
       state.themes = (state.themes || []).concat([copy]);
-      openThemeEditor(copy);
+      openThemeEditor(copy, false);
     }
   }
   function deleteTheme(id) {
@@ -3024,20 +3045,25 @@
       }
     });
   }
-  function openThemeEditor(theme) {
+  function openThemeEditor(theme, creatingNew) {
     if (!canEditThemes() && theme && !theme.builtin) { toast("Custom themes cannot be changed in a private window"); return; }
-    if (!canEditThemes() && !theme) { toast("Custom themes cannot be created in a private window"); return; }
+    if (!canEditThemes() && (!theme || creatingNew)) { toast("Custom themes cannot be created in a private window"); return; }
+    const isNew = !!creatingNew || !theme;
     const base = theme ? clone(theme) : clone(currentTheme());
-    if (!theme) {
+    if (isNew) {
       base.id = "";
-      base.name = "Custom Theme";
-      base.author = "";
-      base.description = "";
+      base.name = theme && theme.name ? theme.name : "Custom Theme";
+      if (!theme) {
+        base.author = "";
+        base.description = "";
+      }
       base.builtin = false;
     }
     ui.themeEditorOpen = true;
+    ui.themeEditorCreatingNew = isNew;
+    ui.themeSavePending = false;
     ui.themeEditorDraft = base;
-    ui.themeEditorOriginal = clone(currentTheme());
+    ui.themeEditorOriginal = clone(base);
     ui.themePreview = clone(base);
     renderThemeEditor();
     applyAppearance();
@@ -3093,20 +3119,23 @@
     }
     if (!String(d.name || "").trim()) { toast("Theme name is required"); return; }
     const theme = {
-      id: d.builtin ? undefined : (d.id || undefined),
+      id: (ui.themeEditorCreatingNew || d.builtin) ? undefined : (d.id || undefined),
       name: String(d.name).trim(),
       author: String(d.author || "").trim(),
       description: String(d.description || "").trim(),
       colors,
     };
+    ui.themeSavePending = true;
     sendIpc("themes.save", { theme });
     if (demoMode) {
       const saved = Object.assign({ format: "oxide-theme", version: 1, builtin: false, id: theme.id || ("custom-" + Date.now()) }, theme);
       state.themes = (state.themes || []).filter((t) => t.id !== saved.id).concat([saved]);
       state.settings.activeTheme = saved.id;
+      ui.themeSavePending = false;
+      ui.themeEditorCreatingNew = false;
+      closeThemeEditor(false);
+      renderAll();
     }
-    closeThemeEditor(false);
-    renderAll();
   }
   function wireThemes() {
     const backdrop = $("#theme-editor-backdrop");
@@ -3217,7 +3246,10 @@
       { id: "theme-editor", title: "Switch Theme / Open Theme Editor", subtitle: "Appearance", run: () => { ui.settingsSection = "appearance"; openUrl("oxide://settings", "current"); } },
       { id: "export-theme", title: "Export Current Theme as .tob", subtitle: currentTheme().name, run: () => exportTheme(state.settings.activeTheme || "warm-autumn") },
       { id: "import-theme", title: "Import .tob Theme", subtitle: "Appearance", run: () => { const inp = $("#theme-import-input"); if (inp) inp.click(); } },
-    ];
+    ].filter((a) => {
+      if (!state.private) return true;
+      return ["passwords", "lock-vault", "export-theme", "import-theme"].indexOf(a.id) < 0;
+    });
   }
   function buildPaletteItems(query) {
     const items = [];
@@ -3264,6 +3296,21 @@
     const backdrop = $("#palette-backdrop");
     if (backdrop) backdrop.hidden = true;
     syncOverlay();
+  }
+  function closeChromeOverlays(notify) {
+    if (ui.paletteOpen) {
+      ui.paletteOpen = false;
+      const backdrop = $("#palette-backdrop");
+      if (backdrop) backdrop.hidden = true;
+    }
+    if (ui.themeEditorOpen) {
+      ui.themeEditorOpen = false;
+      ui.themePreview = null;
+      const editor = $("#theme-editor-backdrop");
+      if (editor) editor.hidden = true;
+      applyAppearance();
+    }
+    if (notify !== false) syncOverlay();
   }
   function renderPaletteResults() {
     const list = $("#palette-list");

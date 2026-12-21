@@ -407,11 +407,16 @@ pub fn run(start_private: bool) -> Result<(), String> {
             roots: AssetRoots::locate(),
             shortcuts_path: shortcuts_file(),
             vault,
-            themes: ThemeStore::load(
-                config::themes_dir().unwrap_or_else(|| {
+            themes: {
+                let dir = config::themes_dir().unwrap_or_else(|| {
                     std::env::temp_dir().join(crate::brand::APP_DIR_NAME).join("themes")
-                }),
-            ),
+                });
+                if start_private {
+                    ThemeStore::load_readonly(dir)
+                } else {
+                    ThemeStore::load(dir)
+                }
+            },
         },
         windows: HashMap::new(),
         normal_context,
@@ -584,6 +589,7 @@ impl App {
             spawn_filter_updates(self.proxy.clone(), self.filter_stop.clone());
             self.filter_updates_started = true;
         }
+        self.shared.themes.enable_persistence();
     }
 
     fn open_window(
@@ -984,6 +990,18 @@ impl App {
         }
     }
 
+    fn dismiss_chrome_overlays(&mut self, wid: WindowId) {
+        let was_open = self.windows.get(&wid).map(|w| w.overlay).unwrap_or(false);
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.overlay = false;
+            if was_open {
+                let cfg = w.config(&self.shared.config).clone();
+                w.relayout(&cfg);
+                w.emit(ChromeEvent::OverlayClosed);
+            }
+        }
+    }
+
     fn send_themes(&mut self, wid: WindowId) {
         let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
         let active = self.config_for(wid).active_theme.clone();
@@ -1044,6 +1062,7 @@ impl App {
                 self.broadcast_settings();
                 self.broadcast_themes();
                 if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::ThemeSaved { theme: theme.clone() });
                     w.emit(ChromeEvent::Toast { message: format!("Saved theme “{}”", theme.name) });
                 }
             }
@@ -1085,6 +1104,7 @@ impl App {
             Ok(theme) => {
                 self.broadcast_themes();
                 if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::ThemeDuplicated { theme: theme.clone() });
                     w.emit(ChromeEvent::Toast {
                         message: format!("Duplicated as “{}”", theme.name),
                     });
@@ -1095,12 +1115,16 @@ impl App {
     }
 
     fn export_theme(&mut self, wid: WindowId, id: &str) {
-        let Some(theme) = self.shared.themes.get(id).or_else(|| {
-            let active = self.config_for(wid).active_theme.clone();
-            self.shared.themes.get(&active)
-        }) else {
-            self.theme_error(wid, themes::ThemeError::NotFound(id.into()));
+        if !themes::theme_export_allowed(self.window_is_private(wid)) {
+            self.theme_error(wid, themes::ThemeError::PrivateBlocked);
             return;
+        }
+        let theme = match themes::theme_for_export(&self.shared.themes, id) {
+            Ok(theme) => theme,
+            Err(e) => {
+                self.theme_error(wid, e);
+                return;
+            }
         };
         match themes::export_theme_to_dir(&theme, &config::downloads_dir()) {
             Ok(path) => {
@@ -1676,8 +1700,8 @@ impl App {
                     if !w.tabs.select(id) {
                         tracing::warn!(id, "SelectTab for unknown tab");
                     }
-                    w.overlay = false;
                 }
+                self.dismiss_chrome_overlays(wid);
                 self.ensure_active_view(wid);
                 self.sync_tabs(wid);
                 self.send_adblock_stats(wid);
@@ -1696,8 +1720,8 @@ impl App {
                 if let Some(tab) = tab {
                     if let Some(w) = self.windows.get_mut(&wid) {
                         w.tabs.select(tab);
-                        w.overlay = false;
                     }
+                    self.dismiss_chrome_overlays(wid);
                     self.navigate_tab(wid, tab, &input);
                 }
             }
@@ -2033,9 +2057,7 @@ impl App {
             IpcCommand::OpenInternalPage { page } => {
                 let tab = self.windows.get(&wid).and_then(|w| w.tabs.active_id());
                 if let Some(tab) = tab {
-                    if let Some(w) = self.windows.get_mut(&wid) {
-                        w.overlay = false;
-                    }
+                    self.dismiss_chrome_overlays(wid);
                     self.show_internal(wid, tab, page, true);
                 }
             }
@@ -2575,6 +2597,9 @@ impl App {
                 let _ = w.chrome.focus();
             }
         };
+        if !matches!(sc, Shortcut::CommandPalette) {
+            self.dismiss_chrome_overlays(wid);
+        }
         match sc {
             Shortcut::NewTab => self.on_command(target, wid, IpcCommand::NewTab { url: None }),
             Shortcut::CloseTab => self.close_tab(target, wid, None),
@@ -3326,6 +3351,8 @@ mod tests {
         assert!(themes::theme_edits_allowed(false));
         assert!(!themes::theme_persist_allowed(true));
         assert!(themes::theme_persist_allowed(false));
+        assert!(!themes::theme_export_allowed(true));
+        assert!(themes::theme_export_allowed(false));
     }
 
     #[test]

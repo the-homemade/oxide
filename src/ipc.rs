@@ -889,6 +889,13 @@ pub enum ChromeEvent {
     ThemeExported {
         path: String,
     },
+    ThemeSaved {
+        theme: crate::themes::Theme,
+    },
+    ThemeDuplicated {
+        theme: crate::themes::Theme,
+    },
+    OverlayClosed,
 }
 
 impl ChromeEvent {
@@ -1244,5 +1251,12 @@ mod tests {
         };
         let s = serde_json::to_string(&exported).unwrap();
         assert!(s.contains(r#""event":"ThemeExported""#));
+        let saved = ChromeEvent::ThemeSaved {
+            theme: crate::themes::default_theme(),
+        };
+        let s = serde_json::to_string(&saved).unwrap();
+        assert!(s.contains(r#""event":"ThemeSaved""#));
+        let closed = serde_json::to_string(&ChromeEvent::OverlayClosed).unwrap();
+        assert!(closed.contains(r#""event":"OverlayClosed""#));
     }
 }

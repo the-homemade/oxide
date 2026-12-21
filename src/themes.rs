@@ -30,8 +30,8 @@
 //! cannot smuggle CSS or HTML into the chrome.
 
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,8 @@ pub const MAX_ID_LEN: usize = 48;
 pub const DEFAULT_THEME_ID: &str = "warm-autumn";
 /// Directory name under the Oxide config directory.
 pub const THEMES_DIR_NAME: &str = "themes";
+/// Maximum number of custom `.tob` files loaded from disk.
+pub const MAX_CUSTOM_THEMES: usize = 200;
 
 /// Errors produced while parsing, validating, or storing themes.
 #[derive(Debug)]
@@ -399,12 +401,25 @@ pub fn slugify(input: &str) -> String {
     }
 }
 
+/// Windows reserved device stems that must never become theme filenames.
+pub fn is_windows_reserved_stem(id: &str) -> bool {
+    matches!(
+        id,
+        "con" | "prn" | "aux" | "nul"
+            | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
+            | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9"
+    )
+}
+
 /// True if `id` is a safe slug (`[a-z0-9-]`, no leading/trailing dash).
 pub fn is_safe_id(id: &str) -> bool {
     if id.is_empty() || id.len() > MAX_ID_LEN {
         return false;
     }
     if id.starts_with('-') || id.ends_with('-') {
+        return false;
+    }
+    if is_windows_reserved_stem(id) {
         return false;
     }
     id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
@@ -474,6 +489,9 @@ pub fn validate_theme(theme: &mut Theme) -> Result<(), ThemeError> {
         }
         theme.id = slug;
     }
+    if !is_safe_id(&theme.id) {
+        return Err(ThemeError::Invalid("invalid theme id".into()));
+    }
     theme.colors.normalize()?;
     theme.format = TOB_FORMAT.into();
     theme.version = TOB_VERSION;
@@ -496,25 +514,56 @@ pub fn theme_from_draft(draft: ThemeDraft) -> Result<Theme, ThemeError> {
     Ok(theme)
 }
 
+/// A custom theme loaded from disk, with the source file it came from.
+#[derive(Debug, Clone)]
+struct LoadedCustom {
+    theme: Theme,
+    path: PathBuf,
+}
+
 /// In-memory catalog of built-in + custom themes.
 #[derive(Debug, Clone)]
 pub struct ThemeStore {
     dir: PathBuf,
-    custom: Vec<Theme>,
+    custom: Vec<LoadedCustom>,
+    writable: bool,
 }
 
 impl ThemeStore {
     /// Loads custom themes from `dir`, creating it when missing.
     pub fn load(dir: PathBuf) -> Self {
-        let mut store = Self { dir, custom: Vec::new() };
-        if let Err(e) = store.ensure_dir() {
-            tracing::warn!(error = %e, "could not create themes directory");
+        Self::open(dir, true)
+    }
+
+    /// Loads themes without creating `<config>/themes` (private startup).
+    pub fn load_readonly(dir: PathBuf) -> Self {
+        Self::open(dir, false)
+    }
+
+    fn open(dir: PathBuf, writable: bool) -> Self {
+        let mut store = Self { dir, custom: Vec::new(), writable };
+        if writable {
+            if let Err(e) = store.ensure_dir() {
+                tracing::warn!(error = %e, "could not create themes directory");
+            }
         }
         store.reload();
         store
     }
 
+    /// Creates the themes directory and allows later writes.
+    pub fn enable_persistence(&mut self) {
+        self.writable = true;
+        if let Err(e) = self.ensure_dir() {
+            tracing::warn!(error = %e, "could not create themes directory");
+        }
+        self.reload();
+    }
+
     fn ensure_dir(&self) -> Result<(), ThemeError> {
+        if !self.writable {
+            return Ok(());
+        }
         fs::create_dir_all(&self.dir)?;
         harden_dir(&self.dir)?;
         Ok(())
@@ -532,6 +581,10 @@ impl ThemeStore {
             }
         };
         for entry in entries.flatten() {
+            if self.custom.len() >= MAX_CUSTOM_THEMES {
+                tracing::warn!(max = MAX_CUSTOM_THEMES, "custom theme cap reached; skipping remaining files");
+                break;
+            }
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("tob") {
                 continue;
@@ -542,28 +595,28 @@ impl ThemeStore {
                         tracing::warn!(id = %theme.id, "ignoring custom theme that collides with a built-in id");
                         continue;
                     }
-                    if self.custom.iter().any(|t| t.id == theme.id) {
+                    if self.custom.iter().any(|t| t.theme.id == theme.id) {
                         tracing::warn!(id = %theme.id, "ignoring duplicate custom theme id");
                         continue;
                     }
-                    self.custom.push(theme);
+                    self.custom.push(LoadedCustom { theme, path });
                 }
                 Err(e) => tracing::warn!(file = %path.display(), error = %e, "skipping invalid theme file"),
             }
         }
-        self.custom.sort_by_key(|a| a.name.to_lowercase());
+        self.custom.sort_by_key(|a| a.theme.name.to_lowercase());
     }
 
     /// Built-in themes followed by custom themes.
     pub fn all_themes(&self) -> Vec<Theme> {
         let mut out = builtin_themes();
-        out.extend(self.custom.iter().cloned());
+        out.extend(self.custom.iter().map(|c| c.theme.clone()));
         out
     }
 
     /// Looks up a theme by id.
     pub fn get(&self, id: &str) -> Option<Theme> {
-        builtin_by_id(id).or_else(|| self.custom.iter().find(|t| t.id == id).cloned())
+        builtin_by_id(id).or_else(|| self.custom.iter().find(|t| t.theme.id == id).map(|t| t.theme.clone()))
     }
 
     /// Resolves `id`, falling back to Warm Autumn when missing.
@@ -584,7 +637,7 @@ impl ThemeStore {
 
     fn unique_custom_id(&self, base: &str) -> String {
         let base = slugify(base);
-        if !is_builtin_id(&base) && self.get(&base).is_none() {
+        if is_safe_id(&base) && !is_builtin_id(&base) && self.get(&base).is_none() {
             return base;
         }
         for n in 2..10_000 {
@@ -613,14 +666,26 @@ impl ThemeStore {
         if is_builtin_id(&theme.id) {
             return Err(ThemeError::BuiltinImmutable(theme.id));
         }
+        if !self.writable {
+            return Err(ThemeError::PrivateBlocked);
+        }
         self.ensure_dir()?;
-        let path = self.path_for(&theme.id);
-        write_tob_atomic(&path, &theme)?;
-        if let Some(existing) = self.custom.iter_mut().find(|t| t.id == theme.id) {
-            *existing = theme.clone();
+        let path = self
+            .custom
+            .iter()
+            .find(|t| t.theme.id == theme.id)
+            .map(|t| t.path.clone())
+            .unwrap_or_else(|| self.path_for(&theme.id));
+        write_tob_atomic(&path, &theme, true)?;
+        if let Some(existing) = self.custom.iter_mut().find(|t| t.theme.id == theme.id) {
+            existing.theme = theme.clone();
+            existing.path = path;
         } else {
-            self.custom.push(theme.clone());
-            self.custom.sort_by_key(|a| a.name.to_lowercase());
+            if self.custom.len() >= MAX_CUSTOM_THEMES {
+                return Err(ThemeError::Invalid("too many custom themes".into()));
+            }
+            self.custom.push(LoadedCustom { theme: theme.clone(), path });
+            self.custom.sort_by_key(|a| a.theme.name.to_lowercase());
         }
         Ok(theme)
     }
@@ -658,12 +723,13 @@ impl ThemeStore {
         if !is_safe_id(id) {
             return Err(ThemeError::Invalid("invalid theme id".into()));
         }
-        let path = self.path_for(id);
+        let source = self.custom.iter().find(|t| t.theme.id == id).map(|t| t.path.clone());
+        let path = source.unwrap_or_else(|| self.path_for(id));
         if path.exists() {
             fs::remove_file(&path)?;
         }
         let before = self.custom.len();
-        self.custom.retain(|t| t.id != id);
+        self.custom.retain(|t| t.theme.id != id);
         if before == self.custom.len() && !path.exists() {
             return Err(ThemeError::NotFound(id.into()));
         }
@@ -690,8 +756,16 @@ pub fn theme_persist_allowed(private: bool) -> bool {
     !private
 }
 
+/// Private windows must not export `.tob` files.
+pub fn theme_export_allowed(private: bool) -> bool {
+    !private
+}
+
 fn load_tob_file(path: &Path) -> Result<Theme, ThemeError> {
-    let meta = fs::metadata(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ThemeError::Invalid("theme path is not a regular file".into()));
+    }
     if meta.len() as usize > MAX_TOB_BYTES {
         return Err(ThemeError::Invalid("theme file is too large".into()));
     }
@@ -699,17 +773,30 @@ fn load_tob_file(path: &Path) -> Result<Theme, ThemeError> {
     parse_tob(&raw)
 }
 
-fn write_tob_atomic(path: &Path, theme: &Theme) -> Result<(), ThemeError> {
+fn write_tob_atomic(path: &Path, theme: &Theme, harden_parent: bool) -> Result<(), ThemeError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
-        harden_dir(parent)?;
+        if harden_parent {
+            harden_dir(parent)?;
+        }
     }
     let text = theme.to_tob_string()?;
     if text.len() > MAX_TOB_BYTES {
         return Err(ThemeError::Invalid("serialized theme is too large".into()));
     }
-    let tmp = path.with_extension("tob.tmp");
-    fs::write(&tmp, text.as_bytes())?;
+    let tmp = path.with_extension(format!(
+        "tob.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
     harden_file(&tmp)?;
     if fs::rename(&tmp, path).is_err() {
         fs::remove_file(path).ok();
@@ -719,12 +806,20 @@ fn write_tob_atomic(path: &Path, theme: &Theme) -> Result<(), ThemeError> {
     Ok(())
 }
 
+/// Looks up a theme for export. Unknown ids are [`ThemeError::NotFound`].
+pub fn theme_for_export(store: &ThemeStore, id: &str) -> Result<Theme, ThemeError> {
+    store
+        .get(id)
+        .ok_or_else(|| ThemeError::NotFound(id.to_string()))
+}
+
 /// Writes `theme` to a collision-free `<slug>.tob` path in `downloads_dir`.
+/// Does not change permissions on `downloads_dir` itself.
 pub fn export_theme_to_dir(theme: &Theme, downloads_dir: &Path) -> Result<PathBuf, ThemeError> {
     fs::create_dir_all(downloads_dir)?;
     let filename = format!("{}.tob", slugify(&theme.id));
     let dest = unique_path(downloads_dir, &filename, &[]);
-    write_tob_atomic(&dest, theme)?;
+    write_tob_atomic(&dest, theme, false)?;
     Ok(dest)
 }
 
@@ -903,6 +998,21 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn export_does_not_chmod_destination_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("export-perms");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let theme = sample_custom();
+        let dest = export_theme_to_dir(&theme, &dir).unwrap();
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o755);
+        assert_eq!(file_mode, 0o600);
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn missing_active_theme_falls_back_to_warm_autumn() {
         let dir = temp_dir("fallback");
@@ -961,5 +1071,92 @@ mod tests {
         assert!(!is_safe_id("../etc"));
         assert!(!is_safe_id("Warm"));
         assert!(!is_safe_id("-lead"));
+        assert!(!is_safe_id("con"));
+        assert!(!is_safe_id("prn"));
+        assert!(!is_safe_id("aux"));
+        assert!(!is_safe_id("nul"));
+        assert!(!is_safe_id("com1"));
+        assert!(!is_safe_id("lpt9"));
+        assert!(is_windows_reserved_stem("com3"));
+        assert!(!is_windows_reserved_stem("copper-night"));
+    }
+
+    #[test]
+    fn reserved_theme_ids_are_rejected() {
+        let mut theme = sample_custom();
+        theme.id = "con".into();
+        assert!(validate_theme(&mut theme).is_err());
+        theme = sample_custom();
+        theme.id = "LPT1".into();
+        assert!(validate_theme(&mut theme).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_skips_symlinks_and_caps_loaded_files() {
+        let dir = temp_dir("symlink-cap");
+        let mut store = ThemeStore::load(dir.clone());
+        store.save_custom(sample_custom()).unwrap();
+        let target = dir.join("copper-night.tob");
+        let link = dir.join("linked.tob");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        store.reload();
+        assert!(store.get("copper-night").is_some());
+        assert_eq!(store.all_themes().iter().filter(|t| !t.builtin).count(), 1);
+
+        for i in 0..(MAX_CUSTOM_THEMES + 5) {
+            let mut theme = sample_custom();
+            theme.id = format!("theme-{i}");
+            theme.name = format!("Theme {i}");
+            let path = dir.join(format!("theme-{i}.tob"));
+            fs::write(&path, theme.to_tob_string().unwrap()).unwrap();
+        }
+        store.reload();
+        let custom = store.all_themes().into_iter().filter(|t| !t.builtin).count();
+        assert!(custom <= MAX_CUSTOM_THEMES);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn delete_removes_source_file_when_name_differs_from_id() {
+        let dir = temp_dir("source-path");
+        let mut store = ThemeStore::load(dir.clone());
+        store.save_custom(sample_custom()).unwrap();
+        let original = dir.join("copper-night.tob");
+        let renamed = dir.join("shared-copper.tob");
+        fs::rename(&original, &renamed).unwrap();
+        store.reload();
+        assert!(store.get("copper-night").is_some());
+        store.delete_custom("copper-night").unwrap();
+        assert!(!renamed.exists());
+        assert!(store.get("copper-night").is_none());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unknown_export_id_is_not_found() {
+        let dir = temp_dir("export-missing");
+        let store = ThemeStore::load(dir.clone());
+        match theme_for_export(&store, "no-such-theme") {
+            Err(ThemeError::NotFound(id)) => assert_eq!(id, "no-such-theme"),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+        assert!(theme_for_export(&store, "warm-autumn").is_ok());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn readonly_store_does_not_create_missing_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxide-theme-ro-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        assert!(!dir.exists());
+        let store = ThemeStore::load_readonly(dir.clone());
+        assert!(!dir.exists());
+        assert_eq!(store.all_themes().len(), builtin_themes().len());
+        assert!(!theme_export_allowed(true));
+        assert!(theme_export_allowed(false));
     }
 }
