@@ -736,8 +736,15 @@ html.vertical-tabs #pane-indicators {
 html.sidebar-collapsed .vtab-head .strip-brand span,
 html.sidebar-collapsed .vtab-tabs .tab-title,
 html.sidebar-collapsed .vtab-tabs .tab-close,
-html.sidebar-collapsed .vtab-tabs .group-chip span,
-html.sidebar-collapsed #private-badge-vertical { display: none; }
+html.sidebar-collapsed .vtab-tabs .group-chip span { display: none; }
+html.sidebar-collapsed .vtab-head {
+  flex-direction: column; height: auto; padding: 6px 4px; gap: 4px; justify-content: center;
+}
+html.sidebar-collapsed .vtab-head .strip-brand { padding: 0; }
+html.sidebar-collapsed #vtab-collapse { margin: 0 auto; }
+html.sidebar-collapsed #private-badge-vertical {
+  display: inline-flex; margin: 0; padding: 1px 5px; font-size: 9px; line-height: 1.2;
+}
 html.vertical-tabs .vtab-tabs .tab {
   width: 100%; flex: none; height: 36px; border-radius: 8px;
   margin: 0; padding: 0 8px 0 10px;
@@ -774,7 +781,7 @@ html.sidebar-collapsed .vtab-new { margin: 8px 6px; }
 .pane-indicator-gap { width: 6px; flex: none; }
 #split-divider {
   position: absolute; top: var(--chrome-h); bottom: 0; width: 6px;
-  background: var(--border); cursor: col-resize; z-index: 18;
+  background: var(--border); cursor: col-resize; z-index: 25;
 }
 #split-divider:hover, #split-divider.dragging { background: var(--accent); }
 .tab.split-secondary { box-shadow: inset 0 -2px 0 var(--accent-2); }
@@ -787,7 +794,7 @@ html.sidebar-collapsed .vtab-new { margin: 8px 6px; }
   border-bottom: 1px solid var(--border-soft);
 }
 .reader-label { font-family: var(--font-display); font-weight: 600; color: var(--accent); }
-#reader-view {
+#reader-view, #reader-view-b {
   position: absolute; left: var(--sidebar-w); right: 0; bottom: 0; top: var(--chrome-h);
   background: var(--bg); overflow: auto; z-index: 21;
 }

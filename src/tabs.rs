@@ -786,7 +786,6 @@ impl TabManager {
 
     // ---- tab groups (data model; group UI arrives in a later phase) ----
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn create_group(&mut self, name: &str, color: &str) -> GroupId {
         let id = self.next_group_id;
         self.next_group_id += 1;
@@ -800,7 +799,6 @@ impl TabManager {
     }
 
     /// Assigns a tab to a group (or removes it from its group with \`None\`).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_tab_group(&mut self, tab: TabId, group: Option<GroupId>) -> bool {
         if let Some(g) = group {
             if !self.groups.iter().any(|x| x.id == g) {
@@ -815,6 +813,63 @@ impl TabManager {
         true
     }
 
+    pub fn update_group(
+        &mut self,
+        id: GroupId,
+        name: Option<&str>,
+        color: Option<&str>,
+        collapsed: Option<bool>,
+    ) -> bool {
+        let Some(g) = self.groups.iter_mut().find(|g| g.id == id) else {
+            return false;
+        };
+        if let Some(n) = name {
+            if !n.trim().is_empty() {
+                g.name = n.trim().to_string();
+            }
+        }
+        if let Some(c) = color {
+            if !c.trim().is_empty() {
+                g.color = c.trim().to_string();
+            }
+        }
+        if let Some(c) = collapsed {
+            g.collapsed = c;
+        }
+        true
+    }
+
+    pub fn toggle_group_collapsed(&mut self, id: GroupId, collapsed: Option<bool>) -> bool {
+        let Some(g) = self.groups.iter_mut().find(|g| g.id == id) else {
+            return false;
+        };
+        g.collapsed = collapsed.unwrap_or(!g.collapsed);
+        true
+    }
+
+    /// Removes a group and ungroups its tabs.
+    pub fn remove_group(&mut self, id: GroupId) -> bool {
+        if !self.groups.iter().any(|g| g.id == id) {
+            return false;
+        }
+        for t in &mut self.tabs {
+            if t.group == Some(id) {
+                t.group = None;
+            }
+        }
+        self.groups.retain(|g| g.id != id);
+        true
+    }
+
+    /// Tab ids that currently belong to `id`.
+    pub fn tabs_in_group(&self, id: GroupId) -> Vec<TabId> {
+        self.tabs
+            .iter()
+            .filter(|t| t.group == Some(id))
+            .map(|t| t.id)
+            .collect()
+    }
+
     fn drop_empty_groups(&mut self) {
         let tabs = &self.tabs;
         self.groups
@@ -822,7 +877,7 @@ impl TabManager {
     }
 
     /// URLs/titles to persist for session restore. Internal pages are stored as \`oxide://page\`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn session_snapshot(&self) -> Vec<(String, String)> {
         self.tabs
             .iter()
@@ -1174,5 +1229,23 @@ mod tests {
         assert_eq!(SplitPane::parse("primary"), Some(SplitPane::Primary));
         assert_eq!(SplitPane::parse("Right"), Some(SplitPane::Secondary));
         assert_eq!(SplitPane::parse("nope"), None);
+    }
+
+    #[test]
+    fn tab_groups_survive_updates_and_ungroup() {
+        let (mut m, ids) = mgr_with(3);
+        let g = m.create_group("Work", "#D4A24C");
+        assert!(m.set_tab_group(ids[0], Some(g)));
+        assert!(m.set_tab_group(ids[1], Some(g)));
+        assert_eq!(m.groups().len(), 1);
+        assert!(m.update_group(g, Some("Home"), Some("#EE8434"), Some(true)));
+        assert_eq!(m.groups()[0].name, "Home");
+        assert!(m.groups()[0].collapsed);
+        assert!(m.toggle_group_collapsed(g, Some(false)));
+        assert!(!m.groups()[0].collapsed);
+        assert_eq!(m.tabs_in_group(g), vec![ids[0], ids[1]]);
+        assert!(m.remove_group(g));
+        assert!(m.groups().is_empty());
+        assert!(m.get(ids[0]).unwrap().group.is_none());
     }
 }

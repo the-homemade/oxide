@@ -181,6 +181,39 @@ pub enum IpcCommand {
         #[serde(default)]
         delta: Option<i8>,
     },
+    CreateTabGroup {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        tab_id: Option<TabId>,
+    },
+    UpdateTabGroup {
+        id: crate::tabs::GroupId,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        collapsed: Option<bool>,
+    },
+    RemoveTabGroup {
+        id: crate::tabs::GroupId,
+    },
+    ToggleTabGroupCollapsed {
+        id: crate::tabs::GroupId,
+        #[serde(default)]
+        collapsed: Option<bool>,
+    },
+    CloseTabGroup {
+        id: crate::tabs::GroupId,
+    },
+    SetTabGroup {
+        id: TabId,
+        #[serde(default)]
+        group: Option<crate::tabs::GroupId>,
+    },
     /// Sent by the chrome once its scripts are ready; Rust replies with \`Init\` and state.
     UiReady,
 }
@@ -362,6 +395,24 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
             } else {
                 Ok(())
             }
+        }
+        IpcCommand::CreateTabGroup { name, color, .. } => {
+            if let Some(n) = name {
+                check_len("group name", n, 128)?;
+            }
+            if let Some(c) = color {
+                check_len("group color", c, 32)?;
+            }
+            Ok(())
+        }
+        IpcCommand::UpdateTabGroup { name, color, .. } => {
+            if let Some(n) = name {
+                check_len("group name", n, 128)?;
+            }
+            if let Some(c) = color {
+                check_len("group color", c, 32)?;
+            }
+            Ok(())
         }
         IpcCommand::SetReaderPrefs { font, width, font_size, .. } => {
             if font.as_deref().map(|f| crate::reader::ReaderFont::parse(f).is_none()).unwrap_or(false) {
@@ -639,6 +690,33 @@ mod tests {
             ),
             (r#"{"cmd":"ToggleReaderView"}"#, IpcCommand::ToggleReaderView),
             (r#"{"cmd":"ExitReaderView"}"#, IpcCommand::ExitReaderView),
+            (
+                r##"{"cmd":"CreateTabGroup","name":"Work","color":"#D4A24C","tab_id":2}"##,
+                IpcCommand::CreateTabGroup {
+                    name: Some("Work".into()),
+                    color: Some("#D4A24C".into()),
+                    tab_id: Some(2),
+                },
+            ),
+            (
+                r#"{"cmd":"UpdateTabGroup","id":1,"name":"Home"}"#,
+                IpcCommand::UpdateTabGroup {
+                    id: 1,
+                    name: Some("Home".into()),
+                    color: None,
+                    collapsed: None,
+                },
+            ),
+            (r#"{"cmd":"RemoveTabGroup","id":1}"#, IpcCommand::RemoveTabGroup { id: 1 }),
+            (
+                r#"{"cmd":"ToggleTabGroupCollapsed","id":1,"collapsed":true}"#,
+                IpcCommand::ToggleTabGroupCollapsed { id: 1, collapsed: Some(true) },
+            ),
+            (r#"{"cmd":"CloseTabGroup","id":1}"#, IpcCommand::CloseTabGroup { id: 1 }),
+            (
+                r#"{"cmd":"SetTabGroup","id":2,"group":1}"#,
+                IpcCommand::SetTabGroup { id: 2, group: Some(1) },
+            ),
         ];
         for (raw, expected) in samples {
             assert_eq!(parse_ipc(raw), Ok(expected), "failed on {raw}");

@@ -207,9 +207,9 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 }
 
 impl AdblockEngine {
-    #[cfg_attr(not(test), allow(dead_code))]
     /// Creates an engine backed by the default cache directory, loading cached lists
     /// if present, otherwise the built-in baseline. `allowlist` comes from settings.
+    #[allow(dead_code)]
     pub fn new(enabled: bool, allowlist: &[String]) -> AdblockEngine {
         Self::with_cache_dir(default_cache_dir(), enabled, allowlist)
     }
@@ -330,7 +330,7 @@ impl AdblockEngine {
 
     // ------------------------------------------------------------ settings
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -339,7 +339,7 @@ impl AdblockEngine {
         self.enabled = enabled;
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn allowlist(&self) -> &[String] {
         &self.allowlist
     }
@@ -543,7 +543,7 @@ impl AdblockEngine {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     /// Unix seconds of the last successful list download, if any.
     pub fn last_updated(&self) -> Option<i64> {
         self.meta().last_updated

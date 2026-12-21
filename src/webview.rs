@@ -440,7 +440,7 @@ pub enum HostEvent {
     /// A tab webview received keyboard/mouse focus (used by split view).
     TabFocused { window: WindowId, tab: u64 },
     /// Reader extraction JSON from a tab webview.
-    ReaderExtracted { window: WindowId, tab: u64, payload: String },
+    ReaderExtracted { window: WindowId, tab: u64, payload: String, generation: u64 },
 }
 
 pub type EventSink = dyn Fn(HostEvent) + Send + Sync + 'static;
@@ -761,7 +761,10 @@ impl WindowHost {
                 computed.chrome.height = chrome_height.max(1.0);
             }
         }
-        let content_visible = input.show_content && !input.overlay && !reader_active;
+        // Hide a pane's native webview only when that pane is not showing a live page.
+        // Reader View is per-pane: the other split pane must stay visible.
+        let content_visible = input.show_content && !input.overlay;
+        let _ = reader_active;
         let chrome_rect = if content_visible && !computed.chrome_full_window {
             Self::rect_from_layout(computed.chrome)
         } else {

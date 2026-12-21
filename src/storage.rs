@@ -218,7 +218,7 @@ impl Storage {
         Ok(Storage { conn })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     /// Raw connection access for advanced callers.
     pub fn connection(&self) -> &Connection {
         &self.conn
@@ -326,7 +326,7 @@ impl Storage {
         Ok(n > 0)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     /// Sets a bookmark's sort position.
     pub fn set_bookmark_position(&self, id: i64, position: i64) -> Result<bool> {
         let n = self.conn.execute(
@@ -429,7 +429,7 @@ impl Storage {
             > 0)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn delete_history_url(&self, url: &str) -> Result<bool> {
         Ok(self
             .conn

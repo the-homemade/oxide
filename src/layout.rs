@@ -201,7 +201,7 @@ pub fn compute_layout(input: LayoutInput) -> LayoutResult {
     let content_h = (h - top).max(1.0);
     let content = LayoutRect::new(content_x, content_y, content_w, content_h);
 
-    if input.split && input.show_content && !input.overlay && !input.reader_bar {
+    if input.split && input.show_content && !input.overlay {
         let ratio = clamp_split_ratio(input.split_ratio);
         let usable = (content_w - SPLIT_DIVIDER_WIDTH).max(2.0);
         let primary_w = (usable * ratio).max(1.0);
@@ -380,6 +380,27 @@ mod tests {
         });
         assert!(internal.chrome_full_window);
         assert_eq!(internal.chrome.height, 820.0);
+    }
+
+    #[test]
+    fn split_geometry_is_kept_when_reader_bar_is_on() {
+        let r = compute_layout(LayoutInput {
+            split: true,
+            split_ratio: 0.5,
+            reader_bar: true,
+            bookmarks_bar: false,
+            show_content: true,
+            overlay: false,
+            ..LayoutInput::default()
+        });
+        let secondary = r.secondary.expect("split panes remain when one pane is in reader view");
+        assert!(r.divider.is_some());
+        assert!(!r.primary.overlaps(secondary));
+        assert!(r.chrome_full_window);
+        assert_eq!(
+            r.top_height,
+            TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + SPLIT_BAR_HEIGHT + SPLIT_INDICATOR_HEIGHT + READER_BAR_HEIGHT
+        );
     }
 
     #[test]

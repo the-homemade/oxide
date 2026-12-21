@@ -298,6 +298,13 @@
       case "reader.toggle": return sendCmd("ToggleReaderView");
       case "reader.exit": return sendCmd("ExitReaderView");
       case "reader.prefs": return sendCmd("SetReaderPrefs", p);
+      case "group.update":
+        if (p.create) return sendCmd("CreateTabGroup", { name: p.name || "Group", color: p.color || "#D4A24C", tab_id: p.tabId != null ? Number(p.tabId) : undefined });
+        return sendCmd("UpdateTabGroup", { id: Number(p.id), name: p.name, color: p.color, collapsed: p.collapsed });
+      case "group.remove": return sendCmd("RemoveTabGroup", { id: Number(p.id) });
+      case "group.toggleCollapsed": return sendCmd("ToggleTabGroupCollapsed", { id: Number(p.id), collapsed: p.collapsed });
+      case "group.closeTabs": return sendCmd("CloseTabGroup", { id: Number(p.id) });
+      case "tab.setGroup": return sendCmd("SetTabGroup", { id: Number(p.id), group: p.groupId == null ? null : Number(p.groupId) });
       case "open": {
         const page = internalPageOf(p.url);
         if (p.target === "new") return sendCmd("NewTab", { url: p.url });
@@ -347,6 +354,7 @@
     splitRatio: 0.5,
     activePane: "primary",
     reader: { active: false, article: null, prefs: { font: "sans", font_size: 18, width: "medium" } },
+    readers: {},
   };
 
   const ui = {
@@ -658,15 +666,16 @@
         break;
       case "Shortcut": handleShortcutAction(String(ev.action || "")); return;
       case "FindResult": applyFindResults(ev); return;
-      case "ReaderChanged":
-        if (String(ev.tab) === String(state.activeTabId) || ev.tab == null) {
-          state.reader = {
-            active: !!ev.active,
-            article: ev.article || null,
-            prefs: Object.assign({ font: "sans", font_size: 18, width: "medium" }, ev.prefs || {}),
-          };
-        }
+      case "ReaderChanged": {
+        const rec = {
+          active: !!ev.active,
+          article: ev.article || null,
+          prefs: Object.assign({ font: "sans", font_size: 18, width: "medium" }, ev.prefs || {}),
+        };
+        if (ev.tab != null) state.readers[String(ev.tab)] = rec;
+        if (String(ev.tab) === String(state.activeTabId) || ev.tab == null) state.reader = rec;
         break;
+      }
       case "Toast": toast(ev.message || ""); return;
       case "Error": toast(ev.message || "Something went wrong"); return;
       default: console.warn("[oxide] unknown event", name); return;
@@ -994,7 +1003,7 @@
     const demo = $("#demo-web");
     const idle = $("#split-idle-pane");
     const reset = (el) => { if (!el) return; el.style.left = ""; el.style.right = ""; el.style.width = ""; };
-    if (!state.split) { reset(content); reset(reader); reset(demo); reset(idle); return; }
+    if (!state.split) { reset(content); reset(reader); reset($("#reader-view-b")); reset(demo); reset(idle); return; }
     const sw = sidebarWidth();
     const contentW = Math.max(1, window.innerWidth - sw);
     const usable = Math.max(2, contentW - 6);
@@ -1008,6 +1017,15 @@
       el.style.width = width + "px";
       el.style.right = "auto";
     });
+    const readerB = $("#reader-view-b");
+    if (readerB) {
+      const otherSecondary = !secondary;
+      const otherLeft = otherSecondary ? (sw + primaryW + 6) : sw;
+      const otherWidth = otherSecondary ? (usable - primaryW) : primaryW;
+      readerB.style.left = otherLeft + "px";
+      readerB.style.width = otherWidth + "px";
+      readerB.style.right = "auto";
+    }
     renderSplitIdlePane();
   }
 
@@ -1021,8 +1039,9 @@
     if (!state.split) { idle.hidden = true; return; }
     const activeSecondary = state.activePane === "secondary";
     const idleTab = paneTab(activeSecondary ? "primary" : "secondary");
+    const idleReader = idleTab && state.readers[String(idleTab.id)] && state.readers[String(idleTab.id)].active;
     const idleInternal = !idleTab || isInternal(idleTab.url);
-    if (!idleInternal) { idle.hidden = true; return; }
+    if (!idleInternal || idleReader) { idle.hidden = true; return; }
     idle.hidden = false;
     const sw = sidebarWidth();
     const ratio = Math.min(0.75, Math.max(0.25, Number(state.splitRatio) || 0.5));
@@ -1041,24 +1060,50 @@
     if (title) title.textContent = (idleTab && (idleTab.title || titleForUrl(idleTab.url))) || "New Tab";
   }
 
+  function fillReaderView(prefix, rec) {
+    const art = (rec && rec.article) || {};
+    const prefs = (rec && rec.prefs) || {};
+    const title = $("#reader-title" + prefix);
+    if (title) title.textContent = art.title || "Untitled";
+    const by = $("#reader-byline" + prefix);
+    if (by) by.textContent = art.byline || "";
+    const time = $("#reader-time" + prefix);
+    if (time) time.textContent = (art.minutes ? art.minutes + " min read" : "");
+    const body = $("#reader-body" + prefix);
+    if (body) body.innerHTML = art.html || "<p>Extracting article…</p>";
+    const inner = $("#reader-inner" + prefix);
+    if (inner) {
+      inner.className = "reader-inner font-" + (prefs.font || "sans") + " width-" + (prefs.width || "medium");
+      inner.style.fontSize = (Number(prefs.font_size) || 18) + "px";
+    }
+  }
+  function readerForTab(id) {
+    if (id == null) return null;
+    return state.readers[String(id)] || (String(id) === String(state.activeTabId) ? state.reader : null);
+  }
   function renderReader() {
     const bar = $("#readerbar");
     const view = $("#reader-view");
+    const viewB = $("#reader-view-b");
     const on = !!(state.reader && state.reader.active);
     if (bar) bar.hidden = !on;
     if (view) view.hidden = !on;
-    if (!on) return;
-    const art = state.reader.article || {};
-    const prefs = state.reader.prefs || {};
-    $("#reader-title").textContent = art.title || "Untitled";
-    $("#reader-byline").textContent = art.byline || "";
-    $("#reader-time").textContent = (art.minutes ? art.minutes + " min read" : "");
-    $("#reader-body").innerHTML = art.html || "<p>Extracting article…</p>";
-    const inner = $("#reader-inner");
-    inner.className = "reader-inner font-" + (prefs.font || "sans") + " width-" + (prefs.width || "medium");
-    inner.style.fontSize = (Number(prefs.font_size) || 18) + "px";
-    $$("#reader-font button").forEach((b) => b.classList.toggle("active", b.dataset.font === (prefs.font || "sans")));
-    $$("#reader-width button").forEach((b) => b.classList.toggle("active", b.dataset.width === (prefs.width || "medium")));
+    if (on) {
+      fillReaderView("", state.reader);
+      const prefs = state.reader.prefs || {};
+      $$("#reader-font button").forEach((b) => b.classList.toggle("active", b.dataset.font === (prefs.font || "sans")));
+      $$("#reader-width button").forEach((b) => b.classList.toggle("active", b.dataset.width === (prefs.width || "medium")));
+    }
+    if (viewB) {
+      let otherOn = false;
+      if (state.split) {
+        const otherId = state.activePane === "secondary" ? (state.splitPrimary || null) : state.splitSecondary;
+        const rec = readerForTab(otherId);
+        otherOn = !!(rec && rec.active);
+        if (otherOn) fillReaderView("-b", rec);
+      }
+      viewB.hidden = !otherOn;
+    }
   }
 
   function renderContent() {
@@ -1067,8 +1112,13 @@
     const content = $("#content");
     const demoWeb = $("#demo-web");
     const readerOn = !!(state.reader && state.reader.active);
+    const otherReader = state.split && (() => {
+      const otherId = state.activePane === "secondary" ? state.splitPrimary : state.splitSecondary;
+      const rec = readerForTab(otherId);
+      return !!(rec && rec.active);
+    })();
     document.documentElement.classList.toggle("web-page", !page && !readerOn);
-    document.documentElement.classList.toggle("internal-page", !!page || readerOn);
+    document.documentElement.classList.toggle("internal-page", !!page || readerOn || otherReader);
     renderSplitChrome();
     renderReader();
     if (readerOn) {
@@ -1805,10 +1855,9 @@
         case "tab-group": {
           if (!t) break;
           const g = { id: uid("g"), name: "Group", color: GROUP_COLORS[state.groups.length % GROUP_COLORS.length], collapsed: false };
-          sendIpc("group.update", { id: g.id, name: g.name, color: g.color, create: true });
-          sendIpc("tab.setGroup", { id: t.id, groupId: g.id });
-          if (demoMode) { state.groups.push(g); t.groupId = g.id; }
-          renderAll(); renameGroup(g.id); break;
+          sendIpc("group.update", { id: g.id, name: g.name, color: g.color, create: true, tabId: t.id });
+          if (demoMode) { state.groups.push(g); t.groupId = g.id; sendIpc("tab.setGroup", { id: t.id, groupId: g.id }); }
+          renderAll(); if (demoMode) renameGroup(g.id); break;
         }
         case "tab-to-group": {
           if (!t) break;
@@ -2172,7 +2221,7 @@
     $("#modal-body").addEventListener("keydown", (e) => {
       if (e.key === "Enter" && modalOnClose) { e.preventDefault(); const btns = $$("[data-modal-action]", $("#modal-actions")); const last = btns[btns.length - 1]; if (last) last.click(); }
     });
-    window.addEventListener("resize", () => { closePopovers(); });
+    window.addEventListener("resize", () => { closePopovers(); renderSplitChrome(); });
     window.addEventListener("blur", () => {});
 
     document.addEventListener("keydown", (e) => {
@@ -2199,11 +2248,11 @@
       if (k === "w") { e.preventDefault(); const t = activeTab(); if (t) closeTab(t.id); return; }
       if (k === "l") { e.preventDefault(); focusAddress(); return; }
       if (k === "f") { e.preventDefault(); openFind(); return; }
-      if (k === "r") { e.preventDefault(); navAction("reload"); return; }
+      if (k === "r" && e.altKey) { e.preventDefault(); sendIpc("reader.toggle"); return; }
+      if (k === "r" && !e.altKey) { e.preventDefault(); navAction("reload"); return; }
       if (k === "b" && e.shiftKey) { e.preventDefault(); toggleBookmarksBar(); return; }
       if (k === "v" && e.shiftKey) { e.preventDefault(); sendIpc("layout.toggle"); if (demoMode) { state.settings.tabLayout = verticalTabs() ? "horizontal" : "vertical"; renderAll(); } return; }
       if (k === "s" && e.shiftKey) { e.preventDefault(); sendIpc("split.toggle"); if (demoMode) { state.split = !state.split; renderAll(); } return; }
-      if (k === "r" && e.altKey) { e.preventDefault(); sendIpc("reader.toggle"); return; }
       if (k === "o" && e.shiftKey) { e.preventDefault(); openUrl("oxide://bookmarks", "current"); return; }
       if (key === ",") { e.preventDefault(); openUrl("oxide://settings", "current"); return; }
       if (k === "h" && !e.shiftKey) { e.preventDefault(); openUrl("oxide://history", "current"); return; }
@@ -2295,6 +2344,25 @@
       const pane = state.activePane === "secondary" ? "primary" : "secondary";
       sendIpc("split.focus", { pane });
     });
+    const readerClick = (e) => {
+      const a = e.target.closest("a[href]");
+      if (!a) return;
+      e.preventDefault();
+      const href = a.getAttribute("href") || "";
+      if (!href) return;
+      if (e.button === 1 || e.ctrlKey || e.metaKey) sendCmd("NewTab", { url: href });
+      else sendCmd("Navigate", { input: href });
+    };
+    const body = $("#reader-body");
+    if (body) {
+      body.addEventListener("click", readerClick);
+      body.addEventListener("auxclick", (e) => { if (e.button === 1) readerClick(e); });
+    }
+    const bodyB = $("#reader-body-b");
+    if (bodyB) {
+      bodyB.addEventListener("click", readerClick);
+      bodyB.addEventListener("auxclick", (e) => { if (e.button === 1) readerClick(e); });
+    }
   }
 
   function init() {

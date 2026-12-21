@@ -17,6 +17,12 @@ Flat objects tagged with `"cmd"`. Rust uses `deny_unknown_fields`, so the UI nev
 | `FocusSplitPane` | `pane` (`primary`/`secondary`) | click or focus a split pane |
 | `ToggleReaderView` / `ExitReaderView` | – | Reader View (`Ctrl+Alt+R`) |
 | `SetReaderPrefs` | `font?`, `font_size?`, `width?`, `delta?` | Reader toolbar |
+| `CreateTabGroup` | `name?`, `color?`, `tab_id?` | create a group and optionally assign a tab |
+| `UpdateTabGroup` | `id`, `name?`, `color?`, `collapsed?` | rename / recolor / collapse |
+| `RemoveTabGroup` | `id` | ungroup tabs and drop the group |
+| `ToggleTabGroupCollapsed` | `id`, `collapsed?` | collapse or expand a group |
+| `CloseTabGroup` | `id` | close every tab in the group |
+| `SetTabGroup` | `id`, `group?` | assign a tab to a group (`null` ungroups) |
 | `SetChromeOverlay` | `open` | a popover, menu, context menu, modal or the find bar opens/closes |
 | `NewTab` | `url?` | + button, Ctrl+T, menu, "open in new tab" |
 | `CloseTab` | `id?` | tab × / middle click / Ctrl+W |
@@ -63,6 +69,5 @@ Helpers: `window.__oxide.getState()`, `getChromeHeight()`, `isInternalPage()`, `
 
 ## UI features with no Rust command yet (local-only in native mode)
 
-- Tab groups: collapse/expand, rename, recolor, ungroup, close group, add tab to group. `TabsChanged` carries groups, but there is no command to change them.
 - Shortcut tile colors are not persisted (`ShortcutTile` is `{title,url}`).
-- Tab groups still have no IPC commands.
+- `SetChromeLayout.sidebar_width` is accepted and logged; native layout still uses the persisted tab-layout settings.

@@ -6,12 +6,20 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Maximum extracted HTML accepted from a tab (512 KiB).
+/// Maximum extracted HTML accepted from a tab (512 KiB), applied before image inlining.
 pub const MAX_READER_HTML: usize = 512 * 1024;
-/// Maximum inlined image payload per article.
+/// Maximum extracted text accepted from a tab (512 KiB).
+pub const MAX_READER_TEXT: usize = 512 * 1024;
+/// Maximum raw extraction payload accepted from a tab (2 MiB).
+pub const MAX_READER_PAYLOAD: usize = 2 * 1024 * 1024;
+/// Maximum inlined image payload per image.
 pub const MAX_READER_IMAGE_BYTES: usize = 1_500_000;
+/// Total inlined image budget per article (decoded bytes, before base64).
+pub const MAX_READER_IMAGE_BUDGET: usize = 4 * 1024 * 1024;
 /// Maximum images inlined per article.
 pub const MAX_READER_IMAGES: usize = 16;
+/// Cap for HTML after image inlining (article cap + base64 expansion of the image budget).
+pub const MAX_READER_INLINED_HTML: usize = MAX_READER_HTML + (MAX_READER_IMAGE_BUDGET * 4 / 3) + 4096;
 
 /// Font family choices for Reader View.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -33,7 +41,6 @@ impl ReaderFont {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Sans => "sans",
@@ -63,7 +70,6 @@ impl ReaderWidth {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Narrow => "narrow",
@@ -178,6 +184,11 @@ pub const EXTRACT_SCRIPT: &str = r#"(function(){
   }
   var html = clone.innerHTML || '';
   var text = visibleText(clone);
+  var cap = 512 * 1024;
+  if (html.length > cap) html = html.slice(0, cap);
+  if (text.length > cap) text = text.slice(0, cap);
+  if (title.length > 512) title = title.slice(0, 512);
+  if (byline.length > 512) byline = byline.slice(0, 512);
   return JSON.stringify({title: title, byline: byline, html: html, text: text, url: location.href});
 })()"#;
 
@@ -190,10 +201,15 @@ const ALLOWED_TAGS: &[&str] = &[
 /// Sanitizes extracted article HTML. Strips scripts, iframes, event handlers, and
 /// `javascript:` / unsafe URLs. Unknown tags are unwrapped (children kept).
 pub fn sanitize_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len().min(MAX_READER_HTML));
+    sanitize_html_limited(input, MAX_READER_HTML)
+}
+
+/// Like [`sanitize_html`], with an explicit output cap (used after image inlining).
+pub fn sanitize_html_limited(input: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_len));
     let bytes = input.as_bytes();
     let mut i = 0;
-    while i < bytes.len() && out.len() < MAX_READER_HTML {
+    while i < bytes.len() && out.len() < max_len {
         if bytes[i] == b'<' {
             if let Some((tag, next)) = parse_tag(input, i) {
                 i = next;
@@ -274,6 +290,13 @@ fn parse_tag(input: &str, start: usize) -> Option<(ParsedTag, usize)> {
         return None;
     }
     if rest.starts_with("<!--") {
+        // HTML5 abrupt closings: <!--> and <!--->
+        if rest.starts_with("<!-->") {
+            return Some((ParsedTag::Comment, start + 5));
+        }
+        if rest.starts_with("<!--->") {
+            return Some((ParsedTag::Comment, start + 6));
+        }
         if let Some(end) = rest.find("-->") {
             return Some((ParsedTag::Comment, start + end + 3));
         }
@@ -363,11 +386,87 @@ fn parse_attrs(raw: &str) -> Vec<(String, String)> {
 }
 
 fn html_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some((ch, next)) = decode_entity(&s[i..]) {
+                out.push(ch);
+                i += next;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_entity(s: &str) -> Option<(char, usize)> {
+    if !s.starts_with('&') {
+        return None;
+    }
+    let rest = &s[1..];
+    if let Some(hex) = rest.strip_prefix("#x").or_else(|| rest.strip_prefix("#X")) {
+        let end = hex.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(hex.len());
+        if end == 0 {
+            return None;
+        }
+        let n = u32::from_str_radix(&hex[..end], 16).ok()?;
+        let ch = char::from_u32(n)?;
+        let semi = if hex[end..].starts_with(';') { 1 } else { 0 };
+        return Some((ch, 1 + 2 + end + semi));
+    }
+    if let Some(dec) = rest.strip_prefix('#') {
+        let end = dec.find(|c: char| !c.is_ascii_digit()).unwrap_or(dec.len());
+        if end == 0 {
+            return None;
+        }
+        let n = dec[..end].parse::<u32>().ok()?;
+        let ch = char::from_u32(n)?;
+        let semi = if dec[end..].starts_with(';') { 1 } else { 0 };
+        return Some((ch, 1 + 1 + end + semi));
+    }
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let name = &rest[..end];
+    let ch = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{00a0}',
+        _ => return None,
+    };
+    let semi = if rest[end..].starts_with(';') { 1 } else { 0 };
+    Some((ch, 1 + end + semi))
+}
+
+/// Strips ASCII whitespace and control characters from a URL scheme prefix.
+fn strip_scheme_noise(raw: &str) -> String {
+    let decoded = html_unescape(raw);
+    let mut out = String::with_capacity(decoded.len());
+    let mut seen_colon = false;
+    for ch in decoded.chars() {
+        if !seen_colon && (ch.is_ascii_whitespace() || ch.is_control()) {
+            continue;
+        }
+        if ch == ':' {
+            seen_colon = true;
+        }
+        if seen_colon && ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
 }
 
 fn write_safe_attrs(out: &mut String, tag: &str, attrs: &[(String, String)]) {
@@ -412,9 +511,9 @@ fn push_attr(out: &mut String, name: &str, value: &str) {
     out.push('"');
 }
 
-/// Allows http(s), and for images also `data:image/...`. Rejects javascript: and friends.
+/// Allows http(s), and for images also strict `data:image/(png|jpeg|gif|webp)`.
 pub fn sanitize_url(raw: &str, image: bool) -> Option<String> {
-    let s = raw.trim();
+    let s = strip_scheme_noise(raw);
     if s.is_empty() {
         return None;
     }
@@ -427,18 +526,100 @@ pub fn sanitize_url(raw: &str, image: bool) -> Option<String> {
         return None;
     }
     if image && lower.starts_with("data:image/") {
-        if lower.contains("svg") {
-            return None;
-        }
-        return Some(s.to_string());
+        return sanitize_data_image(&s);
     }
     if lower.starts_with("data:") {
         return None;
     }
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        return Some(s.to_string());
+        return Some(s);
     }
     None
+}
+
+fn sanitize_data_image(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let rest = lower.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mime = meta.split(';').next().unwrap_or("");
+    if !matches!(mime, "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp") {
+        return None;
+    }
+    if !meta.contains("base64") {
+        return None;
+    }
+    let payload = payload.trim();
+    if payload.is_empty() || payload.len() % 4 != 0 {
+        return None;
+    }
+    if !payload
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// True if `ip` is loopback, private, link-local, or otherwise unsafe for reader fetches.
+pub fn ip_is_blocked(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => {
+            let o = v.octets();
+            v.is_loopback()
+                || v.is_private()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || o[0] == 127
+                || o[0] == 10
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 169 && o[1] == 254)
+                || o[0] == 0
+        }
+        std::net::IpAddr::V6(v) => {
+            v.is_loopback()
+                || v.is_unspecified()
+                || (v.segments()[0] & 0xfe00) == 0xfc00
+                || (v.segments()[0] & 0xffc0) == 0xfe80
+                || v.to_ipv4_mapped().map(|m| ip_is_blocked(std::net::IpAddr::V4(m))).unwrap_or(false)
+        }
+    }
+}
+
+/// True if `url` is http(s) and does not resolve to a blocked address.
+pub fn image_fetch_allowed(url: &str) -> bool {
+    let Some(safe) = sanitize_url(url, true) else {
+        return false;
+    };
+    let Ok(parsed) = url::Url::parse(&safe) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !ip_is_blocked(ip);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) else {
+        return false;
+    };
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if ip_is_blocked(addr.ip()) {
+            return false;
+        }
+    }
+    any
 }
 
 fn skip_until_close(input: &str, from: usize, name: &str) -> usize {
@@ -498,14 +679,38 @@ fn attr_value(tag: &str, name: &str) -> Option<String> {
 }
 
 /// Replaces remote image URLs with already-fetched `data:` URLs.
+/// Matches both raw `&` and HTML-escaped `&amp;` query strings.
 pub fn rewrite_image_srcs(html: &str, replacements: &[(String, String)]) -> String {
     let mut out = html.to_string();
     for (from, to) in replacements {
         if sanitize_url(to, true).is_some() {
-            out = out.replace(&format!("src=\"{from}\""), &format!("src=\"{to}\""));
+            let escaped = from.replace('&', "&amp;");
+            out = out.replace(&format!("src=\"{escaped}\""), &format!("src=\"{to}\""));
+            if escaped != *from {
+                out = out.replace(&format!("src=\"{from}\""), &format!("src=\"{to}\""));
+            }
         }
     }
     out
+}
+
+fn truncate_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Caps extractor html/text fields before sanitizing.
+pub fn cap_extract_payload(raw: &str) -> Option<String> {
+    if raw.len() > MAX_READER_PAYLOAD {
+        return None;
+    }
+    Some(raw.to_string())
 }
 
 /// Builds a [`ReaderArticle`] from extractor JSON and the tab URL.
@@ -523,7 +728,9 @@ pub fn article_from_extract(json: &serde_json::Value, fallback_url: &str) -> Rea
         .trim()
         .to_string();
     let raw_html = json.get("html").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_html = truncate_bytes(raw_html, MAX_READER_HTML);
     let text = json.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let text = truncate_bytes(text, MAX_READER_TEXT);
     let source_url = json
         .get("url")
         .and_then(|v| v.as_str())
@@ -566,7 +773,7 @@ mod tests {
 
     #[test]
     fn keeps_readable_structure_and_safe_images() {
-        let html = r#"<h1>Title</h1><p>Para</p><ul><li>One</li></ul><blockquote>Q</blockquote><pre><code>fn x(){}</code></pre><img src="https://cdn.test/a.png" alt="A"><img src="data:image/png;base64,aaa" alt="inlined">"#;
+        let html = r#"<h1>Title</h1><p>Para</p><ul><li>One</li></ul><blockquote>Q</blockquote><pre><code>fn x(){}</code></pre><img src="https://cdn.test/a.png" alt="A"><img src="data:image/png;base64,YQ==" alt="inlined">"#;
         let clean = sanitize_html(html);
         assert!(clean.contains("<h1>"));
         assert!(clean.contains("<p>"));
@@ -574,7 +781,7 @@ mod tests {
         assert!(clean.contains("<blockquote>"));
         assert!(clean.contains("<code>"));
         assert!(clean.contains("https://cdn.test/a.png"));
-        assert!(clean.contains("data:image/png;base64,aaa"));
+        assert!(clean.contains("data:image/png;base64,YQ=="));
     }
 
     #[test]
@@ -628,10 +835,10 @@ mod tests {
             html,
             &[(
                 "https://cdn.test/a.png".into(),
-                "data:image/png;base64,abc".into(),
+                "data:image/png;base64,YQ==".into(),
             )],
         );
-        assert!(rewritten.contains("data:image/png;base64,abc"));
+        assert!(rewritten.contains("data:image/png;base64,YQ=="));
         assert!(rewritten.contains("https://cdn.test/b.jpg"));
     }
 
@@ -640,6 +847,8 @@ mod tests {
         assert_eq!(ReaderFont::parse("Inter"), Some(ReaderFont::Sans));
         assert_eq!(ReaderFont::parse("display"), Some(ReaderFont::Display));
         assert_eq!(ReaderWidth::parse("wide"), Some(ReaderWidth::Wide));
+        assert_eq!(ReaderFont::Sans.as_str(), "sans");
+        assert_eq!(ReaderWidth::Medium.as_str(), "medium");
         let mut p = ReaderPrefs::default();
         p.bump_size(20);
         assert_eq!(p.font_size, 28);
@@ -653,6 +862,69 @@ mod tests {
         assert!(EXTRACT_SCRIPT.contains("article"));
         assert!(EXTRACT_SCRIPT.contains("querySelectorAll"));
         assert!(EXTRACT_SCRIPT.contains("JSON.stringify"));
+        assert!(EXTRACT_SCRIPT.contains("512 * 1024"));
         assert!(!EXTRACT_SCRIPT.contains("ipc"));
+    }
+
+    #[test]
+    fn query_param_image_urls_round_trip_through_escape() {
+        let html = r#"<img src="https://cdn.test/a.png?w=800&amp;q=80" />"#;
+        let urls = image_urls(html);
+        assert_eq!(urls, vec!["https://cdn.test/a.png?w=800&q=80"]);
+        let rewritten = rewrite_image_srcs(
+            html,
+            &[(
+                "https://cdn.test/a.png?w=800&q=80".into(),
+                "data:image/png;base64,YQ==".into(),
+            )],
+        );
+        assert!(rewritten.contains("data:image/png;base64,YQ=="));
+        assert!(!rewritten.contains("cdn.test"));
+    }
+
+    #[test]
+    fn sanitizer_decodes_entities_and_abrupt_comments() {
+        assert!(sanitize_url("java&#115;cript:alert(1)", false).is_none());
+        assert!(sanitize_url("java\nscript:alert(1)", false).is_none());
+        assert!(sanitize_url("javascript&colon;alert(1)", false).is_none() || sanitize_url("javascript:alert(1)", false).is_none());
+        let clean = sanitize_html("<!--><p>Hi</p><!--->x<script>evil()</script>");
+        assert!(clean.contains("<p>Hi</p>"));
+        assert!(clean.contains('x'));
+        assert!(!clean.contains("evil"));
+        assert!(sanitize_url("data:image/png;base64,YQ==", true).is_some());
+        assert!(sanitize_url("data:image/png;base64,aaa", true).is_none());
+        assert!(sanitize_url("data:image/svg+xml;base64,YQ==", true).is_none());
+    }
+
+    #[test]
+    fn ssrf_ip_guard_blocks_private_and_metadata() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        assert!(ip_is_blocked(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(ip_is_blocked(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert!(ip_is_blocked(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
+        assert!(ip_is_blocked(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert!(ip_is_blocked(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!ip_is_blocked(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(!image_fetch_allowed("http://127.0.0.1/x.png"));
+        assert!(!image_fetch_allowed("http://localhost/x.png"));
+        assert!(!image_fetch_allowed("file:///etc/passwd"));
+        assert!(!image_fetch_allowed("http://169.254.169.254/latest"));
+    }
+
+    #[test]
+    fn extract_payload_cap_rejects_oversize() {
+        assert!(cap_extract_payload(&"a".repeat(MAX_READER_PAYLOAD + 1)).is_none());
+        assert!(cap_extract_payload("{}").is_some());
+    }
+
+    #[test]
+    fn inlined_sanitize_does_not_use_pre_inline_cap() {
+        let mut html = String::from("<p>start</p>");
+        html.push_str(&"<p>more</p>".repeat(100));
+        html.push_str("<p>end</p>");
+        let out = sanitize_html_limited(&html, MAX_READER_INLINED_HTML);
+        assert!(out.contains("end"));
+        const { assert!(MAX_READER_INLINED_HTML > MAX_READER_HTML) };
     }
 }

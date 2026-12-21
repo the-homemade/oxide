@@ -263,7 +263,7 @@ pub fn unique_path(dir: &Path, filename: &str, reserved: &[PathBuf]) -> PathBuf 
     unreachable!()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 /// Errors from the download helper.
 #[derive(Debug)]
 pub enum DownloadError {
@@ -329,7 +329,7 @@ impl DownloadManager {
         &self.dir
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn set_downloads_dir(&mut self, dir: impl Into<PathBuf>) {
         self.dir = dir.into();
     }
@@ -509,7 +509,7 @@ impl DownloadManager {
         before != self.items.len()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     /// Downloads `url` with `reqwest` into the downloads folder, updating progress as
     /// bytes arrive. Checks for cancellation between chunks. Returns the item id.
     pub async fn download_to_disk(
@@ -629,7 +629,7 @@ fn open_with_system(path: &Path) -> std::io::Result<()> {
 }
 
 /// Convenience: map of id -> item.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub fn items_by_id(items: &[DownloadItem]) -> HashMap<u64, DownloadItem> {
     items.iter().map(|i| (i.id, i.clone())).collect()
 }

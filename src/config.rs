@@ -207,7 +207,6 @@ impl TabLayout {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Horizontal => "horizontal",
@@ -447,7 +446,7 @@ impl Config {
     }
 
     /// Removes a site from the ad-block allowlist. Returns true if it was present.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn allowlist_remove(&mut self, site: &str) -> bool {
         let Some(n) = normalize_site(site) else {
             return false;
@@ -539,9 +538,11 @@ mod tests {
         assert!(toml::from_str::<Config>("tab_layout = \"diagonal\"").is_err());
 
         let path = temp_path("tablayout");
-        let mut cfg = Config::default();
-        cfg.tab_layout = TabLayout::Vertical;
-        cfg.vertical_sidebar_collapsed = true;
+        let cfg = Config {
+            tab_layout: TabLayout::Vertical,
+            vertical_sidebar_collapsed: true,
+            ..Config::default()
+        };
         cfg.save_to_path(&path).unwrap();
         let loaded = Config::load_from_path(&path).unwrap();
         assert_eq!(loaded.tab_layout, TabLayout::Vertical);
