@@ -1,0 +1,540 @@
+//! Strictly typed IPC protocol between the browser chrome UI and Rust.
+//!
+//! Chrome -> Rust: the UI calls \`window.ipc.postMessage(JSON.stringify(msg))\`, where \`msg\`
+//! is a JSON object with a \`"cmd"\` field (the command name) plus that command's fields, e.g.
+//!
+//! \`\`\`json
+//! { "cmd": "Navigate", "input": "example.com" }
+//! { "cmd": "ReorderTab", "id": 3, "to_index": 0 }
+//! \`\`\`
+//!
+//! Rust -> Chrome: Rust calls \`window.__OXIDE_EVENT__(event)\` in the chrome webview, where
+//! \`event\` is a JSON object with an \`"event"\` field, e.g. \`{ "event": "TabsChanged", ... }\`.
+//! The UI may also listen for the \`oxide\` CustomEvent on \`window\`.
+//!
+//! Every incoming message is validated. Unknown commands, unknown fields, wrong types and
+//! oversized payloads are rejected and logged with \`tracing::warn!\`; nothing panics.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::tabs::{InternalPage, Tab, TabGroup, TabId, ZoomDirection};
+
+/// Largest IPC message accepted from the chrome UI (256 KiB).
+pub const MAX_IPC_BYTES: usize = 256 * 1024;
+/// Longest address-bar / search input accepted.
+pub const MAX_INPUT_LEN: usize = 8 * 1024;
+/// Longest find-in-page query accepted.
+pub const MAX_FIND_LEN: usize = 1024;
+
+/// Commands sent by the browser chrome to Rust.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", deny_unknown_fields)]
+pub enum IpcCommand {
+    /// Open a new tab. With \`url\`, the tab loads it; otherwise it shows the New Tab page.
+    NewTab {
+        #[serde(default)]
+        url: Option<String>,
+    },
+    /// Close a tab (the active one when \`id\` is omitted).
+    CloseTab {
+        #[serde(default)]
+        id: Option<TabId>,
+    },
+    ReopenClosedTab,
+    /// Activate a tab by id.
+    SelectTab { id: TabId },
+    /// Move a tab to a new position (drag reorder).
+    ReorderTab { id: TabId, to_index: usize },
+    /// Address-bar / New Tab search: URL or search terms, resolved by Rust.
+    Navigate {
+        input: String,
+        #[serde(default)]
+        tab_id: Option<TabId>,
+    },
+    Back,
+    Forward,
+    Reload,
+    Stop,
+    Zoom {
+        direction: ZoomDirection,
+    },
+    FindInPage {
+        #[serde(default)]
+        query: String,
+        /// Search backwards when false.
+        #[serde(default = "default_true")]
+        forward: bool,
+        /// Close the find bar and clear highlights.
+        #[serde(default)]
+        close: bool,
+    },
+    /// Bookmark or un-bookmark the active tab's page.
+    ToggleBookmark,
+    GetBookmarks,
+    DeleteBookmark { id: i64 },
+    GetHistory {
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        offset: Option<u32>,
+    },
+    SearchHistory {
+        query: String,
+    },
+    ClearBrowsingData {
+        #[serde(default)]
+        history: bool,
+        #[serde(default)]
+        cookies: bool,
+        #[serde(default)]
+        cache: bool,
+    },
+    GetSettings,
+    /// Partial or full settings object; merged and validated by the settings module.
+    UpdateSettings { settings: Value },
+    ToggleAdblockMaster {
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
+    /// Toggle blocking for a site (the active tab's site when \`host\` is omitted).
+    ToggleAdblockSite {
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
+    GetAdblockStats,
+    GetDownloads,
+    NewPrivateWindow,
+    GetNewTabData,
+    /// Replace the New Tab shortcut tiles.
+    SaveShortcuts { shortcuts: Vec<ShortcutTile> },
+    OpenInternalPage { page: InternalPage },
+
+    // ---- shell extensions (not required by the MVP list, but used by the window layer) ----
+    /// The chrome tells Rust when a popover/menu/modal is open so the chrome webview can
+    /// expand over the page area and draw it on top.
+    SetChromeOverlay {
+        open: bool,
+        /// Optional explicit chrome height in CSS pixels while open.
+        #[serde(default)]
+        height: Option<u32>,
+    },
+    /// The chrome reports its layout so native tab webviews line up with the content area.
+    SetChromeLayout {
+        /// Height of tab strip + toolbar (+ bookmarks bar) in CSS pixels.
+        top_height: f64,
+    },
+    /// Sent by the chrome once its scripts are ready; Rust replies with \`Init\` and state.
+    UiReady,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A New Tab shortcut tile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShortcutTile {
+    pub title: String,
+    pub url: String,
+}
+
+/// Why an IPC message was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcError {
+    TooLarge(usize),
+    NotJson(String),
+    Invalid(String),
+    Validation(String),
+}
+
+impl std::fmt::Display for IpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IpcError::TooLarge(n) => write!(f, "message too large ({n} bytes)"),
+            IpcError::NotJson(e) => write!(f, "not valid JSON: {e}"),
+            IpcError::Invalid(e) => write!(f, "unknown or malformed command: {e}"),
+            IpcError::Validation(e) => write!(f, "failed validation: {e}"),
+        }
+    }
+}
+
+/// Parses and validates one IPC message from the chrome UI.
+pub fn parse_ipc(raw: &str) -> Result<IpcCommand, IpcError> {
+    if raw.len() > MAX_IPC_BYTES {
+        return Err(IpcError::TooLarge(raw.len()));
+    }
+    let value: Value = serde_json::from_str(raw).map_err(|e| IpcError::NotJson(e.to_string()))?;
+    if !value.is_object() {
+        return Err(IpcError::Invalid("message is not a JSON object".into()));
+    }
+    if !value.get("cmd").map(Value::is_string).unwrap_or(false) {
+        return Err(IpcError::Invalid("missing string field \"cmd\"".into()));
+    }
+    let cmd: IpcCommand =
+        serde_json::from_value(value.clone()).map_err(|e| IpcError::Invalid(e.to_string()))?;
+    // serde ignores unknown fields on unit variants even with deny_unknown_fields,
+    // so compare against the re-serialized command: any key that does not survive is unknown.
+    if let (Some(input), Ok(Value::Object(round))) = (value.as_object(), serde_json::to_value(&cmd)) {
+        if let Some(extra) = input.keys().find(|k| !round.contains_key(*k)) {
+            return Err(IpcError::Invalid(format!("unknown field \"{extra}\"")));
+        }
+    }
+    validate(&cmd)?;
+    Ok(cmd)
+}
+
+/// Parses a message, logging and dropping it if it is invalid. Never panics.
+pub fn parse_ipc_or_warn(raw: &str) -> Option<IpcCommand> {
+    match parse_ipc(raw) {
+        Ok(cmd) => Some(cmd),
+        Err(err) => {
+            let preview: String = raw.chars().take(200).collect();
+            tracing::warn!(%err, message = %preview, "ignoring invalid IPC message from chrome");
+            None
+        }
+    }
+}
+
+fn check_len(name: &str, s: &str, max: usize) -> Result<(), IpcError> {
+    if s.len() > max {
+        return Err(IpcError::Validation(format!("{name} is too long")));
+    }
+    if s.contains('\0') {
+        return Err(IpcError::Validation(format!("{name} contains NUL")));
+    }
+    Ok(())
+}
+
+fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
+    match cmd {
+        IpcCommand::NewTab { url: Some(u) } => check_len("url", u, MAX_INPUT_LEN),
+        IpcCommand::Navigate { input, .. } => check_len("input", input, MAX_INPUT_LEN),
+        IpcCommand::FindInPage { query, .. } => check_len("query", query, MAX_FIND_LEN),
+        IpcCommand::SearchHistory { query } => check_len("query", query, MAX_INPUT_LEN),
+        IpcCommand::ReorderTab { to_index, .. } => {
+            if *to_index > 10_000 {
+                Err(IpcError::Validation("to_index out of range".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::GetHistory { limit, .. } => {
+            if limit.map(|l| l > 10_000).unwrap_or(false) {
+                Err(IpcError::Validation("limit out of range".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::DeleteBookmark { id } => {
+            if *id < 0 {
+                Err(IpcError::Validation("negative bookmark id".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::ToggleAdblockSite { host: Some(h), .. } => {
+            check_len("host", h, 255)?;
+            if h.contains('/') || h.contains(' ') {
+                return Err(IpcError::Validation("invalid host".into()));
+            }
+            Ok(())
+        }
+        IpcCommand::UpdateSettings { settings } => {
+            if !settings.is_object() {
+                Err(IpcError::Validation("settings must be an object".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::SaveShortcuts { shortcuts } => {
+            if shortcuts.len() > 64 {
+                return Err(IpcError::Validation("too many shortcuts".into()));
+            }
+            for s in shortcuts {
+                check_len("shortcut title", &s.title, 256)?;
+                check_len("shortcut url", &s.url, MAX_INPUT_LEN)?;
+                if !crate::url::is_storable_user_url(&s.url) {
+                    return Err(IpcError::Validation(
+                        "shortcut url must be http(s), file, about, or oxide".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        IpcCommand::SetChromeLayout { top_height } => {
+            if !top_height.is_finite() || *top_height < 0.0 || *top_height > 2000.0 {
+                Err(IpcError::Validation("invalid top_height".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::SetChromeOverlay { height: Some(h), .. } => {
+            if *h > 10_000 {
+                Err(IpcError::Validation("invalid overlay height".into()))
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rust -> chrome events
+// ---------------------------------------------------------------------------------------------
+
+/// Brand values passed to the UI so the name lives in one place.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BrandInfo {
+    pub name: &'static str,
+    pub wordmark: &'static str,
+    pub tag: &'static str,
+    pub tag_font: &'static str,
+    pub logo: &'static str,
+    pub version: &'static str,
+}
+
+impl BrandInfo {
+    pub fn current() -> Self {
+        Self {
+            name: crate::brand::BRAND_NAME,
+            wordmark: crate::brand::BRAND_WORDMARK,
+            tag: crate::brand::BRAND_TAG,
+            tag_font: crate::brand::BRAND_TAG_FONT,
+            logo: "../assets/logo.svg",
+            version: env!("CARGO_PKG_VERSION"),
+        }
+    }
+}
+
+/// State of the active tab as shown in the toolbar.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ActiveTabState {
+    pub id: TabId,
+    pub url: String,
+    pub title: String,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub secure: bool,
+    /// Address-bar lock state computed by [`crate::url::security_state`].
+    pub security: crate::url::SecurityState,
+    pub zoom: f64,
+    pub bookmarked: bool,
+    pub internal: Option<InternalPage>,
+    pub blocked_count: u32,
+}
+
+/// Events sent from Rust to the browser chrome.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "event")]
+pub enum ChromeEvent {
+    Init {
+        brand: BrandInfo,
+        private: bool,
+        platform: &'static str,
+    },
+    TabsChanged {
+        tabs: Vec<Tab>,
+        groups: Vec<TabGroup>,
+        active: Option<TabId>,
+    },
+    ActiveTabChanged {
+        state: ActiveTabState,
+    },
+    Settings {
+        settings: Value,
+    },
+    Bookmarks {
+        bookmarks: Value,
+    },
+    BookmarkState {
+        bookmarked: bool,
+    },
+    History {
+        entries: Value,
+        query: Option<String>,
+    },
+    AdblockStats {
+        enabled: bool,
+        site_enabled: bool,
+        host: Option<String>,
+        page_blocked: u32,
+        blocked_today: u64,
+        request_blocking_supported: bool,
+    },
+    Downloads {
+        downloads: Value,
+    },
+    NewTabData {
+        shortcuts: Vec<ShortcutTile>,
+        most_visited: Value,
+    },
+    /// Keyboard shortcut routed from Rust to the chrome (e.g. focus the address bar).
+    Shortcut {
+        action: String,
+    },
+    FindResult {
+        query: String,
+    },
+    Toast {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl ChromeEvent {
+    /// JavaScript that delivers this event to the chrome UI.
+    pub fn to_script(&self) -> String {
+        let json = serde_json::to_string(self).unwrap_or_else(|_| "{\"event\":\"Error\"}".into());
+        // JSON is valid JS, but U+2028/U+2029 are line terminators in older JS parsers.
+        let json = json.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+        format!(
+            "(function(e){{try{{if(typeof window.__OXIDE_EVENT__==='function'){{window.__OXIDE_EVENT__(e);}}}}catch(err){{console.error(err);}}try{{window.dispatchEvent(new CustomEvent('oxide',{{detail:e}}));}}catch(err){{}}}})({json});"
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_every_mvp_command() {
+        let samples = [
+            (r#"{"cmd":"NewTab"}"#, IpcCommand::NewTab { url: None }),
+            (r#"{"cmd":"CloseTab"}"#, IpcCommand::CloseTab { id: None }),
+            (r#"{"cmd":"CloseTab","id":4}"#, IpcCommand::CloseTab { id: Some(4) }),
+            (r#"{"cmd":"ReopenClosedTab"}"#, IpcCommand::ReopenClosedTab),
+            (r#"{"cmd":"SelectTab","id":2}"#, IpcCommand::SelectTab { id: 2 }),
+            (
+                r#"{"cmd":"ReorderTab","id":2,"to_index":0}"#,
+                IpcCommand::ReorderTab { id: 2, to_index: 0 },
+            ),
+            (
+                r#"{"cmd":"Navigate","input":"rust lang"}"#,
+                IpcCommand::Navigate { input: "rust lang".into(), tab_id: None },
+            ),
+            (r#"{"cmd":"Back"}"#, IpcCommand::Back),
+            (r#"{"cmd":"Forward"}"#, IpcCommand::Forward),
+            (r#"{"cmd":"Reload"}"#, IpcCommand::Reload),
+            (r#"{"cmd":"Stop"}"#, IpcCommand::Stop),
+            (
+                r#"{"cmd":"Zoom","direction":"in"}"#,
+                IpcCommand::Zoom { direction: ZoomDirection::In },
+            ),
+            (
+                r#"{"cmd":"FindInPage","query":"leaf"}"#,
+                IpcCommand::FindInPage { query: "leaf".into(), forward: true, close: false },
+            ),
+            (r#"{"cmd":"ToggleBookmark"}"#, IpcCommand::ToggleBookmark),
+            (r#"{"cmd":"GetBookmarks"}"#, IpcCommand::GetBookmarks),
+            (r#"{"cmd":"DeleteBookmark","id":7}"#, IpcCommand::DeleteBookmark { id: 7 }),
+            (
+                r#"{"cmd":"GetHistory"}"#,
+                IpcCommand::GetHistory { limit: None, offset: None },
+            ),
+            (
+                r#"{"cmd":"SearchHistory","query":"docs"}"#,
+                IpcCommand::SearchHistory { query: "docs".into() },
+            ),
+            (
+                r#"{"cmd":"ClearBrowsingData","history":true}"#,
+                IpcCommand::ClearBrowsingData { history: true, cookies: false, cache: false },
+            ),
+            (r#"{"cmd":"GetSettings"}"#, IpcCommand::GetSettings),
+            (r#"{"cmd":"ToggleAdblockMaster"}"#, IpcCommand::ToggleAdblockMaster { enabled: None }),
+            (
+                r#"{"cmd":"ToggleAdblockSite","host":"example.com","enabled":false}"#,
+                IpcCommand::ToggleAdblockSite {
+                    host: Some("example.com".into()),
+                    enabled: Some(false),
+                },
+            ),
+            (r#"{"cmd":"GetAdblockStats"}"#, IpcCommand::GetAdblockStats),
+            (r#"{"cmd":"GetDownloads"}"#, IpcCommand::GetDownloads),
+            (r#"{"cmd":"NewPrivateWindow"}"#, IpcCommand::NewPrivateWindow),
+            (r#"{"cmd":"GetNewTabData"}"#, IpcCommand::GetNewTabData),
+            (
+                r#"{"cmd":"OpenInternalPage","page":"settings"}"#,
+                IpcCommand::OpenInternalPage { page: InternalPage::Settings },
+            ),
+        ];
+        for (raw, expected) in samples {
+            assert_eq!(parse_ipc(raw), Ok(expected), "failed on {raw}");
+        }
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"UpdateSettings","settings":{"bookmarks_bar":false}}"#),
+            Ok(IpcCommand::UpdateSettings { .. })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"SaveShortcuts","shortcuts":[{"title":"Docs","url":"https://d.test"}]}"#),
+            Ok(IpcCommand::SaveShortcuts { .. })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"SaveShortcuts","shortcuts":[{"title":"X","url":"javascript:alert(1)"}]}"#),
+            Err(IpcError::Validation(_))
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"SaveShortcuts","shortcuts":[{"title":"X","url":"data:text/html,hi"}]}"#),
+            Err(IpcError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_commands() {
+        assert!(matches!(parse_ipc(r#"{"cmd":"RunShell","x":1}"#), Err(IpcError::Invalid(_))));
+        assert!(matches!(parse_ipc(r#"{"cmd":"newtab"}"#), Err(IpcError::Invalid(_))));
+        assert!(parse_ipc_or_warn(r#"{"cmd":"Eval","js":"alert(1)"}"#).is_none());
+    }
+
+    #[test]
+    fn rejects_malformed_messages() {
+        for raw in [
+            "",
+            "not json",
+            "[]",
+            "42",
+            "null",
+            r#""Back""#,
+            r#"{}"#,
+            r#"{"cmd":5}"#,
+            r#"{"cmd":"SelectTab"}"#,
+            r#"{"cmd":"SelectTab","id":"abc"}"#,
+            r#"{"cmd":"SelectTab","id":-1}"#,
+            r#"{"cmd":"Back","extra":true}"#,
+            r#"{"cmd":"Zoom","direction":"sideways"}"#,
+            r#"{"cmd":"OpenInternalPage","page":"passwords"}"#,
+            r#"{"cmd":"ReorderTab","id":1,"to_index":99999999}"#,
+            r#"{"cmd":"UpdateSettings","settings":[1,2]}"#,
+            r#"{"cmd":"DeleteBookmark","id":-3}"#,
+            r#"{"cmd":"ToggleAdblockSite","host":"http://x/"}"#,
+        ] {
+            assert!(parse_ipc(raw).is_err(), "should reject {raw:?}");
+            assert!(parse_ipc_or_warn(raw).is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_messages() {
+        let big = format!(r#"{{"cmd":"Navigate","input":"{}"}}"#, "a".repeat(MAX_IPC_BYTES));
+        assert!(matches!(parse_ipc(&big), Err(IpcError::TooLarge(_))));
+        let long_input = format!(r#"{{"cmd":"Navigate","input":"{}"}}"#, "a".repeat(MAX_INPUT_LEN + 1));
+        assert!(matches!(parse_ipc(&long_input), Err(IpcError::Validation(_))));
+    }
+
+    #[test]
+    fn events_serialize_with_event_tag_and_safe_script() {
+        let ev = ChromeEvent::Toast { message: "hi\u{2028}</script>".into() };
+        let s = serde_json::to_string(&ev).unwrap();
+        assert!(s.starts_with(r#"{"event":"Toast""#));
+        let script = ev.to_script();
+        assert!(script.contains("__OXIDE_EVENT__"));
+        assert!(!script.contains('\u{2028}'));
+    }
+}

@@ -1,0 +1,782 @@
+//! Tab and tab-group state machine.
+//!
+//! This module is pure data: it knows nothing about webviews. The window layer
+//! (\`webview.rs\` / \`app.rs\`) mirrors these changes onto real \`wry\` webviews.
+
+use serde::{Deserialize, Serialize};
+
+/// Stable identifier for a tab within one window.
+pub type TabId = u64;
+
+/// Identifier for a tab group.
+pub type GroupId = u64;
+
+/// Default zoom factor (100%).
+pub const DEFAULT_ZOOM: f64 = 1.0;
+const MIN_ZOOM: f64 = 0.25;
+const MAX_ZOOM: f64 = 5.0;
+/// Chrome-style zoom steps.
+const ZOOM_STEPS: &[f64] = &[
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
+];
+
+/// Zoom direction from keyboard shortcuts or the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ZoomDirection {
+    In,
+    Out,
+    Reset,
+}
+
+/// Which built-in page an internal tab shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InternalPage {
+    NewTab,
+    Settings,
+    History,
+    Bookmarks,
+    Downloads,
+}
+
+impl InternalPage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InternalPage::NewTab => "newtab",
+            InternalPage::Settings => "settings",
+            InternalPage::History => "history",
+            InternalPage::Bookmarks => "bookmarks",
+            InternalPage::Downloads => "downloads",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "newtab" | "new-tab" | "home" | "" => InternalPage::NewTab,
+            "settings" => InternalPage::Settings,
+            "history" => InternalPage::History,
+            "bookmarks" => InternalPage::Bookmarks,
+            "downloads" => InternalPage::Downloads,
+            _ => return None,
+        })
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            InternalPage::NewTab => "New Tab",
+            InternalPage::Settings => "Settings",
+            InternalPage::History => "History",
+            InternalPage::Bookmarks => "Bookmarks",
+            InternalPage::Downloads => "Downloads",
+        }
+    }
+
+    /// URL displayed in the address bar for this internal page.
+    pub fn display_url(self) -> String {
+        match self {
+            InternalPage::NewTab => String::new(),
+            other => format!("{}://{}", crate::brand::SCHEME, other.as_str()),
+        }
+    }
+}
+
+/// A colored, named tab group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TabGroup {
+    pub id: GroupId,
+    pub name: String,
+    pub color: String,
+    pub collapsed: bool,
+}
+
+/// One entry in a tab's navigation history (internal pages and web URLs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavTarget {
+    Internal(InternalPage),
+    Web(String),
+}
+
+/// One browser tab.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tab {
+    pub id: TabId,
+    /// Current URL of the page (empty for the New Tab page).
+    pub url: String,
+    pub title: String,
+    /// Favicon URL, if known.
+    pub favicon: Option<String>,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub zoom: f64,
+    pub group: Option<GroupId>,
+    /// \`Some\` when the tab shows a built-in page rendered by the chrome UI.
+    pub internal: Option<InternalPage>,
+    /// Number of requests blocked on the current page.
+    pub blocked_count: u32,
+    /// Pinned tabs are kept at the left of the strip.
+    pub pinned: bool,
+    /// Per-tab back/forward list covering both `oxide://` pages and web URLs.
+    #[serde(skip)]
+    pub history: Vec<NavTarget>,
+    #[serde(skip)]
+    pub history_index: usize,
+}
+
+impl Tab {
+    fn new(id: TabId, internal: Option<InternalPage>) -> Self {
+        Self {
+            id,
+            url: String::new(),
+            title: internal
+                .map(|p| p.title().to_string())
+                .unwrap_or_else(|| "New Tab".into()),
+            favicon: None,
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            zoom: DEFAULT_ZOOM,
+            group: None,
+            internal,
+            blocked_count: 0,
+            pinned: false,
+            history: vec![match internal {
+                Some(page) => NavTarget::Internal(page),
+                None => NavTarget::Web(String::new()),
+            }],
+            history_index: 0,
+        }
+    }
+
+    fn sync_nav_flags(&mut self) {
+        self.can_go_back = self.history_index > 0;
+        self.can_go_forward = self.history_index + 1 < self.history.len();
+    }
+
+    /// Records a visit unless it is the same as the current history entry (reload / restore).
+    pub fn record_navigation(&mut self, target: NavTarget) {
+        if self.history.get(self.history_index) == Some(&target) {
+            self.sync_nav_flags();
+            return;
+        }
+        if self.history_index + 1 < self.history.len() {
+            self.history.truncate(self.history_index + 1);
+        }
+        self.history.push(target);
+        self.history_index = self.history.len() - 1;
+        self.sync_nav_flags();
+    }
+
+    pub fn history_back(&mut self) -> Option<NavTarget> {
+        if self.history_index == 0 {
+            return None;
+        }
+        self.history_index -= 1;
+        self.sync_nav_flags();
+        self.history.get(self.history_index).cloned()
+    }
+
+    pub fn history_forward(&mut self) -> Option<NavTarget> {
+        if self.history_index + 1 >= self.history.len() {
+            return None;
+        }
+        self.history_index += 1;
+        self.sync_nav_flags();
+        self.history.get(self.history_index).cloned()
+    }
+
+    pub fn current_nav(&self) -> Option<NavTarget> {
+        self.history.get(self.history_index).cloned()
+    }
+
+    /// True when the tab shows a built-in page (New Tab, Settings, ...).
+    pub fn is_internal(&self) -> bool {
+        self.internal.is_some()
+    }
+
+    /// Text the address bar should show for this tab.
+    pub fn address_text(&self) -> String {
+        match self.internal {
+            Some(p) => p.display_url(),
+            None => self.url.clone(),
+        }
+    }
+}
+
+/// Snapshot of a closed tab, kept so it can be reopened.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosedTab {
+    pub url: String,
+    pub title: String,
+    pub favicon: Option<String>,
+    pub internal: Option<InternalPage>,
+    pub group: Option<GroupId>,
+    pub zoom: f64,
+    /// Index the tab had when it was closed.
+    pub index: usize,
+    pub history: Vec<NavTarget>,
+    pub history_index: usize,
+}
+
+/// Result of closing a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseOutcome {
+    /// The tab was closed; carries the id of the tab that is now active.
+    Closed { closed: TabId, active: TabId },
+    /// The last tab was closed; the window should close.
+    WindowShouldClose { closed: TabId },
+    NotFound,
+}
+
+/// All tabs of one window.
+#[derive(Debug)]
+pub struct TabManager {
+    tabs: Vec<Tab>,
+    groups: Vec<TabGroup>,
+    active: Option<TabId>,
+    closed: Vec<ClosedTab>,
+    next_id: TabId,
+    next_group_id: GroupId,
+    private: bool,
+    default_zoom: f64,
+    max_closed: usize,
+}
+
+impl TabManager {
+    pub fn new(private: bool) -> Self {
+        Self {
+            tabs: Vec::new(),
+            groups: Vec::new(),
+            active: None,
+            closed: Vec::new(),
+            next_id: 1,
+            next_group_id: 1,
+            private,
+            default_zoom: DEFAULT_ZOOM,
+            max_closed: 25,
+        }
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.private
+    }
+
+    pub fn set_default_zoom(&mut self, zoom: f64) {
+        if zoom.is_finite() {
+            self.default_zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        }
+    }
+
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    pub fn groups(&self) -> &[TabGroup] {
+        &self.groups
+    }
+
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    pub fn closed_count(&self) -> usize {
+        self.closed.len()
+    }
+
+    pub fn active_id(&self) -> Option<TabId> {
+        self.active
+    }
+
+    pub fn active(&self) -> Option<&Tab> {
+        self.active.and_then(|id| self.get(id))
+    }
+
+    pub fn active_mut(&mut self) -> Option<&mut Tab> {
+        let id = self.active?;
+        self.get_mut(id)
+    }
+
+    pub fn get(&self, id: TabId) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn index_of(&self, id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    fn alloc_id(&mut self) -> TabId {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Opens a new tab showing the New Tab page, placed after the active tab, and activates it.
+    pub fn open_new_tab(&mut self) -> TabId {
+        self.open_internal(InternalPage::NewTab)
+    }
+
+    /// Opens a new tab showing a built-in page.
+    pub fn open_internal(&mut self, page: InternalPage) -> TabId {
+        let id = self.alloc_id();
+        let mut tab = Tab::new(id, Some(page));
+        tab.zoom = self.default_zoom;
+        let at = self
+            .active
+            .and_then(|a| self.index_of(a))
+            .map(|i| i + 1)
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(at, tab);
+        self.active = Some(id);
+        id
+    }
+
+    /// Opens a new tab that will load \`url\`.
+    pub fn open_url(&mut self, url: &str, activate: bool) -> TabId {
+        let id = self.alloc_id();
+        let mut tab = Tab::new(id, None);
+        tab.url = url.to_string();
+        tab.title = url.to_string();
+        tab.loading = true;
+        tab.zoom = self.default_zoom;
+        tab.history = vec![NavTarget::Web(url.to_string())];
+        tab.history_index = 0;
+        tab.sync_nav_flags();
+        let at = self
+            .active
+            .and_then(|a| self.index_of(a))
+            .map(|i| i + 1)
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(at, tab);
+        if activate || self.active.is_none() {
+            self.active = Some(id);
+        }
+        id
+    }
+
+    /// Appends a restored tab at the end without changing which tab is active
+    /// (unless there is none).
+    pub fn append_restored(&mut self, url: &str, title: &str) -> TabId {
+        let id = self.alloc_id();
+        let internal = internal_page_from_url(url);
+        let mut tab = Tab::new(id, internal);
+        if internal.is_none() {
+            tab.url = url.to_string();
+            tab.title = if title.is_empty() { url.to_string() } else { title.to_string() };
+            tab.history = vec![NavTarget::Web(url.to_string())];
+        }
+        tab.zoom = self.default_zoom;
+        tab.sync_nav_flags();
+        self.tabs.push(tab);
+        if self.active.is_none() {
+            self.active = Some(id);
+        }
+        id
+    }
+
+    /// Closes a tab. The tab to the right becomes active (or the left one if it was last).
+    pub fn close(&mut self, id: TabId) -> CloseOutcome {
+        let Some(index) = self.index_of(id) else {
+            return CloseOutcome::NotFound;
+        };
+        let tab = self.tabs.remove(index);
+        self.closed.push(ClosedTab {
+            url: tab.url.clone(),
+            title: tab.title.clone(),
+            favicon: tab.favicon.clone(),
+            internal: tab.internal,
+            group: tab.group,
+            zoom: tab.zoom,
+            index,
+            history: tab.history.clone(),
+            history_index: tab.history_index,
+        });
+        if self.closed.len() > self.max_closed {
+            self.closed.remove(0);
+        }
+        self.drop_empty_groups();
+
+        if self.tabs.is_empty() {
+            self.active = None;
+            return CloseOutcome::WindowShouldClose { closed: id };
+        }
+        if self.active == Some(id) {
+            let new_index = index.min(self.tabs.len() - 1);
+            self.active = Some(self.tabs[new_index].id);
+        }
+        CloseOutcome::Closed {
+            closed: id,
+            active: self.active.unwrap_or(self.tabs[0].id),
+        }
+    }
+
+    /// Reopens the most recently closed tab at its old position (Ctrl+Shift+T).
+    pub fn reopen_closed(&mut self) -> Option<TabId> {
+        let closed = self.closed.pop()?;
+        let id = self.alloc_id();
+        let mut tab = Tab::new(id, closed.internal);
+        tab.url = closed.url;
+        tab.title = closed.title;
+        tab.favicon = closed.favicon;
+        tab.zoom = closed.zoom;
+        tab.group = closed.group.filter(|g| self.groups.iter().any(|x| x.id == *g));
+        tab.loading = tab.internal.is_none() && !tab.url.is_empty();
+        if !closed.history.is_empty() {
+            tab.history = closed.history;
+            tab.history_index = closed.history_index.min(tab.history.len().saturating_sub(1));
+        }
+        tab.sync_nav_flags();
+        let at = closed.index.min(self.tabs.len());
+        self.tabs.insert(at, tab);
+        self.active = Some(id);
+        Some(id)
+    }
+
+    /// Makes \`id\` the active tab. Returns false if it does not exist.
+    pub fn select(&mut self, id: TabId) -> bool {
+        if self.index_of(id).is_some() {
+            self.active = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Selects the tab at \`index\` (0-based). Returns the selected id.
+    pub fn select_index(&mut self, index: usize) -> Option<TabId> {
+        let id = self.tabs.get(index)?.id;
+        self.active = Some(id);
+        Some(id)
+    }
+
+    /// Ctrl+1..8 select that tab; Ctrl+9 selects the last tab (browser convention).
+    pub fn select_number(&mut self, n: u8) -> Option<TabId> {
+        if self.tabs.is_empty() || n == 0 {
+            return None;
+        }
+        if n >= 9 {
+            self.select_index(self.tabs.len() - 1)
+        } else {
+            self.select_index((n - 1) as usize)
+        }
+    }
+
+    /// Activates the next tab, wrapping around (Ctrl+Tab).
+    pub fn select_next(&mut self) -> Option<TabId> {
+        let len = self.tabs.len();
+        if len == 0 {
+            return None;
+        }
+        let cur = self.active.and_then(|a| self.index_of(a)).unwrap_or(0);
+        self.select_index((cur + 1) % len)
+    }
+
+    /// Activates the previous tab, wrapping around (Ctrl+Shift+Tab).
+    pub fn select_prev(&mut self) -> Option<TabId> {
+        let len = self.tabs.len();
+        if len == 0 {
+            return None;
+        }
+        let cur = self.active.and_then(|a| self.index_of(a)).unwrap_or(0);
+        self.select_index((cur + len - 1) % len)
+    }
+
+    /// Moves tab \`id\` to position \`to_index\` (drag reorder). Returns false if unknown.
+    pub fn reorder(&mut self, id: TabId, to_index: usize) -> bool {
+        let Some(from) = self.index_of(id) else {
+            return false;
+        };
+        let to = to_index.min(self.tabs.len() - 1);
+        if from == to {
+            return true;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        true
+    }
+
+    /// Applies a zoom step to a tab and returns the new zoom factor.
+    pub fn zoom(&mut self, id: TabId, direction: ZoomDirection) -> Option<f64> {
+        let default = self.default_zoom;
+        let tab = self.get_mut(id)?;
+        tab.zoom = match direction {
+            ZoomDirection::Reset => default,
+            ZoomDirection::In => ZOOM_STEPS
+                .iter()
+                .copied()
+                .find(|s| *s > tab.zoom + 1e-6)
+                .unwrap_or(MAX_ZOOM),
+            ZoomDirection::Out => ZOOM_STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|s| *s < tab.zoom - 1e-6)
+                .unwrap_or(MIN_ZOOM),
+        };
+        Some(tab.zoom)
+    }
+
+    // ---- tab groups (data model; group UI arrives in a later phase) ----
+
+    pub fn create_group(&mut self, name: &str, color: &str) -> GroupId {
+        let id = self.next_group_id;
+        self.next_group_id += 1;
+        self.groups.push(TabGroup {
+            id,
+            name: name.to_string(),
+            color: color.to_string(),
+            collapsed: false,
+        });
+        id
+    }
+
+    /// Assigns a tab to a group (or removes it from its group with \`None\`).
+    pub fn set_tab_group(&mut self, tab: TabId, group: Option<GroupId>) -> bool {
+        if let Some(g) = group {
+            if !self.groups.iter().any(|x| x.id == g) {
+                return false;
+            }
+        }
+        let Some(t) = self.get_mut(tab) else {
+            return false;
+        };
+        t.group = group;
+        self.drop_empty_groups();
+        true
+    }
+
+    fn drop_empty_groups(&mut self) {
+        let tabs = &self.tabs;
+        self.groups
+            .retain(|g| tabs.iter().any(|t| t.group == Some(g.id)));
+    }
+
+    /// URLs/titles to persist for session restore. Internal pages are stored as \`oxide://page\`.
+    pub fn session_snapshot(&self) -> Vec<(String, String)> {
+        self.tabs
+            .iter()
+            .map(|t| {
+                let url = match t.internal {
+                    Some(InternalPage::NewTab) | None => t.url.clone(),
+                    Some(p) => format!("{}://{}", crate::brand::SCHEME, p.as_str()),
+                };
+                (url, t.title.clone())
+            })
+            .collect()
+    }
+}
+
+/// Recognises \`oxide://settings\` etc. and returns the internal page, if any.
+pub fn internal_page_from_url(url: &str) -> Option<InternalPage> {
+    let lower = url.trim().to_ascii_lowercase();
+    let scheme = crate::brand::SCHEME;
+    if let Some(rest) = lower.strip_prefix(&format!("{scheme}://")) {
+        let rest = rest.trim_start_matches('/');
+        let name = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return match name {
+            "ui" | "assets" | "localhost" => None,
+            other => InternalPage::parse(other),
+        };
+    }
+    if crate::webview::maps_custom_scheme_to_localhost() {
+        if let Ok(parsed) = url::Url::parse(url.trim()) {
+            if matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str() == Some(crate::webview::INTERNAL_MAPPED_HOST)
+            {
+                let name = parsed
+                    .path()
+                    .trim_start_matches('/')
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("");
+                return match name {
+                    "ui" | "assets" | "" => None,
+                    other => InternalPage::parse(other),
+                };
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mgr_with(n: usize) -> (TabManager, Vec<TabId>) {
+        let mut m = TabManager::new(false);
+        let ids = (0..n)
+            .map(|i| m.open_url(&format!("https://example.com/{i}"), true))
+            .collect();
+        (m, ids)
+    }
+
+    #[test]
+    fn open_places_new_tab_after_active() {
+        let (mut m, ids) = mgr_with(3);
+        m.select(ids[0]);
+        let new = m.open_new_tab();
+        assert_eq!(m.index_of(new), Some(1));
+        assert_eq!(m.active_id(), Some(new));
+        assert!(m.get(new).unwrap().is_internal());
+    }
+
+    #[test]
+    fn close_activates_right_neighbour_then_left() {
+        let (mut m, ids) = mgr_with(3);
+        m.select(ids[1]);
+        assert_eq!(
+            m.close(ids[1]),
+            CloseOutcome::Closed { closed: ids[1], active: ids[2] }
+        );
+        m.select(ids[2]);
+        assert_eq!(
+            m.close(ids[2]),
+            CloseOutcome::Closed { closed: ids[2], active: ids[0] }
+        );
+        assert_eq!(m.close(999), CloseOutcome::NotFound);
+        assert_eq!(
+            m.close(ids[0]),
+            CloseOutcome::WindowShouldClose { closed: ids[0] }
+        );
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn close_inactive_keeps_active() {
+        let (mut m, ids) = mgr_with(3);
+        m.select(ids[2]);
+        m.close(ids[0]);
+        assert_eq!(m.active_id(), Some(ids[2]));
+    }
+
+    #[test]
+    fn reopen_closed_restores_position_and_lifo_order() {
+        let (mut m, ids) = mgr_with(3);
+        m.close(ids[1]);
+        m.close(ids[0]);
+        assert_eq!(m.closed_count(), 2);
+        let r1 = m.reopen_closed().unwrap();
+        assert_eq!(m.get(r1).unwrap().url, "https://example.com/0");
+        assert_eq!(m.index_of(r1), Some(0));
+        let r2 = m.reopen_closed().unwrap();
+        assert_eq!(m.get(r2).unwrap().url, "https://example.com/1");
+        assert_eq!(m.index_of(r2), Some(1));
+        assert_eq!(m.active_id(), Some(r2));
+        assert_eq!(m.reopen_closed(), None);
+    }
+
+    #[test]
+    fn reorder_moves_tabs_and_clamps() {
+        let (mut m, ids) = mgr_with(4);
+        assert!(m.reorder(ids[0], 2));
+        let order: Vec<_> = m.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![ids[1], ids[2], ids[0], ids[3]]);
+        assert!(m.reorder(ids[3], 100));
+        let order: Vec<_> = m.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![ids[1], ids[2], ids[0], ids[3]]);
+        assert!(m.reorder(ids[3], 0));
+        assert_eq!(m.tabs()[0].id, ids[3]);
+        assert!(!m.reorder(42, 0));
+        assert_eq!(m.active_id(), Some(ids[3]));
+    }
+
+    #[test]
+    fn switch_next_prev_wrap_and_numbers() {
+        let (mut m, ids) = mgr_with(3);
+        m.select(ids[2]);
+        assert_eq!(m.select_next(), Some(ids[0]));
+        assert_eq!(m.select_prev(), Some(ids[2]));
+        assert_eq!(m.select_prev(), Some(ids[1]));
+        assert_eq!(m.select_number(1), Some(ids[0]));
+        assert_eq!(m.select_number(9), Some(ids[2]));
+        assert_eq!(m.select_number(3), Some(ids[2]));
+        assert_eq!(m.select_number(5), None);
+        assert!(!m.select(1234));
+    }
+
+    #[test]
+    fn zoom_steps_and_reset() {
+        let (mut m, ids) = mgr_with(1);
+        assert_eq!(m.zoom(ids[0], ZoomDirection::In), Some(1.1));
+        assert_eq!(m.zoom(ids[0], ZoomDirection::In), Some(1.25));
+        assert_eq!(m.zoom(ids[0], ZoomDirection::Out), Some(1.1));
+        assert_eq!(m.zoom(ids[0], ZoomDirection::Reset), Some(1.0));
+        assert_eq!(m.zoom(ids[0], ZoomDirection::Out), Some(0.9));
+    }
+
+    #[test]
+    fn groups_drop_when_empty() {
+        let (mut m, ids) = mgr_with(2);
+        let g = m.create_group("Work", "#D4A24C");
+        assert!(m.set_tab_group(ids[0], Some(g)));
+        assert!(!m.set_tab_group(ids[1], Some(999)));
+        assert_eq!(m.groups().len(), 1);
+        m.close(ids[0]);
+        assert!(m.groups().is_empty());
+    }
+
+    #[test]
+    fn internal_urls_are_recognised() {
+        assert_eq!(internal_page_from_url("oxide://settings"), Some(InternalPage::Settings));
+        assert_eq!(internal_page_from_url("oxide://newtab"), Some(InternalPage::NewTab));
+        assert_eq!(internal_page_from_url("oxide://ui/index.html"), None);
+        assert_eq!(internal_page_from_url("https://example.com"), None);
+        assert_eq!(internal_page_from_url("http://oxide.settings/"), None);
+        assert_eq!(internal_page_from_url("https://oxide.computer/"), None);
+        if crate::webview::maps_custom_scheme_to_localhost() {
+            assert_eq!(
+                internal_page_from_url("http://oxide.localhost/settings"),
+                Some(InternalPage::Settings)
+            );
+        } else {
+            assert_eq!(internal_page_from_url("http://oxide.localhost/settings"), None);
+        }
+    }
+
+    #[test]
+    fn navigation_history_covers_internal_and_web_pages() {
+        let mut m = TabManager::new(false);
+        let id = m.open_new_tab();
+        {
+            let t = m.get_mut(id).unwrap();
+            assert!(!t.can_go_back);
+            t.record_navigation(NavTarget::Internal(InternalPage::Settings));
+            t.internal = Some(InternalPage::Settings);
+            t.record_navigation(NavTarget::Web("https://example.com/".into()));
+            t.internal = None;
+            t.url = "https://example.com/".into();
+            assert!(t.can_go_back);
+            assert!(!t.can_go_forward);
+        }
+        {
+            let t = m.get_mut(id).unwrap();
+            assert_eq!(t.history_back(), Some(NavTarget::Internal(InternalPage::Settings)));
+            assert!(t.can_go_forward);
+            assert_eq!(t.history_back(), Some(NavTarget::Internal(InternalPage::NewTab)));
+            assert!(!t.can_go_back);
+            assert_eq!(t.history_forward(), Some(NavTarget::Internal(InternalPage::Settings)));
+            t.record_navigation(NavTarget::Internal(InternalPage::History));
+            assert!(!t.can_go_forward);
+            assert_eq!(t.current_nav(), Some(NavTarget::Internal(InternalPage::History)));
+        }
+    }
+
+    #[test]
+    fn restored_tabs_keep_first_active() {
+        let mut m = TabManager::new(true);
+        let a = m.append_restored("https://a.test", "A");
+        let b = m.append_restored("oxide://history", "History");
+        assert_eq!(m.active_id(), Some(a));
+        assert_eq!(m.get(b).unwrap().internal, Some(InternalPage::History));
+        assert!(m.is_private());
+    }
+}

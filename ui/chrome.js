@@ -1,0 +1,1948 @@
+/*!
+ * Oxide Browser — chrome UI logic
+ * ---------------------------------------------------------------------------
+ * IPC contract — matches src/ipc.rs exactly (Rust side is authoritative).
+ *
+ * Chrome -> Rust: window.ipc.postMessage(JSON.stringify(msg)); msg is a FLAT object with a
+ *   "cmd" field (deny_unknown_fields on the Rust side, so no extra keys are sent):
+ *   {cmd:"UiReady"}                          sent once on load; Rust replies with Init + state
+ *   {cmd:"NewTab", url?}                     {cmd:"CloseTab", id?}      {cmd:"ReopenClosedTab"}
+ *   {cmd:"SelectTab", id}                    {cmd:"ReorderTab", id, to_index}
+ *   {cmd:"Navigate", input, tab_id?}         address bar / new-tab search / opening links
+ *   {cmd:"Back"} {cmd:"Forward"} {cmd:"Reload"} {cmd:"Stop"}
+ *   {cmd:"Zoom", direction:"in"|"out"|"reset"}
+ *   {cmd:"FindInPage", query, forward, close}
+ *   {cmd:"ToggleBookmark"}                   {cmd:"GetBookmarks"}  {cmd:"DeleteBookmark", id}
+ *   {cmd:"GetHistory", limit?, offset?}      {cmd:"SearchHistory", query}
+ *   {cmd:"ClearBrowsingData", history, cookies, cache}
+ *   {cmd:"GetSettings"}                      {cmd:"UpdateSettings", settings:{partial Config}}
+ *   {cmd:"ToggleAdblockMaster", enabled?}    {cmd:"ToggleAdblockSite", host?, enabled?}
+ *   {cmd:"GetAdblockStats"}                  {cmd:"GetDownloads"}
+ *   {cmd:"NewPrivateWindow"}                 {cmd:"GetNewTabData"}
+ *   {cmd:"SaveShortcuts", shortcuts:[{title,url}]}
+ *   {cmd:"OpenInternalPage", page:"newtab"|"settings"|"history"|"bookmarks"|"downloads"}
+ *   {cmd:"SetChromeOverlay", open, height?}  popover/menu/modal/find bar open -> expand chrome
+ *   {cmd:"SetChromeLayout", top_height}      tab strip + toolbar (+ bookmarks bar), CSS px
+ *
+ * Rust -> Chrome: Rust evaluates window.__OXIDE_EVENT__(event) and also fires the "oxide"
+ *   CustomEvent on window. event is a FLAT object with an "event" field:
+ *   Init {brand:{name,wordmark,tag,tag_font,logo,version}, private, platform}
+ *   TabsChanged {tabs:[Tab], groups:[TabGroup], active}
+ *   ActiveTabChanged {state:{id,url,title,loading,can_go_back,can_go_forward,secure,zoom,bookmarked,internal,blocked_count}}
+ *   Settings {settings:Config}   Bookmarks {bookmarks:[Bookmark]}   BookmarkState {bookmarked}
+ *   History {entries:[HistoryEntry], query}   Downloads {downloads:[...]}
+ *   AdblockStats {enabled, site_enabled, host, page_blocked, blocked_today, request_blocking_supported}
+ *   NewTabData {shortcuts:[{title,url}], most_visited}
+ *   Shortcut {action}   FindResult {query, ...optional counts}   Toast {message}   Error {message}
+ *   window.__oxide.dispatch(event) is also provided and accepts the {event:...} shape as well
+ *   as the generic {type, payload} shape.
+ *
+ */
+(function () {
+  "use strict";
+
+  // ======================================================================
+  // Utilities
+  // ======================================================================
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const uid = (p) => (p || "id") + "-" + Math.random().toString(36).slice(2, 9);
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  const isMac = /Mac|iPhone|iPad/.test(navigator.platform || "");
+
+  const ACCENTS = [
+    { id: "burnt-orange", name: "Burnt orange", color: "#EE8434" },
+    { id: "amber-gold", name: "Amber gold", color: "#D4A24C" },
+    { id: "autumn-olive", name: "Autumn olive", color: "#8FA84B" },
+    { id: "crimson-maple", name: "Crimson maple", color: "#C94A38" },
+    { id: "copper-rose", name: "Copper rose", color: "#C86D51" },
+  ];
+  const TILE_COLORS = ["#EE8434", "#D4A24C", "#8FA84B", "#C94A38", "#C86D51", "#B07A4F", "#A3B86C", "#D98E5A"];
+  const GROUP_COLORS = ["#EE8434", "#D4A24C", "#8FA84B", "#C94A38", "#C86D51", "#BFA98F"];
+  const SEARCH_ENGINES = {
+    duckduckgo: { name: "DuckDuckGo", url: "https://duckduckgo.com/?q=%s" },
+    google: { name: "Google", url: "https://www.google.com/search?q=%s" },
+    brave: { name: "Brave Search", url: "https://search.brave.com/search?q=%s" },
+    bing: { name: "Bing", url: "https://www.bing.com/search?q=%s" },
+  };
+  const INTERNAL_PAGES = {
+    "newtab": "New Tab", "settings": "Settings", "bookmarks": "Bookmarks",
+    "history": "History", "downloads": "Downloads",
+  };
+  const SHORTCUTS_REF = [
+    ["New tab", ["Ctrl", "T"]],
+    ["Close tab", ["Ctrl", "W"]],
+    ["Reopen closed tab", ["Ctrl", "Shift", "T"]],
+    ["Focus address bar", ["Ctrl", "L"]],
+    ["Reload page", ["Ctrl", "R"]],
+    ["Reload (ignore cache)", ["Ctrl", "Shift", "R"]],
+    ["Find in page", ["Ctrl", "F"]],
+    ["Show / hide bookmarks bar", ["Ctrl", "Shift", "B"]],
+    ["Bookmark this page", ["Ctrl", "D"]],
+    ["Bookmarks", ["Ctrl", "Shift", "O"]],
+    ["History", ["Ctrl", "H"]],
+    ["Downloads", ["Ctrl", "J"]],
+    ["Settings", ["Ctrl", ","]],
+    ["Switch to tab 1–8", ["Ctrl", "1…8"]],
+    ["Switch to last tab", ["Ctrl", "9"]],
+    ["Next / previous tab", ["Ctrl", "Tab"]],
+    ["Back / forward", ["Alt", "←  /  →"]],
+    ["Stop loading / close popup", ["Esc"]],
+  ];
+
+  function internalPageOf(url) {
+    if (!url) return "newtab";
+    const m = /^(?:oxide:(?:\/\/)?|https?:\/\/oxide\.)([a-z-]*)\/?(?:[?#].*)?$/i.exec(String(url).trim());
+    if (!m) return null;
+    const p = (m[1] || "newtab").toLowerCase();
+    return INTERNAL_PAGES[p] ? p : "newtab";
+  }
+  function isInternal(url) { return internalPageOf(url) !== null; }
+
+  function hostOf(url) {
+    try { const u = new URL(url); return u.hostname || ""; } catch (e) { return ""; }
+  }
+  function safeFavicon(src) {
+    // Only allow inline/local sources so the chrome never reaches the network.
+    if (!src || typeof src !== "string") return "";
+    if (/^(data:image\/|blob:|file:|asset:|oxide:|tauri:|\.\.?\/|\/)/i.test(src)) return src;
+    if (/^https?:\/\/(localhost|127\.0\.0\.1|asset\.localhost|oxide\.localhost)[:/]/i.test(src)) return src;
+    return "";
+  }
+  function letterFor(title, url) {
+    const h = hostOf(url).replace(/^www\./, "");
+    const s = (h || title || "?").trim();
+    return (s[0] || "?").toUpperCase();
+  }
+  function colorFor(str) {
+    let h = 0; const s = String(str || "");
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return TILE_COLORS[h % TILE_COLORS.length];
+  }
+  function faviconHtml(item, cls) {
+    const src = safeFavicon(item && item.favicon);
+    if (src) return '<img src="' + esc(src) + '" alt="" draggable="false">';
+    const page = internalPageOf(item && item.url);
+    if (page) return '<svg><use href="#i-leaf"/></svg>';
+    const host = hostOf(item && item.url);
+    if (!host && !(item && item.title)) return '<svg><use href="#i-globe"/></svg>';
+    return '<span class="letter" style="background:' + colorFor(host || item.title) + '">' + esc(letterFor(item.title, item.url)) + "</span>";
+  }
+  function formatBytes(n) {
+    if (n == null || isNaN(n)) return "";
+    n = Number(n);
+    if (n < 1024) return n + " B";
+    const units = ["KB", "MB", "GB", "TB"]; let i = -1;
+    do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
+    return (n >= 100 ? n.toFixed(0) : n.toFixed(1)) + " " + units[i];
+  }
+  function fmtTime(ms) {
+    const d = new Date(ms);
+    return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+  function fmtDate(ms) {
+    const d = new Date(ms);
+    return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  }
+  function dayKey(ms) { const d = new Date(ms); return d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate(); }
+  function dayLabel(ms) {
+    const now = new Date(); const d = new Date(ms);
+    const y = new Date(now); y.setDate(now.getDate() - 1);
+    if (dayKey(ms) === dayKey(now.getTime())) return "Today";
+    if (dayKey(ms) === dayKey(y.getTime())) return "Yesterday";
+    return fmtDate(ms);
+  }
+
+  /** Turn address-bar text into a URL (used by demo mode + shortcut normalization). */
+  function resolveInput(input) {
+    const s = String(input || "").trim();
+    if (!s) return "";
+    if (/^oxide:/i.test(s)) { const p = internalPageOf(s); return "oxide://" + (p || "newtab"); }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) || /^(about|data|file|mailto):/i.test(s)) return s;
+    const looksLikeHost = !/\s/.test(s) && (/^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/.*)?$/i.test(s) || /^[^\s/]+\.[^\s/.]{2,}(:\d+)?(\/.*)?$/.test(s));
+    if (looksLikeHost) return (/^(localhost|127\.)/i.test(s) ? "http://" : "https://") + s;
+    const st = state.settings;
+    let tpl = st.searchEngine === "custom" && st.customSearchUrl ? st.customSearchUrl : (SEARCH_ENGINES[st.searchEngine] || SEARCH_ENGINES.duckduckgo).url;
+    if (!tpl || tpl.indexOf("%s") === -1) tpl = (tpl || SEARCH_ENGINES.duckduckgo.url) + (tpl ? "" : "") ;
+    if (tpl.indexOf("%s") === -1) tpl += "%s";
+    return tpl.replace("%s", encodeURIComponent(s));
+  }
+
+  // ======================================================================
+  // IPC
+  // ======================================================================
+  const hasNativeIpc = () => !!(window.ipc && typeof window.ipc.postMessage === "function");
+  let demoMode = !hasNativeIpc();
+  const ipcLog = [];
+
+  /**
+   * Send one flat command to Rust: { cmd, ...fields }.
+   * Returns true when delivered to native IPC, false in standalone demo mode.
+   */
+  function sendCmd(cmd, fields) {
+    const msg = Object.assign({ cmd }, fields || {});
+    ipcLog.push(msg); if (ipcLog.length > 200) ipcLog.shift();
+    if (hasNativeIpc()) {
+      demoMode = false;
+      try { window.ipc.postMessage(JSON.stringify(msg)); } catch (e) { console.error("[oxide] ipc failed", e); }
+      return true;
+    }
+    return false;
+  }
+
+  const SETTINGS_TO_RUST = {
+    accent: (v) => ["accent_preset", v],
+    bookmarksBarVisible: (v) => ["show_bookmarks_bar", !!v],
+    searchEngine: (v) => ["search_engine", v],
+    startup: (v) => ["startup_behavior", v === "restore" ? "Continue" : "NewTab"],
+    adblockEnabled: (v) => ["adblock_enabled", !!v],
+    httpsOnly: (v) => ["https_only", !!v],
+    defaultZoom: (v) => ["default_zoom", v],
+  };
+
+  function saveShortcutsNative() {
+    state.shortcutsInitialized = true;
+    sendCmd("SaveShortcuts", { shortcuts: state.shortcuts.slice(0, 64).map((x) => ({ title: String(x.title || ""), url: String(x.url || "") })) });
+  }
+
+  /**
+   * Internal action -> Rust command translation. Keeps the UI code readable while the
+   * wire format stays exactly what src/ipc.rs accepts. Actions with no Rust command yet
+   * are listed in UNSUPPORTED and simply not sent (see ui/IPC.md).
+   */
+  const UNSUPPORTED = new Set();
+  function sendIpc(type, p) {
+    p = p || {};
+    switch (type) {
+      case "chrome.ready": return sendCmd("UiReady");
+      case "chrome.layout": return sendCmd("SetChromeLayout", { top_height: p.height });
+      case "chrome.overlay": return sendCmd("SetChromeOverlay", { open: !!p.open });
+      case "tab.new": return p.url ? sendCmd("NewTab", { url: p.url }) : sendCmd("NewTab");
+      case "tab.close": return p.id != null ? sendCmd("CloseTab", { id: p.id }) : sendCmd("CloseTab");
+      case "tab.reopen": return sendCmd("ReopenClosedTab");
+      case "tab.activate": return sendCmd("SelectTab", { id: p.id });
+      case "tab.reorder": return sendCmd("ReorderTab", { id: p.id, to_index: p.to });
+      case "nav.back": return sendCmd("Back");
+      case "nav.forward": return sendCmd("Forward");
+      case "nav.reload": return sendCmd("Reload");
+      case "nav.stop": return sendCmd("Stop");
+      case "nav.go": return p.tabId != null ? sendCmd("Navigate", { input: p.input, tab_id: p.tabId }) : sendCmd("Navigate", { input: p.input });
+      case "bookmark.toggle": return sendCmd("ToggleBookmark");
+      case "bookmark.remove": return sendCmd("DeleteBookmark", { id: Number(p.id) });
+      case "bookmarks.get": return sendCmd("GetBookmarks");
+      case "history.get": return sendCmd("GetHistory");
+      case "history.search": return sendCmd("SearchHistory", { query: p.query || "" });
+      case "history.clear": return sendCmd("ClearBrowsingData", { history: true, cookies: false, cache: false });
+      case "settings.get": return sendCmd("GetSettings");
+      case "settings.update": {
+        const out = {};
+        Object.keys(p).forEach((k) => { const f = SETTINGS_TO_RUST[k]; if (f) { const [rk, rv] = f(p[k]); out[rk] = rv; } });
+        if (!Object.keys(out).length) return false;
+        return sendCmd("UpdateSettings", { settings: out });
+      }
+      case "adblock.setEnabled": return sendCmd("ToggleAdblockMaster", { enabled: !!p.enabled });
+      case "adblock.setSiteEnabled": return p.host ? sendCmd("ToggleAdblockSite", { host: p.host, enabled: !!p.enabled }) : sendCmd("ToggleAdblockSite", { enabled: !!p.enabled });
+      case "adblock.get": return sendCmd("GetAdblockStats");
+      case "downloads.get": return sendCmd("GetDownloads");
+      case "newtab.get": return sendCmd("GetNewTabData");
+      case "shortcuts.save": saveShortcutsNative(); return true;
+      case "internal.open": return sendCmd("OpenInternalPage", { page: p.page });
+      case "window.private": return sendCmd("NewPrivateWindow");
+      case "zoom": return sendCmd("Zoom", { direction: p.direction });
+      case "find.query": return sendCmd("FindInPage", { query: p.query || "", forward: true, close: false });
+      case "find.next": return sendCmd("FindInPage", { query: ui.findQuery || "", forward: true, close: false });
+      case "find.previous": return sendCmd("FindInPage", { query: ui.findQuery || "", forward: false, close: false });
+      case "find.close": return sendCmd("FindInPage", { query: "", forward: true, close: true });
+      case "find.open": return false;
+      case "open": {
+        const page = internalPageOf(p.url);
+        if (p.target === "new") return sendCmd("NewTab", { url: p.url });
+        if (page) return sendCmd("OpenInternalPage", { page });
+        return sendCmd("Navigate", { input: p.url });
+      }
+      default:
+        UNSUPPORTED.add(type);
+        return false;
+    }
+  }
+
+  // ======================================================================
+  // State
+  // ======================================================================
+  const DEFAULT_SETTINGS = {
+    accent: "burnt-orange",
+    bookmarksBarVisible: true,
+    searchEngine: "duckduckgo",
+    customSearchUrl: "",
+    homepage: "oxide://newtab",
+    startup: "restore",
+    downloadsDir: "~/Downloads",
+    askDownloadLocation: false,
+    adblockEnabled: true,
+    blockTrackers: true,
+    httpsOnly: false,
+    clearOnExit: false,
+  };
+
+  const state = {
+    tabs: [],
+    activeTabId: null,
+    groups: [],
+    bookmarks: [],
+    history: [],
+    downloads: [],
+    shortcuts: [],
+    settings: clone(DEFAULT_SETTINGS),
+    adblock: { enabled: true, blockedToday: 0, sites: {} },
+  };
+
+  const ui = {
+    settingsSection: "general",
+    addressEditing: false,
+    findOpen: false,
+    findQuery: "",
+    findActive: 0,
+    findTotal: 0,
+    bmFilter: "all",
+    bmSearch: "",
+    histSearch: "",
+    dlSearch: "",
+    lastChromeHeight: -1,
+  };
+
+  function activeTab() { return state.tabs.find((t) => t.id === state.activeTabId) || state.tabs[0] || null; }
+  function tabById(id) { return state.tabs.find((t) => String(t.id) === String(id)); }
+  function groupById(id) { return state.groups.find((g) => String(g.id) === String(id)); }
+
+  function normalizeTab(t) {
+    const tab = Object.assign({ title: "", url: "", loading: false, canGoBack: false, canGoForward: false, groupId: null }, t);
+    // Rust (src/tabs.rs) field names -> UI field names
+    if ("can_go_back" in t) tab.canGoBack = !!t.can_go_back;
+    if ("can_go_forward" in t) tab.canGoForward = !!t.can_go_forward;
+    if ("group" in t) tab.groupId = t.group == null ? null : t.group;
+    if ("blocked_count" in t) tab.blockedCount = Number(t.blocked_count) || 0;
+    if (t.internal) tab.url = "oxide://" + String(t.internal).toLowerCase();
+    else if (!tab.url && !("internal" in t)) tab.url = "oxide://newtab";
+    if (tab.id == null) tab.id = uid("tab");
+    if (!tab.title) tab.title = titleForUrl(tab.url);
+    if (tab.favicon == null) tab.favicon = undefined;
+    return tab;
+  }
+  function normalizeBookmark(b) {
+    const o = Object.assign({}, b);
+    if (o.createdAt == null && o.created_at != null) o.createdAt = Number(o.created_at) * 1000;
+    if (o.inBar == null) o.inBar = o.in_bar !== false;
+    if (!o.folder) o.folder = o.inBar ? "Bookmarks bar" : "Other bookmarks";
+    return o;
+  }
+  function normalizeHistory(h) {
+    const o = Object.assign({}, h);
+    if (o.visitedAt == null) {
+      const v = o.last_visited ?? o.visited_at ?? 0;
+      o.visitedAt = Number(v) * (Number(v) < 1e11 ? 1000 : 1);
+    }
+    return o;
+  }
+  function normalizeDownload(d, i) {
+    const o = Object.assign({}, d);
+    if (o.id == null) o.id = "dl-" + i;
+    o.filename = o.filename || o.file_name || o.name || (o.path ? String(o.path).split(/[\\/]/).pop() : "") || o.url || "Download";
+    if (o.received == null) o.received = o.received_bytes ?? o.bytes_received ?? o.downloaded ?? 0;
+    if (o.total == null) o.total = o.total_bytes ?? o.size ?? 0;
+    let rawStatus = o.status ?? o.state ?? "completed";
+    if (rawStatus && typeof rawStatus === "object") { o.error = Object.values(rawStatus)[0]; rawStatus = Object.keys(rawStatus)[0] || "failed"; }
+    let st = String(rawStatus).toLowerCase().replace(/[^a-z]/g, "");
+    const map = { inprogress: "in_progress", downloading: "in_progress", started: "in_progress", progress: "in_progress", complete: "completed", completed: "completed", done: "completed", finished: "completed", failed: "failed", error: "failed", interrupted: "failed", canceled: "canceled", cancelled: "canceled", paused: "paused" };
+    o.status = map[st] || "completed";
+    if (o.startedAt == null && (o.started_at ?? o.created_at) != null) { const v = Number(o.started_at ?? o.created_at); o.startedAt = v * (v < 1e11 ? 1000 : 1); }
+    return o;
+  }
+  function asArray(v, key) {
+    if (Array.isArray(v)) return v;
+    if (v && typeof v === "object") { if (Array.isArray(v[key])) return v[key]; for (const k of Object.keys(v)) if (Array.isArray(v[k])) return v[k]; }
+    return [];
+  }
+  const shortcutColors = {};
+  function normalizeShortcuts(list) {
+    return (list || []).map((x, i) => {
+      const o = typeof x === "string" ? { title: x, url: x } : Object.assign({}, x);
+      if (o.id == null) o.id = "sc-" + i + "-" + String(o.url || "").length;
+      if (!o.color) o.color = shortcutColors[o.url] || colorFor(o.title || o.url);
+      return o;
+    });
+  }
+  function settingsFromRust(c) {
+    if (!c || typeof c !== "object") return {};
+    const o = {};
+    if (c.accent_preset != null) o.accent = String(c.accent_preset);
+    if (c.accent != null) o.accent = String(c.accent);
+    if (c.show_bookmarks_bar != null) o.bookmarksBarVisible = !!c.show_bookmarks_bar;
+    if (c.bookmarksBarVisible != null) o.bookmarksBarVisible = !!c.bookmarksBarVisible;
+    if (c.search_engine != null) o.searchEngine = String(c.search_engine).toLowerCase().replace(/\s+/g, "");
+    if (c.searchEngine != null) o.searchEngine = c.searchEngine;
+    if (c.startup_behavior != null) o.startup = String(c.startup_behavior).toLowerCase() === "continue" ? "restore" : "newtab";
+    if (c.startup != null) o.startup = c.startup;
+    if (c.adblock_enabled != null) o.adblockEnabled = !!c.adblock_enabled;
+    if (c.adblockEnabled != null) o.adblockEnabled = !!c.adblockEnabled;
+    if (c.https_only != null) o.httpsOnly = !!c.https_only;
+    if (c.httpsOnly != null) o.httpsOnly = !!c.httpsOnly;
+    if (c.default_zoom != null) o.defaultZoom = Number(c.default_zoom);
+    if (Array.isArray(c.adblock_allowlist)) o.adblockAllowlist = c.adblock_allowlist.slice();
+    return o;
+  }
+  function titleForUrl(url) {
+    const p = internalPageOf(url);
+    if (p) return INTERNAL_PAGES[p];
+    return hostOf(url).replace(/^www\./, "") || url || "New Tab";
+  }
+
+  // ======================================================================
+  // Demo data (standalone preview only)
+  // ======================================================================
+  const DEMO_KEY = "oxide.demo.state.v1";
+  function demoSeed() {
+    const now = Date.now(), H = 3600e3, D = 24 * H;
+    state.groups = [
+      { id: "g1", name: "Work", color: "#D4A24C", collapsed: false },
+      { id: "g2", name: "Reading", color: "#8FA84B", collapsed: false },
+    ];
+    state.tabs = [
+      normalizeTab({ id: 1, url: "oxide://newtab" }),
+      normalizeTab({ id: 2, url: "https://www.rust-lang.org/", title: "Rust Programming Language", canGoBack: true, groupId: "g1" }),
+      normalizeTab({ id: 3, url: "https://docs.rs/wry/latest/wry/", title: "wry - Rust docs", groupId: "g1" }),
+      normalizeTab({ id: 4, url: "https://developer.mozilla.org/", title: "MDN Web Docs", groupId: "g2" }),
+      normalizeTab({ id: 5, url: "oxide://settings" }),
+    ];
+    state.activeTabId = 1;
+    state.shortcuts = [
+      { id: "s1", title: "Rust", url: "https://www.rust-lang.org/", color: "#EE8434" },
+      { id: "s2", title: "MDN", url: "https://developer.mozilla.org/", color: "#D4A24C" },
+      { id: "s3", title: "GitHub", url: "https://github.com/", color: "#BFA98F" },
+      { id: "s4", title: "Wikipedia", url: "https://en.wikipedia.org/", color: "#8FA84B" },
+      { id: "s5", title: "Hacker News", url: "https://news.ycombinator.com/", color: "#C86D51" },
+      { id: "s6", title: "Docs.rs", url: "https://docs.rs/", color: "#C94A38" },
+    ];
+    state.bookmarks = [
+      { id: "b1", title: "Rust", url: "https://www.rust-lang.org/", folder: "Dev", createdAt: now - 9 * D },
+      { id: "b2", title: "The Rust Book", url: "https://doc.rust-lang.org/book/", folder: "Dev", createdAt: now - 8 * D },
+      { id: "b3", title: "MDN Web Docs", url: "https://developer.mozilla.org/", folder: "Dev", createdAt: now - 5 * D },
+      { id: "b4", title: "Hacker News", url: "https://news.ycombinator.com/", folder: "Reading", createdAt: now - 3 * D },
+      { id: "b5", title: "Wikipedia", url: "https://en.wikipedia.org/", folder: "Reading", createdAt: now - 2 * D },
+      { id: "b6", title: "Oxide notes", url: "oxide://settings", folder: "Bookmarks bar", createdAt: now - D },
+    ];
+    state.history = [
+      { id: "h1", title: "Rust Programming Language", url: "https://www.rust-lang.org/", visitedAt: now - 0.3 * H },
+      { id: "h2", title: "wry - Rust docs", url: "https://docs.rs/wry/latest/wry/", visitedAt: now - 1.1 * H },
+      { id: "h3", title: "MDN Web Docs", url: "https://developer.mozilla.org/", visitedAt: now - 2.4 * H },
+      { id: "h4", title: "Hacker News", url: "https://news.ycombinator.com/", visitedAt: now - 26 * H },
+      { id: "h5", title: "Wikipedia — Autumn leaf colour", url: "https://en.wikipedia.org/wiki/Autumn_leaf_color", visitedAt: now - 30 * H },
+      { id: "h6", title: "Startpage", url: "https://www.startpage.com/", visitedAt: now - 3 * D },
+      { id: "h7", title: "Crates.io", url: "https://crates.io/", visitedAt: now - 5 * D },
+    ];
+    state.downloads = [
+      { id: "d1", filename: "rust-1.92.0-x86_64-unknown-linux-gnu.tar.xz", url: "https://static.rust-lang.org/dist/rust.tar.xz", received: 112 * 1024 * 1024, total: 190 * 1024 * 1024, status: "in_progress", startedAt: now - 60e3 },
+      { id: "d2", filename: "oxide-wallpaper.png", url: "https://example.com/oxide-wallpaper.png", received: 2.4 * 1024 * 1024, total: 2.4 * 1024 * 1024, status: "completed", startedAt: now - 2 * H },
+      { id: "d3", filename: "report.pdf", url: "https://example.com/report.pdf", received: 0, total: 840 * 1024, status: "failed", startedAt: now - 5 * H },
+      { id: "d4", filename: "archive.zip", url: "https://example.com/archive.zip", received: 12 * 1024 * 1024, total: 80 * 1024 * 1024, status: "canceled", startedAt: now - 27 * H },
+    ];
+    state.adblock = {
+      enabled: true, blockedToday: 1284,
+      sites: { "www.rust-lang.org": { enabled: true, blocked: 3 }, "docs.rs": { enabled: true, blocked: 0 }, "developer.mozilla.org": { enabled: true, blocked: 2 }, "news.ycombinator.com": { enabled: false, blocked: 0 } },
+    };
+  }
+  function demoSave() {
+    if (!demoMode) return;
+    try { localStorage.setItem(DEMO_KEY, JSON.stringify({ tabs: state.tabs, activeTabId: state.activeTabId, groups: state.groups, bookmarks: state.bookmarks, history: state.history, downloads: state.downloads, shortcuts: state.shortcuts, settings: state.settings, adblock: state.adblock })); } catch (e) {}
+  }
+  function demoLoad() {
+    try {
+      const raw = localStorage.getItem(DEMO_KEY);
+      if (!raw) return false;
+      const d = JSON.parse(raw);
+      if (!d || !Array.isArray(d.tabs) || !d.tabs.length) return false;
+      applySnapshot(d);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  // ======================================================================
+  // Inbound dispatch
+  // ======================================================================
+  function applySnapshot(p) {
+    if (!p || typeof p !== "object") return;
+    if (Array.isArray(p.tabs)) state.tabs = p.tabs.map(normalizeTab);
+    if (p.activeTabId !== undefined) state.activeTabId = p.activeTabId;
+    if (Array.isArray(p.groups)) state.groups = p.groups.map((g) => Object.assign({ name: "", color: GROUP_COLORS[0], collapsed: false }, g));
+    if (Array.isArray(p.bookmarks)) state.bookmarks = p.bookmarks.map(normalizeBookmark);
+    if (Array.isArray(p.history)) state.history = p.history.map(normalizeHistory);
+    if (Array.isArray(p.downloads)) state.downloads = p.downloads.map(normalizeDownload);
+    if (Array.isArray(p.shortcuts)) state.shortcuts = normalizeShortcuts(p.shortcuts);
+    if (p.settings && typeof p.settings === "object") state.settings = Object.assign({}, state.settings, settingsFromRust(p.settings), demoMode ? p.settings : {});
+    if (p.adblock && typeof p.adblock === "object") applyAdblock(p.adblock);
+    if (p.find && typeof p.find === "object") applyFindResults(p.find);
+    ensureActive();
+  }
+  function ensureActive() {
+    if (!state.tabs.length) {
+      if (demoMode) { state.tabs.push(normalizeTab({ id: uid("tab"), url: "oxide://newtab" })); }
+      else return;
+    }
+    if (!tabById(state.activeTabId)) state.activeTabId = state.tabs[0].id;
+  }
+  function applyAdblock(p) {
+    const a = state.adblock;
+    if (p.enabled !== undefined) a.enabled = !!p.enabled;
+    if (p.blockedToday !== undefined) a.blockedToday = Number(p.blockedToday) || 0;
+    if (p.totalBlockedToday !== undefined) a.blockedToday = Number(p.totalBlockedToday) || 0;
+    if (p.sites && typeof p.sites === "object") a.sites = Object.assign({}, a.sites, p.sites);
+    if (p.host) {
+      const s = a.sites[p.host] || { enabled: true, blocked: 0 };
+      if (p.siteEnabled !== undefined) s.enabled = !!p.siteEnabled;
+      if (p.blockedOnPage !== undefined) s.blocked = Number(p.blockedOnPage) || 0;
+      a.sites[p.host] = s;
+    }
+  }
+  function applyFindResults(p) {
+    if (!p) return;
+    if (p.tabId != null && String(p.tabId) !== String(state.activeTabId)) return;
+    if (p.query !== undefined && p.query !== ui.findQuery && document.activeElement !== $("#find-input")) {
+      ui.findQuery = p.query; $("#find-input").value = p.query;
+    }
+    const active = p.active ?? p.activeMatch ?? p.current ?? p.activeMatchOrdinal ?? 0;
+    const total = p.total ?? p.matchCount ?? p.count ?? p.matches ?? 0;
+    ui.findActive = Number(active) || 0;
+    ui.findTotal = Number(total) || 0;
+    renderFind();
+  }
+
+  function handleRustEvent(ev) {
+    demoMode = false;
+    const name = ev.event;
+    switch (name) {
+      case "Init": {
+        const b = ev.brand || {};
+        state.brand = b;
+        if (b.name) document.title = b.name;
+        if (b.wordmark) $$(".wordmark").forEach((w) => (w.textContent = b.wordmark));
+        if (b.tag) { $$(".strip-brand .vcr, .nt-th, .settings-version").forEach((el) => { el.textContent = el.classList.contains("settings-version") ? b.tag + " · " + (b.name || "").toLowerCase() + " " + (b.version || "") : b.tag; }); }
+        if (b.logo) $$('img[src$="logo.svg"]').forEach((img) => (img.src = b.logo));
+        document.documentElement.classList.toggle("private", !!ev.private);
+        state.private = !!ev.private;
+        break;
+      }
+      case "TabsChanged": {
+        if (Array.isArray(ev.tabs)) state.tabs = ev.tabs.map(normalizeTab);
+        if (Array.isArray(ev.groups)) state.groups = ev.groups.map((g) => Object.assign({ name: "", color: GROUP_COLORS[0], collapsed: false }, g));
+        if (ev.active !== undefined && ev.active !== null) state.activeTabId = ev.active;
+        ensureActive();
+        ui.addressEditing = false;
+        break;
+      }
+      case "ActiveTabChanged": {
+        const a = ev.state || {};
+        let t = tabById(a.id);
+        if (!t && a.id != null) { t = normalizeTab({ id: a.id }); state.tabs.push(t); }
+        if (t) {
+          state.activeTabId = t.id;
+          if (a.internal) t.url = "oxide://" + String(a.internal).toLowerCase();
+          else if (a.url !== undefined) t.url = a.url;
+          t.internal = a.internal ?? null;
+          ["title", "loading", "zoom", "favicon"].forEach((k) => { if (a[k] !== undefined) t[k] = a[k]; });
+          if (a.can_go_back !== undefined) t.canGoBack = !!a.can_go_back;
+          if (a.can_go_forward !== undefined) t.canGoForward = !!a.can_go_forward;
+          if (a.security) t.security = String(a.security).toLowerCase();
+          else if (a.secure !== undefined) t.security = a.secure ? "secure" : (/^http:/i.test(t.url) ? "insecure" : t.security);
+          if (a.blocked_count !== undefined) t.blockedCount = Number(a.blocked_count) || 0;
+          if (a.bookmarked !== undefined) t.bookmarked = !!a.bookmarked;
+          if (!t.title) t.title = titleForUrl(t.url);
+        }
+        ui.addressEditing = false;
+        break;
+      }
+      case "Settings":
+        state.settings = Object.assign({}, state.settings, settingsFromRust(ev.settings));
+        if (ev.settings && ev.settings.adblock_enabled != null) state.adblock.enabled = !!ev.settings.adblock_enabled;
+        break;
+      case "Bookmarks": state.bookmarks = asArray(ev.bookmarks, "bookmarks").map(normalizeBookmark); break;
+      case "BookmarkState": { const t = activeTab(); if (t) t.bookmarked = !!ev.bookmarked; break; }
+      case "History": state.history = asArray(ev.entries, "entries").map(normalizeHistory); break;
+      case "Downloads": state.downloads = asArray(ev.downloads, "downloads").map(normalizeDownload); break;
+      case "AdblockStats": {
+        const a = state.adblock;
+        if (ev.enabled !== undefined) a.enabled = !!ev.enabled;
+        if (ev.blocked_today !== undefined) a.blockedToday = Number(ev.blocked_today) || 0;
+        a.requestBlockingSupported = ev.request_blocking_supported !== false;
+        const t = activeTab();
+        const host = ev.host || (t && !isInternal(t.url) ? hostOf(t.url) : "");
+        if (host) {
+          const s0 = a.sites[host] || { enabled: true, blocked: 0 };
+          if (ev.site_enabled !== undefined) s0.enabled = !!ev.site_enabled;
+          if (ev.page_blocked !== undefined) s0.blocked = Number(ev.page_blocked) || 0;
+          a.sites[host] = s0;
+        }
+        if (t && ev.page_blocked !== undefined) t.blockedCount = Number(ev.page_blocked) || 0;
+        break;
+      }
+      case "NewTabData":
+        if (Array.isArray(ev.shortcuts)) state.shortcuts = normalizeShortcuts(ev.shortcuts);
+        state.mostVisited = asArray(ev.most_visited, "most_visited");
+        break;
+      case "Shortcut": handleShortcutAction(String(ev.action || "")); return;
+      case "FindResult": applyFindResults(ev); return;
+      case "Toast": toast(ev.message || ""); return;
+      case "Error": toast(ev.message || "Something went wrong"); return;
+      default: console.warn("[oxide] unknown event", name); return;
+    }
+    renderAll();
+  }
+
+  function handleShortcutAction(action) {
+    const a = action.toLowerCase().replace(/[^a-z]/g, "");
+    const t = activeTab();
+    if (["focusaddress", "address", "focusaddressbar", "focusurl", "openlocation"].includes(a)) focusAddress();
+    else if (["find", "findinpage"].includes(a)) openFind();
+    else if (["newtab"].includes(a)) newTab();
+    else if (["closetab"].includes(a)) { if (t) closeTab(t.id); }
+    else if (["reopenclosedtab", "reopentab"].includes(a)) reopenClosedTab();
+    else if (["reload"].includes(a)) navAction("reload");
+    else if (["bookmarks"].includes(a)) openUrl("oxide://bookmarks", "current");
+    else if (["history"].includes(a)) openUrl("oxide://history", "current");
+    else if (["downloads"].includes(a)) openUrl("oxide://downloads", "current");
+    else if (["settings"].includes(a)) openUrl("oxide://settings", "current");
+    else if (["togglebookmarksbar", "bookmarksbar"].includes(a)) toggleBookmarksBar();
+    else if (["bookmark", "togglebookmark", "bookmarkpage"].includes(a)) toggleBookmark();
+    else if (["menu"].includes(a)) togglePopover($("#menu-pop"), $("#menu-btn"));
+    else console.warn("[oxide] unknown shortcut action", action);
+  }
+
+  function dispatch(event) {
+    if (typeof event === "string") { try { event = JSON.parse(event); } catch (e) { return; } }
+    if (!event || typeof event !== "object") return;
+    if (typeof event.event === "string") { handleRustEvent(event); return; }
+    const type = event.type;
+    let p = event.payload;
+    if (p === undefined) { p = Object.assign({}, event); delete p.type; }
+    demoMode = false;
+    switch (type) {
+      case "state.sync": case "state": applySnapshot(p); break;
+      case "tabs.update": case "tabs":
+        if (Array.isArray(p)) p = { tabs: p };
+        if (Array.isArray(p.tabs)) state.tabs = p.tabs.map(normalizeTab);
+        if (p.activeTabId !== undefined) state.activeTabId = p.activeTabId;
+        if (Array.isArray(p.groups)) state.groups = p.groups;
+        ensureActive();
+        break;
+      case "tab.update": {
+        const t = tabById(p.id);
+        if (t) Object.assign(t, p);
+        else if (p.id != null) state.tabs.push(normalizeTab(p));
+        break;
+      }
+      case "nav.update": {
+        const t = p.tabId != null ? tabById(p.tabId) : activeTab();
+        if (t) {
+          ["url", "title", "canGoBack", "canGoForward", "loading", "security", "favicon"].forEach((k) => { if (p[k] !== undefined) t[k] = p[k]; });
+          if (p.title === "" && t.url) t.title = titleForUrl(t.url);
+        }
+        break;
+      }
+      case "groups.update": state.groups = Array.isArray(p) ? p : (p.groups || []); break;
+      case "bookmarks.update": state.bookmarks = Array.isArray(p) ? p : (p.bookmarks || []); break;
+      case "history.update": state.history = Array.isArray(p) ? p : (p.history || []); break;
+      case "downloads.update": state.downloads = Array.isArray(p) ? p : (p.downloads || []); break;
+      case "shortcuts.update": state.shortcuts = Array.isArray(p) ? p : (p.shortcuts || []); break;
+      case "settings.update": state.settings = Object.assign({}, state.settings, p.settings || p); break;
+      case "adblock.update": applyAdblock(p); break;
+      case "find.results": applyFindResults(p); return;
+      case "find.open": openFind(); return;
+      case "find.close": closeFind(false); return;
+      case "focus.address": focusAddress(); return;
+      case "toast": toast(p.message || ""); return;
+      default: console.warn("[oxide] unknown event", type); return;
+    }
+    renderAll();
+  }
+
+  // ======================================================================
+  // Layout / chrome height
+  // ======================================================================
+  function bookmarksBarVisible() {
+    if (!state.settings.bookmarksBarVisible) return false;
+    const t = activeTab();
+    if (state.settings.showBookmarksBarOnNewTab && t && internalPageOf(t.url) === "newtab") return true;
+    return true;
+  }
+  function chromeHeight() {
+    return 44 + 48 + (bookmarksBarVisible() ? 32 : 0);
+  }
+  function updateLayout(force) {
+    const h = chromeHeight();
+    document.documentElement.style.setProperty("--chrome-h", h + "px");
+    const t = activeTab();
+    const internal = !t || isInternal(t.url);
+    if (force || h !== ui.lastChromeHeight || internal !== ui.lastInternal) {
+      ui.lastChromeHeight = h; ui.lastInternal = internal;
+      sendIpc("chrome.layout", { height: h, tabStripHeight: 44, toolbarHeight: 48, bookmarksBarHeight: bookmarksBarVisible() ? 32 : 0, bookmarksBarVisible: bookmarksBarVisible(), findOpen: ui.findOpen, internal });
+    }
+  }
+
+  // ======================================================================
+  // Rendering: tabs
+  // ======================================================================
+  const CLOSE_SVG = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+
+  function renderTabs() {
+    const root = $("#tabs");
+    const frag = document.createDocumentFragment();
+    let prevGroup = null;
+    state.tabs.forEach((tab, idx) => {
+      const g = tab.groupId != null ? groupById(tab.groupId) : null;
+      const gid = g ? String(g.id) : null;
+      if (g && gid !== prevGroup) {
+        const chip = document.createElement("button");
+        chip.className = "group-chip" + (g.collapsed ? " collapsed" : "");
+        chip.style.setProperty("--group-color", g.color || GROUP_COLORS[0]);
+        chip.dataset.groupId = g.id;
+        chip.title = (g.name || "Group") + (g.collapsed ? " (collapsed)" : "") + " — click to " + (g.collapsed ? "expand" : "collapse") + ", right-click to manage";
+        const count = state.tabs.filter((t) => String(t.groupId) === gid).length;
+        chip.innerHTML = '<span>' + esc(g.name || "Group") + "</span>" + (g.collapsed ? '<span class="chip-count">' + count + "</span>" : "") + '<svg class="chip-caret" viewBox="0 0 24 24"><path d="M6 9.5l6 6 6-6"/></svg>';
+        frag.appendChild(chip);
+      }
+      prevGroup = gid;
+      if (g && g.collapsed && String(tab.id) !== String(state.activeTabId)) return;
+
+      const el = document.createElement("div");
+      const active = String(tab.id) === String(state.activeTabId);
+      el.className = "tab" + (active ? " active" : "") + (g ? " grouped" : "") + (tab.loading ? " loading" : "");
+      el.dataset.id = tab.id;
+      el.dataset.index = idx;
+      el.setAttribute("role", "tab");
+      el.setAttribute("aria-selected", active ? "true" : "false");
+      el.title = (tab.title || "") + (tab.url ? "\n" + tab.url : "");
+      if (g) el.style.setProperty("--group-color", g.color || GROUP_COLORS[0]);
+      el.innerHTML =
+        '<span class="tab-favicon">' + faviconHtml(tab) + "</span>" +
+        '<span class="tab-title">' + esc(tab.title || titleForUrl(tab.url)) + "</span>" +
+        '<button class="tab-close" title="Close tab" aria-label="Close tab" tabindex="-1">' + CLOSE_SVG + "</button>";
+      frag.appendChild(el);
+    });
+    root.replaceChildren(frag);
+  }
+
+  // ======================================================================
+  // Rendering: toolbar
+  // ======================================================================
+  function displayUrl(url) {
+    if (!url) return "";
+    const p = internalPageOf(url);
+    if (p === "newtab") return "";
+    if (p) return "oxide://" + p;
+    return url;
+  }
+  function securityOf(tab) {
+    if (!tab) return "search";
+    if (isInternal(tab.url)) return "internal";
+    if (tab.security) return tab.security;
+    if (/^https:/i.test(tab.url)) return "secure";
+    if (/^http:/i.test(tab.url)) return "insecure";
+    if (/^(file|about):/i.test(tab.url)) return "local";
+    return "search";
+  }
+  function isBookmarked(url) {
+    if (!url) return false;
+    const norm = (u) => String(u || "").replace(/\/+$/, "");
+    return state.bookmarks.some((b) => norm(b.url) === norm(url));
+  }
+
+  function renderToolbar() {
+    const t = activeTab();
+    $("#back-btn").disabled = !(t && t.canGoBack);
+    $("#forward-btn").disabled = !(t && t.canGoForward);
+    const reload = $("#reload-btn");
+    const loading = !!(t && t.loading);
+    reload.innerHTML = '<svg class="icon"><use href="#' + (loading ? "i-stop" : "i-reload") + '"/></svg>';
+    reload.title = loading ? "Stop" : "Reload (Ctrl+R)";
+    reload.setAttribute("aria-label", loading ? "Stop" : "Reload");
+    $("#address-loading").hidden = !loading;
+
+    const input = $("#address-input");
+    if (!ui.addressEditing && document.activeElement !== input) input.value = t ? displayUrl(t.url) : "";
+
+    const sec = securityOf(t);
+    const icon = $("#address-icon");
+    const map = { secure: ["i-lock", "Connection is secure"], insecure: ["i-unlock", "Not secure"], local: ["i-unlock", "Local page"], internal: ["i-leaf", "Oxide internal page"], search: ["i-search", ""] };
+    const [sym, title] = map[sec] || map.search;
+    icon.className = "address-icon " + sec;
+    icon.title = title;
+    icon.innerHTML = '<svg class="icon"><use href="#' + sym + '"/></svg>';
+
+    const star = $("#star-btn");
+    const bm = !!(t && (t.bookmarked !== undefined && !demoMode ? t.bookmarked : isBookmarked(t.url)));
+    star.classList.toggle("bookmarked", bm);
+    star.setAttribute("aria-pressed", bm ? "true" : "false");
+    star.title = bm ? "Remove bookmark (Ctrl+D)" : "Bookmark this page (Ctrl+D)";
+    star.disabled = !t || isInternal(t.url);
+
+    renderShield();
+  }
+
+  function siteInfo() {
+    const t = activeTab();
+    const host = t && !isInternal(t.url) ? hostOf(t.url) : "";
+    const s = host ? state.adblock.sites[host] : null;
+    return { host, enabled: s ? s.enabled !== false : true, blocked: s ? Number(s.blocked) || 0 : 0 };
+  }
+  function renderShield() {
+    const info = siteInfo();
+    const master = !!state.adblock.enabled && !!state.settings.adblockEnabled;
+    const on = master && info.enabled;
+    const btn = $("#shield-btn");
+    btn.classList.toggle("off", !on);
+    btn.innerHTML = '<svg class="icon"><use href="#' + (on ? "i-shield" : "i-shield-off") + '"/></svg><span class="badge" id="shield-badge"' + (on && info.blocked > 0 ? "" : " hidden") + ">" + (info.blocked > 99 ? "99+" : info.blocked) + "</span>";
+    $("#shield-master").setAttribute("aria-checked", master ? "true" : "false");
+    const site = $("#shield-site");
+    site.setAttribute("aria-checked", info.enabled ? "true" : "false");
+    site.disabled = !master || !info.host;
+    site.closest(".switch-row").classList.toggle("disabled", !master || !info.host);
+    $("#shield-host").textContent = info.host || "Oxide page";
+    $("#shield-site-label").textContent = info.host ? "Enabled on " + info.host : "Enabled on this site";
+    $("#shield-page-count").textContent = String(info.blocked);
+    $("#shield-today-count").textContent = Number(state.adblock.blockedToday || 0).toLocaleString();
+  }
+
+  function renderBookmarksBar() {
+    const bar = $("#bookmarks-bar");
+    const vis = bookmarksBarVisible();
+    bar.hidden = !vis;
+    if (vis) {
+      const items = $("#bookmarks-items");
+      if (!state.bookmarks.length) items.innerHTML = '<span class="bm-empty">No bookmarks yet — click the star to add this page</span>';
+      else if (!state.bookmarks.some((b) => b.inBar !== false)) items.innerHTML = '<span class="bm-empty">No bookmarks on the bookmarks bar</span>';
+      else items.innerHTML = state.bookmarks.filter((b) => b.inBar !== false).map((b) =>
+        '<button class="bm-item" data-id="' + esc(b.id) + '" data-url="' + esc(b.url) + '" title="' + esc(b.title) + "\n" + esc(b.url) + '"><span class="fav">' + faviconHtml(b) + '</span><span class="t">' + esc(b.title || b.url) + "</span></button>"
+      ).join("");
+    }
+    $("#menu-bm-label").textContent = state.settings.bookmarksBarVisible ? "Hide Bookmarks Bar" : "Show Bookmarks Bar";
+  }
+
+  // ======================================================================
+  // Rendering: content / internal pages
+  // ======================================================================
+  function renderContent() {
+    const t = activeTab();
+    const page = t ? internalPageOf(t.url) : "newtab";
+    const content = $("#content");
+    const demoWeb = $("#demo-web");
+    document.documentElement.classList.toggle("web-page", !page);
+    document.documentElement.classList.toggle("internal-page", !!page);
+    if (!page) {
+      content.hidden = true;
+      $$(".view").forEach((v) => (v.hidden = true));
+      demoWeb.hidden = !demoMode;
+      if (demoMode) {
+        $("#demo-web-title").textContent = t.title || titleForUrl(t.url);
+        $("#demo-web-url").textContent = t.url;
+      }
+      return;
+    }
+    demoWeb.hidden = true;
+    content.hidden = false;
+    $$(".view").forEach((v) => (v.hidden = v.id !== "view-" + page));
+    requestPageData(page);
+    if (page === "newtab") renderNewTab();
+    else if (page === "settings") renderSettings();
+    else if (page === "bookmarks") renderBookmarks();
+    else if (page === "history") renderHistory();
+    else if (page === "downloads") renderDownloads();
+  }
+
+  let lastRequestedPage = null;
+  function requestPageData(page) {
+    if (demoMode || page === lastRequestedPage) return;
+    lastRequestedPage = page;
+    if (page === "bookmarks") sendCmd("GetBookmarks");
+    else if (page === "history") sendCmd("GetHistory");
+    else if (page === "downloads") sendCmd("GetDownloads");
+    else if (page === "settings") sendCmd("GetSettings");
+    else if (page === "newtab") sendCmd("GetNewTabData");
+  }
+
+  // Tell Rust when a popover / menu / modal / find bar is open so the chrome webview can
+  // expand over the page area and draw it (SetChromeOverlay).
+  let lastOverlay = null;
+  function syncOverlay() {
+    const open = !$("#shield-pop").hidden || !$("#menu-pop").hidden || !$("#ctx-menu").hidden || modalOpen() || ui.findOpen;
+    document.documentElement.classList.toggle("overlay-open", open);
+    if (open !== lastOverlay) { lastOverlay = open; sendIpc("chrome.overlay", { open }); }
+  }
+
+  function renderAll() {
+    applyAppearance();
+    renderTabs();
+    renderToolbar();
+    renderBookmarksBar();
+    renderContent();
+    renderFind();
+    updateLayout(false);
+    syncOverlay();
+    demoSave();
+  }
+
+  function applyAppearance() {
+    const a = ACCENTS.some((x) => x.id === state.settings.accent) ? state.settings.accent : "burnt-orange";
+    document.documentElement.setAttribute("data-accent", a);
+  }
+
+  // ---------------------------- New tab ----------------------------
+  function renderNewTab() {
+    const tiles = $("#tiles");
+    // Rust sends no saved tiles until the user saves some; fall back to most-visited sites.
+    let list = state.shortcuts.slice(0, 7);
+    if (!list.length && !state.shortcutsInitialized && Array.isArray(state.mostVisited) && state.mostVisited.length) {
+      list = state.mostVisited.filter((m) => m && m.url && !isInternal(m.url)).slice(0, 7)
+        .map((m, i) => ({ id: "mv-" + i, title: m.title || m.host || hostOf(m.url), url: m.url, color: colorFor(m.host || m.url), mostVisited: true }));
+    }
+    let html = list.map((s, i) => {
+      const color = s.color || colorFor(s.title || s.url);
+      const fav = safeFavicon(s.favicon);
+      return '<div class="tile" draggable="true" data-id="' + esc(s.id) + '" data-index="' + i + '" data-url="' + esc(s.url) + '" tabindex="0" role="link" title="' + esc(s.url) + '">' +
+        '<div class="tile-icon" style="--tile-color:' + esc(color) + '">' + (fav ? '<img src="' + esc(fav) + '" alt="">' : esc(letterFor(s.title, s.url))) + "</div>" +
+        '<div class="tile-label">' + esc(s.title || hostOf(s.url) || s.url) + "</div>" +
+        '<div class="tile-actions">' +
+        '<button data-act="edit" title="Edit shortcut" aria-label="Edit shortcut"><svg class="icon"><use href="#i-edit"/></svg></button>' +
+        '<button class="remove" data-act="remove" title="Remove shortcut" aria-label="Remove shortcut"><svg class="icon"><use href="#i-close"/></svg></button>' +
+        "</div></div>";
+    }).join("");
+    if (state.shortcuts.length < 7) {
+      html += '<button class="tile add" id="tile-add" title="Add shortcut"><div class="tile-icon"><svg class="icon"><use href="#i-plus"/></svg></div><div class="tile-label">Add</div></button>';
+    }
+    tiles.innerHTML = html;
+  }
+
+  // ---------------------------- Settings ----------------------------
+  function switchHtml(id, on, disabled) {
+    return '<button class="switch" role="switch" data-setting-switch="' + esc(id) + '" aria-checked="' + (on ? "true" : "false") + '" aria-label="' + esc(id) + '"' + (disabled ? " disabled" : "") + "></button>";
+  }
+  function row(label, desc, control) {
+    return '<div class="setting-row"><div class="setting-text"><div class="setting-label">' + label + "</div>" + (desc ? '<div class="setting-desc">' + desc + "</div>" : "") + '</div><div class="setting-control">' + control + "</div></div>";
+  }
+  function segmented(key, options, current) {
+    return '<div class="segmented" data-setting-seg="' + esc(key) + '">' + options.map(([v, l]) => '<button data-value="' + esc(v) + '" class="' + (String(current) === String(v) ? "active" : "") + '">' + esc(l) + "</button>").join("") + "</div>";
+  }
+
+  function renderSettings() {
+    $$(".settings-nav-item").forEach((b) => b.classList.toggle("active", b.dataset.section === ui.settingsSection));
+    const s = state.settings;
+    const c = $("#settings-content");
+    // Preserve focus/caret when re-rendering while typing in a field
+    const ae = document.activeElement;
+    const focusKey = ae && ae.dataset ? ae.dataset.settingInput : null;
+    const caret = focusKey && ae.selectionStart != null ? [ae.selectionStart, ae.selectionEnd] : null;
+    let html = "";
+    if (ui.settingsSection === "general") {
+      html += "<h2>General</h2>";
+      html += '<div class="card"><h3>Startup</h3><p class="card-desc">Choose what Oxide shows when it launches.</p>' +
+        row("On startup", "", segmented("startup", [["newtab", "New Tab"], ["restore", "Continue where you left off"]], s.startup)) +
+        "</div>";
+      html += '<div class="card"><h3>Search</h3><p class="card-desc">Search engine used by the address bar and New Tab search.</p>' +
+        row("Default search engine", "", '<select class="select-field" data-setting-select="searchEngine">' + Object.keys(SEARCH_ENGINES).map((k) => '<option value="' + k + '"' + (s.searchEngine === k ? " selected" : "") + ">" + SEARCH_ENGINES[k].name + "</option>").join("") + "</select>") +
+        
+        "</div>";
+      html += '<div class="card"><h3>Downloads</h3>' +
+        row("Download location", "Files are saved to your system Downloads folder.", '<input class="text-field" value="' + esc(s.downloadsDir) + '" readonly spellcheck="false">') +
+        "</div>";
+    } else if (ui.settingsSection === "appearance") {
+      html += "<h2>Appearance</h2>";
+      html += '<div class="card"><h3>Accent color</h3><p class="card-desc">Pick an autumn accent. Changes apply instantly.</p>' +
+        '<div class="swatches">' + ACCENTS.map((a) => '<button class="swatch' + (s.accent === a.id ? " active" : "") + '" data-accent-pick="' + a.id + '" style="--sw:' + a.color + '" title="' + a.name + '" aria-label="' + a.name + '"></button>').join("") + "</div></div>";
+      html += '<div class="card"><h3>Toolbar</h3>' +
+        row("Show bookmarks bar", "Toggle anytime with Ctrl+Shift+B.", switchHtml("bookmarksBarVisible", s.bookmarksBarVisible)) +
+        "</div>";
+      html += '<div class="card"><h3>Theme</h3><p class="card-desc">Oxide uses a warm dark autumn theme.</p>' +
+        row("Color mode", "", segmented("theme", [["dark", "Dark autumn"]], "dark")) + "</div>";
+    } else if (ui.settingsSection === "privacy") {
+      html += "<h2>Privacy</h2>";
+      html += '<div class="card"><h3>Blocking</h3><p class="card-desc">Built-in protection against ads and trackers.</p>' +
+        row("Ad blocker", "Block ads and unwanted pop-ups.", switchHtml("adblockEnabled", s.adblockEnabled)) +
+        row("HTTPS-only mode", "Upgrade connections to HTTPS when possible.", switchHtml("httpsOnly", s.httpsOnly)) +
+        "</div>";
+      html += '<div class="card"><h3>Browsing data</h3>' +
+        row("Browsing history", state.history.length + " entries", '<button class="btn danger small" data-action="clear-history">Clear history</button>') +
+        "</div>";
+    } else if (ui.settingsSection === "shortcuts") {
+      html += "<h2>Keyboard shortcuts</h2>";
+      html += '<div class="card"><h3>Reference</h3><p class="card-desc">Shortcuts are read-only in this version.' + (isMac ? " On macOS, ⌘ works in place of Ctrl." : "") + "</p>" +
+        '<div class="kbd-list">' + SHORTCUTS_REF.map(([label, keys]) => '<div class="kbd-row"><span>' + esc(label) + '</span><span class="keys">' + keys.map((k) => "<kbd>" + esc(isMac && k === "Ctrl" ? "⌘" : k) + "</kbd>").join('<span class="plus">+</span>') + "</span></div>").join("") + "</div></div>";
+    }
+    c.innerHTML = html;
+    if (focusKey) {
+      const el = c.querySelector('[data-setting-input="' + focusKey + '"]');
+      if (el) { el.focus(); if (caret) try { el.setSelectionRange(caret[0], caret[1]); } catch (e) {} }
+    }
+  }
+
+  // ---------------------------- Bookmarks page ----------------------------
+  function renderBookmarks() {
+    const folders = ["all"].concat(Array.from(new Set(state.bookmarks.map((b) => b.folder).filter(Boolean))));
+    if (!folders.includes(ui.bmFilter)) ui.bmFilter = "all";
+    $("#bm-folders").innerHTML = folders.map((f) => {
+      const n = f === "all" ? state.bookmarks.length : state.bookmarks.filter((b) => b.folder === f).length;
+      return '<button class="chip' + (ui.bmFilter === f ? " active" : "") + '" data-folder="' + esc(f) + '">' + (f === "all" ? "All" : esc(f)) + ' <span class="n">' + n + "</span></button>";
+    }).join("");
+    const q = ui.bmSearch.toLowerCase();
+    const items = state.bookmarks.filter((b) => (ui.bmFilter === "all" || b.folder === ui.bmFilter) && (!q || (b.title || "").toLowerCase().includes(q) || (b.url || "").toLowerCase().includes(q)));
+    const list = $("#bm-list");
+    if (!items.length) { list.innerHTML = '<div class="empty"><svg class="icon"><use href="#i-bookmark"/></svg><div>' + (state.bookmarks.length ? "No bookmarks match your search." : "No bookmarks yet.") + "</div></div>"; return; }
+    list.innerHTML = items.map((b) =>
+      '<div class="list-row" data-id="' + esc(b.id) + '" data-url="' + esc(b.url) + '">' +
+      '<span class="fav">' + faviconHtml(b) + "</span>" +
+      '<div class="row-main" data-open="current" title="' + esc(b.url) + '"><div class="row-title">' + esc(b.title || b.url) + '</div><div class="row-sub">' + esc(b.url) + "</div></div>" +
+      (b.folder ? '<span class="tag">' + esc(b.folder) + "</span>" : "") +
+      '<div class="row-actions">' +
+      '<button class="icon-btn" data-act="new" title="Open in new tab"><svg class="icon"><use href="#i-external"/></svg></button>' +
+      '<button class="icon-btn" data-act="edit" title="Edit"><svg class="icon"><use href="#i-edit"/></svg></button>' +
+      '<button class="icon-btn danger" data-act="delete" title="Delete"><svg class="icon"><use href="#i-trash"/></svg></button>' +
+      "</div></div>").join("");
+  }
+
+  // ---------------------------- History page ----------------------------
+  function renderHistory() {
+    const q = ui.histSearch.toLowerCase();
+    const items = state.history.filter((h) => !q || (h.title || "").toLowerCase().includes(q) || (h.url || "").toLowerCase().includes(q))
+      .slice().sort((a, b) => (b.visitedAt || 0) - (a.visitedAt || 0));
+    const root = $("#hist-list");
+    if (!items.length) { root.innerHTML = '<div class="list"><div class="empty"><svg class="icon"><use href="#i-history"/></svg><div>' + (state.history.length ? "No history matches your search." : "Your history is empty.") + "</div></div></div>"; return; }
+    const groups = [];
+    items.forEach((h) => {
+      const label = dayLabel(h.visitedAt || 0);
+      let g = groups[groups.length - 1];
+      if (!g || g.label !== label) { g = { label, items: [] }; groups.push(g); }
+      g.items.push(h);
+    });
+    root.innerHTML = groups.map((g) =>
+      '<div class="day-group"><div class="day-label">' + esc(g.label) + '</div><div class="list">' +
+      g.items.map((h) =>
+        '<div class="list-row" data-id="' + esc(h.id) + '" data-url="' + esc(h.url) + '">' +
+        '<span class="row-meta" style="text-align:left;min-width:64px">' + esc(fmtTime(h.visitedAt || 0)) + "</span>" +
+        '<span class="fav">' + faviconHtml(h) + "</span>" +
+        '<div class="row-main" data-open="current" title="' + esc(h.url) + '"><div class="row-title">' + esc(h.title || h.url) + '</div><div class="row-sub">' + esc(h.url) + "</div></div>" +
+        '<div class="row-actions">' +
+        '<button class="icon-btn" data-act="new" title="Open in new tab"><svg class="icon"><use href="#i-external"/></svg></button>' +
+        '<button class="icon-btn danger" data-act="delete" title="Remove from history"><svg class="icon"><use href="#i-close"/></svg></button>' +
+        "</div></div>").join("") + "</div></div>").join("");
+  }
+
+  // ---------------------------- Downloads page ----------------------------
+  const DL_STATUS = { in_progress: "In progress", completed: "Completed", failed: "Failed", canceled: "Canceled", paused: "Paused" };
+  function renderDownloads() {
+    const q = ui.dlSearch.toLowerCase();
+    const items = state.downloads.filter((d) => !q || (d.filename || "").toLowerCase().includes(q) || (d.url || "").toLowerCase().includes(q));
+    const list = $("#dl-list");
+    if (!items.length) { list.innerHTML = '<div class="empty"><svg class="icon"><use href="#i-download"/></svg><div>' + (state.downloads.length ? "No downloads match your search." : "No downloads yet.") + "</div></div>"; return; }
+    list.innerHTML = items.map((d) => {
+      const st = d.status || "completed";
+      const total = Number(d.total) || 0, rec = Number(d.received) || 0;
+      const pct = total ? Math.min(100, Math.round((rec / total) * 100)) : 0;
+      let size = "";
+      if (st === "in_progress" || st === "paused") size = formatBytes(rec) + (total ? " / " + formatBytes(total) + " · " + pct + "%" : "");
+      else size = formatBytes(total || rec);
+      const showProg = st === "in_progress" || st === "paused";
+      let actions = "";
+      if (st === "in_progress" || st === "paused") actions += '<button class="icon-btn" data-act="cancel" title="Cancel"><svg class="icon"><use href="#i-stop"/></svg></button>';
+      if (st === "failed" || st === "canceled") actions += '<button class="icon-btn" data-act="retry" title="Retry"><svg class="icon"><use href="#i-reload"/></svg></button>';
+      if (st === "completed") {
+        actions += '<button class="icon-btn" data-act="open" title="Open"><svg class="icon"><use href="#i-external"/></svg></button>';
+        actions += '<button class="icon-btn" data-act="folder" title="Show in folder"><svg class="icon"><use href="#i-folder"/></svg></button>';
+      }
+      actions += '<button class="icon-btn danger" data-act="remove" title="Remove from list"><svg class="icon"><use href="#i-trash"/></svg></button>';
+      return '<div class="list-row" data-id="' + esc(d.id) + '">' +
+        '<span class="fav"><svg><use href="#i-file"/></svg></span>' +
+        '<div class="row-main"' + (st === "completed" ? ' data-open="file"' : "") + '><div class="row-title">' + esc(d.filename || d.url) + '</div><div class="row-sub">' + esc(d.url || "") + "</div>" +
+        (showProg ? '<div class="dl-progress' + (!total ? " indeterminate" : "") + (st === "paused" ? " paused" : "") + '"><i style="width:' + pct + '%"></i></div>' : "") +
+        "</div>" +
+        '<div style="text-align:right;flex:none"><div class="row-meta status-' + esc(st) + '">' + esc(DL_STATUS[st] || st) + '</div><div class="row-sub">' + esc(size) + (d.startedAt ? " · " + esc(dayLabel(d.startedAt) === "Today" ? fmtTime(d.startedAt) : fmtDate(d.startedAt)) : "") + "</div></div>" +
+        '<div class="row-actions" style="opacity:1">' + actions + "</div></div>";
+    }).join("");
+  }
+
+  // ======================================================================
+  // Actions (each updates demo state locally when no native IPC)
+  // ======================================================================
+  function demoNavigate(tab, input) {
+    const url = resolveInput(input);
+    if (!url) return;
+    tab.url = url; tab.title = titleForUrl(url); tab.loading = false;
+    tab.canGoBack = true;
+    if (!isInternal(url)) state.history.unshift({ id: uid("h"), title: tab.title, url, visitedAt: Date.now() });
+  }
+  function openUrl(url, target, background) {
+    if (!url) return;
+    sendIpc("open", { url, target: target || "current", background: !!background });
+    if (demoMode) {
+      if (target === "new") {
+        const t = normalizeTab({ id: uid("tab"), url });
+        state.tabs.push(t);
+        if (!background) state.activeTabId = t.id;
+      } else {
+        const t = activeTab(); if (t) demoNavigate(t, url);
+      }
+    }
+    ui.addressEditing = false;
+    renderAll();
+  }
+  function navigateInput(input) {
+    const s = String(input || "").trim();
+    if (!s) return;
+    const t = activeTab();
+    sendIpc("nav.go", { tabId: t ? t.id : null, input: s });
+    if (demoMode && t) demoNavigate(t, s);
+    ui.addressEditing = false;
+    $("#address-input").blur();
+    renderAll();
+  }
+  function newTab(url) {
+    sendIpc("tab.new", url ? { url } : {});
+    if (demoMode) { const t = normalizeTab({ id: uid("tab"), url: url || "oxide://newtab" }); state.tabs.push(t); state.activeTabId = t.id; }
+    renderAll();
+    const t = activeTab();
+    if (t && internalPageOf(t.url) === "newtab") setTimeout(() => $("#nt-search-input").focus(), 0);
+  }
+  const closedTabs = [];
+  function closeTab(id) {
+    const t = tabById(id); if (!t) return;
+    sendIpc("tab.close", { id: t.id });
+    if (demoMode) {
+      closedTabs.push(clone(t));
+      const idx = state.tabs.indexOf(t);
+      state.tabs.splice(idx, 1);
+      if (String(state.activeTabId) === String(t.id)) {
+        const next = state.tabs[Math.min(idx, state.tabs.length - 1)];
+        state.activeTabId = next ? next.id : null;
+      }
+      if (!state.tabs.length) { const nt = normalizeTab({ id: uid("tab"), url: "oxide://newtab" }); state.tabs.push(nt); state.activeTabId = nt.id; }
+      pruneGroups();
+    }
+    renderAll();
+  }
+  function reopenClosedTab() {
+    sendIpc("tab.reopen", {});
+    if (demoMode) { const c = closedTabs.pop(); if (c) { state.tabs.push(normalizeTab(c)); state.activeTabId = c.id; } }
+    renderAll();
+  }
+  function pruneGroups() {
+    state.groups = state.groups.filter((g) => state.tabs.some((t) => String(t.groupId) === String(g.id)));
+  }
+  function activateTab(id) {
+    const t = tabById(id); if (!t) return;
+    if (String(state.activeTabId) !== String(t.id)) {
+      sendIpc("tab.activate", { id: t.id });
+      state.activeTabId = t.id;
+      ui.addressEditing = false;
+      if (ui.findOpen) { ui.findActive = 0; ui.findTotal = 0; }
+    }
+    renderAll();
+  }
+  function reorderTab(id, to) {
+    const from = state.tabs.findIndex((t) => String(t.id) === String(id));
+    if (from < 0) return;
+    to = Math.max(0, Math.min(state.tabs.length - 1, to));
+    if (from === to) return;
+    const arr = state.tabs.slice();
+    const [m] = arr.splice(from, 1);
+    arr.splice(to, 0, m);
+    // keep groups contiguous locally: adopt neighbour's group if dropped inside a group
+    {
+      const prev = arr[to - 1], next = arr[to + 1];
+      if (prev && next && prev.groupId != null && String(prev.groupId) === String(next.groupId)) m.groupId = prev.groupId;
+      else if (m.groupId != null && !(prev && String(prev.groupId) === String(m.groupId)) && !(next && String(next.groupId) === String(m.groupId))) m.groupId = null;
+      state.tabs = arr;
+      pruneGroups();
+    }
+    if (!demoMode) { state.tabs = arr; pruneGroups(); }
+    sendIpc("tab.reorder", { id: m.id, from, to, order: arr.map((t) => t.id) });
+    renderAll();
+  }
+  function toggleGroup(id) {
+    const g = groupById(id); if (!g) return;
+    const collapsed = !g.collapsed;
+    sendIpc("group.toggleCollapsed", { id: g.id, collapsed });
+    g.collapsed = collapsed;
+    if (collapsed) {
+      const a = activeTab();
+      if (a && String(a.groupId) === String(g.id)) {
+        // keep active tab visible; nothing else needed
+      }
+    }
+    renderAll();
+  }
+
+  function navAction(kind) {
+    const t = activeTab(); if (!t) return;
+    if (kind === "back" && !t.canGoBack) return;
+    if (kind === "forward" && !t.canGoForward) return;
+    if (kind === "reload" && t.loading) kind = "stop";
+    sendIpc("nav." + kind, { tabId: t.id });
+    if (demoMode) {
+      if (kind === "stop") t.loading = false;
+      if (kind === "back") { t.canGoBack = false; t.canGoForward = true; }
+      if (kind === "forward") { t.canGoForward = false; t.canGoBack = true; }
+      if (kind === "reload") { t.loading = true; renderAll(); setTimeout(() => { t.loading = false; renderAll(); }, 600); return; }
+    }
+    renderAll();
+  }
+
+  function toggleBookmark() {
+    const t = activeTab(); if (!t || isInternal(t.url)) return;
+    const had = isBookmarked(t.url);
+    sendIpc("bookmark.toggle", { tabId: t.id, url: t.url, title: t.title });
+    if (demoMode) {
+      if (had) state.bookmarks = state.bookmarks.filter((b) => b.url.replace(/\/+$/, "") !== t.url.replace(/\/+$/, ""));
+      else state.bookmarks.push({ id: uid("b"), title: t.title || t.url, url: t.url, folder: "Bookmarks bar", createdAt: Date.now(), favicon: t.favicon });
+    }
+    toast(had ? "Bookmark removed" : "Bookmark added");
+    renderAll();
+  }
+
+  function setSetting(key, value) {
+    if (state.settings[key] === value) return;
+    state.settings[key] = value;
+    const payload = {}; payload[key] = value;
+    sendIpc("settings.update", payload);
+    if (key === "adblockEnabled") state.adblock.enabled = !!value;
+    renderAll();
+  }
+  function toggleBookmarksBar() { setSetting("bookmarksBarVisible", !state.settings.bookmarksBarVisible); }
+
+  // ---------------------------- Find ----------------------------
+  function renderFind() {
+    const bar = $("#findbar");
+    bar.hidden = !ui.findOpen;
+    const c = $("#find-count");
+    c.textContent = ui.findTotal ? ui.findActive + "/" + ui.findTotal : "0/0";
+    c.classList.toggle("none", !!ui.findQuery && !ui.findTotal);
+    $("#find-prev").disabled = !ui.findTotal;
+    $("#find-next").disabled = !ui.findTotal;
+  }
+  function openFind() {
+    ui.findOpen = true;
+    renderFind();
+    updateLayout(true);
+    const inp = $("#find-input");
+    inp.focus(); inp.select();
+    sendIpc("find.open", {});
+    syncOverlay();
+  }
+  function closeFind(notify) {
+    if (!ui.findOpen) return;
+    ui.findOpen = false;
+    renderFind();
+    const t = activeTab();
+    if (notify !== false) sendIpc("find.close", { tabId: t ? t.id : null });
+    updateLayout(true);
+    syncOverlay();
+  }
+  function findQueryChanged() {
+    ui.findQuery = $("#find-input").value;
+    const t = activeTab();
+    sendIpc("find.query", { tabId: t ? t.id : null, query: ui.findQuery });
+    if (demoMode) {
+      // Fake match counts for the preview.
+      ui.findTotal = ui.findQuery ? (ui.findQuery.length * 3) % 9 + 1 : 0;
+      ui.findActive = ui.findTotal ? 1 : 0;
+    }
+    renderFind();
+  }
+  function findStep(dir) {
+    const t = activeTab();
+    sendIpc(dir > 0 ? "find.next" : "find.previous", { tabId: t ? t.id : null });
+    if (demoMode && ui.findTotal) {
+      ui.findActive = ((ui.findActive - 1 + dir + ui.findTotal) % ui.findTotal) + 1;
+    }
+    renderFind();
+  }
+
+  function focusAddress() {
+    const inp = $("#address-input");
+    inp.focus();
+    inp.select();
+  }
+
+  // ======================================================================
+  // Popovers / menus
+  // ======================================================================
+  let openPop = null;
+  function closePopovers() {
+    ["#shield-pop", "#menu-pop", "#ctx-menu"].forEach((s) => ($(s).hidden = true));
+    $("#shield-btn").classList.remove("open");
+    $("#menu-btn").classList.remove("open");
+    openPop = null;
+    syncOverlay();
+  }
+  function placePopover(pop, anchor, align) {
+    pop.hidden = false;
+    const r = anchor.getBoundingClientRect();
+    const pw = pop.offsetWidth, ph = pop.offsetHeight;
+    let left = align === "left" ? r.left : r.right - pw;
+    left = Math.max(8, Math.min(window.innerWidth - pw - 8, left));
+    let top = r.bottom + 6;
+    if (top + ph > window.innerHeight - 8) top = Math.max(8, r.top - ph - 6);
+    pop.style.left = left + "px";
+    pop.style.top = top + "px";
+  }
+  function togglePopover(pop, anchor, align) {
+    const wasOpen = !pop.hidden;
+    closePopovers();
+    if (wasOpen) return;
+    placePopover(pop, anchor, align);
+    anchor.classList.add("open");
+    openPop = pop;
+    syncOverlay();
+  }
+  function showContextMenu(x, y, html) {
+    closePopovers();
+    const m = $("#ctx-menu");
+    m.innerHTML = html;
+    m.hidden = false;
+    const pw = m.offsetWidth, ph = m.offsetHeight;
+    m.style.left = Math.max(8, Math.min(x, window.innerWidth - pw - 8)) + "px";
+    m.style.top = Math.max(8, Math.min(y, window.innerHeight - ph - 8)) + "px";
+    openPop = m;
+    syncOverlay();
+  }
+
+  // ======================================================================
+  // Modal
+  // ======================================================================
+  let modalOnClose = null;
+  function openModal(opts) {
+    closePopovers();
+    $("#modal-title").textContent = opts.title || "";
+    $("#modal-body").innerHTML = opts.body || "";
+    const actions = $("#modal-actions");
+    actions.innerHTML = (opts.actions || []).map((a, i) => '<button class="btn ' + (a.kind || "") + '" data-modal-action="' + i + '">' + esc(a.label) + "</button>").join("");
+    if (opts.leftAction) actions.insertAdjacentHTML("afterbegin", '<button class="btn ' + (opts.leftAction.kind || "danger") + '" data-modal-left="1">' + esc(opts.leftAction.label) + '</button><span class="spacer"></span>');
+    $("#modal-backdrop").hidden = false;
+    syncOverlay();
+    modalOnClose = opts;
+    const first = $("#modal-body input, #modal-body select");
+    if (first) { first.focus(); if (first.select) first.select(); }
+    $$("[data-modal-action]", actions).forEach((b) => b.addEventListener("click", () => {
+      const a = opts.actions[Number(b.dataset.modalAction)];
+      if (!a.onClick || a.onClick() !== false) closeModal();
+    }));
+    const left = $("[data-modal-left]", actions);
+    if (left) left.addEventListener("click", () => { if (!opts.leftAction.onClick || opts.leftAction.onClick() !== false) closeModal(); });
+  }
+  function closeModal() { $("#modal-backdrop").hidden = true; modalOnClose = null; syncOverlay(); }
+  function modalOpen() { return !$("#modal-backdrop").hidden; }
+
+  function confirmModal(title, message, okLabel, onOk) {
+    openModal({
+      title, body: '<p style="margin:0 0 8px;color:var(--muted)">' + esc(message) + "</p>",
+      actions: [{ label: "Cancel" }, { label: okLabel || "OK", kind: "primary", onClick: onOk }],
+    });
+  }
+
+  function fieldHtml(name, label, value, placeholder) {
+    return '<div class="field"><label for="mf-' + name + '">' + esc(label) + '</label><input class="text-field" id="mf-' + name + '" data-field="' + name + '" value="' + esc(value || "") + '" placeholder="' + esc(placeholder || "") + '" spellcheck="false"></div>';
+  }
+
+  // Shortcut add/edit
+  function shortcutModal(existing) {
+    materializeShortcuts();
+    if (existing) existing = state.shortcuts.find((x) => String(x.id) === String(existing.id)) || existing;
+    const s = existing || { title: "", url: "", color: TILE_COLORS[state.shortcuts.length % TILE_COLORS.length] };
+    openModal({
+      title: existing ? "Edit shortcut" : "Add shortcut",
+      body: fieldHtml("title", "Name", s.title, "My site") + fieldHtml("url", "URL", s.url, "example.com") +
+        '<div class="field"><label>Color</label><div class="color-picks">' + TILE_COLORS.map((c) => '<button class="color-dot' + (c === s.color ? " active" : "") + '" data-color="' + c + '" style="--sw:' + c + '" aria-label="' + c + '"></button>').join("") + '</div></div><div class="modal-error" id="mf-error"></div>',
+      leftAction: existing ? { label: "Remove", onClick: () => removeShortcut(existing.id) } : null,
+      actions: [{ label: "Cancel" }, { label: existing ? "Save" : "Add", kind: "primary", onClick: () => {
+        const title = $('[data-field="title"]').value.trim();
+        let url = $('[data-field="url"]').value.trim();
+        if (!url) { $("#mf-error").textContent = "Please enter a URL."; return false; }
+        if (!/^oxide:/i.test(url)) url = resolveInput(url).startsWith("http") || /^[a-z]+:\/\//i.test(url) ? (/^[a-z]+:\/\//i.test(url) ? url : "https://" + url) : url;
+        const color = ($(".color-dot.active") || {}).dataset ? $(".color-dot.active").dataset.color : s.color;
+        const finalTitle = title || hostOf(url).replace(/^www\./, "") || url;
+        if (existing) {
+          Object.assign(existing, { title: finalTitle, url, color });
+          shortcutColors[url] = color;
+          sendIpc("shortcuts.save", {});
+        } else {
+          if (state.shortcuts.length >= 7) { $("#mf-error").textContent = "You can have up to 7 shortcuts."; return false; }
+          state.shortcuts.push({ id: uid("s"), title: finalTitle, url, color });
+          shortcutColors[url] = color;
+          sendIpc("shortcuts.save", {});
+        }
+        renderAll();
+      } }],
+    });
+    $$(".color-dot", $("#modal-body")).forEach((d) => d.addEventListener("click", () => { $$(".color-dot", $("#modal-body")).forEach((x) => x.classList.remove("active")); d.classList.add("active"); }));
+  }
+  function materializeShortcuts() {
+    if (!state.shortcuts.length && !state.shortcutsInitialized && Array.isArray(state.mostVisited) && state.mostVisited.length) {
+      state.shortcuts = state.mostVisited.filter((m) => m && m.url && !isInternal(m.url)).slice(0, 7)
+        .map((m, i) => ({ id: "mv-" + i, title: m.title || m.host || hostOf(m.url), url: m.url, color: colorFor(m.host || m.url) }));
+    }
+    state.shortcutsInitialized = true;
+  }
+  function removeShortcut(id) {
+    materializeShortcuts();
+    state.shortcuts = state.shortcuts.filter((s) => String(s.id) !== String(id));
+    sendIpc("shortcuts.save", {});
+    renderAll();
+  }
+
+  // Bookmark add/edit
+  function bookmarkModal(existing, preset) {
+    const b = existing || preset || { title: "", url: "", folder: "Bookmarks bar" };
+    const folders = Array.from(new Set(state.bookmarks.map((x) => x.folder).filter(Boolean)));
+    openModal({
+      title: existing ? "Edit bookmark" : "Add bookmark",
+      body: fieldHtml("title", "Name", b.title) + fieldHtml("url", "URL", b.url, "https://") +
+        '<div class="field"><label for="mf-folder">Folder</label><input class="text-field" id="mf-folder" data-field="folder" list="mf-folders" value="' + esc(b.folder || "") + '"><datalist id="mf-folders">' + folders.map((f) => '<option value="' + esc(f) + '">').join("") + "</datalist></div>" +
+        '<div class="modal-error" id="mf-error"></div>',
+      leftAction: existing ? { label: "Delete", onClick: () => { sendIpc("bookmark.remove", { id: existing.id }); state.bookmarks = state.bookmarks.filter((x) => x.id !== existing.id); renderAll(); } } : null,
+      actions: [{ label: "Cancel" }, { label: "Save", kind: "primary", onClick: () => {
+        const title = $('[data-field="title"]').value.trim();
+        let url = $('[data-field="url"]').value.trim();
+        const folder = $('[data-field="folder"]').value.trim();
+        if (!url) { $("#mf-error").textContent = "Please enter a URL."; return false; }
+        if (!/^[a-z]+:/i.test(url)) url = "https://" + url;
+        const finalTitle = title || hostOf(url) || url;
+        if (existing) {
+          sendIpc("bookmark.update", { id: existing.id, title: finalTitle, url, folder });
+          if (demoMode) Object.assign(existing, { title: finalTitle, url, folder });
+        } else {
+          sendIpc("bookmark.add", { title: finalTitle, url, folder });
+          if (demoMode) state.bookmarks.push({ id: uid("b"), title: finalTitle, url, folder, createdAt: Date.now() });
+        }
+        renderAll();
+      } }],
+    });
+  }
+
+  let toastTimer = null;
+  function toast(msg) {
+    if (!msg) return;
+    const t = $("#toast");
+    t.textContent = msg; t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (t.hidden = true), 1800);
+  }
+
+  // ======================================================================
+  // Event wiring
+  // ======================================================================
+  function wireTabs() {
+    const tabsEl = $("#tabs");
+    let drag = null;
+
+    tabsEl.addEventListener("pointerdown", (e) => {
+      if (e.button === 1) { const tab = e.target.closest(".tab"); if (tab) { e.preventDefault(); closeTab(tab.dataset.id); } return; }
+      if (e.button !== 0) return;
+      const close = e.target.closest(".tab-close");
+      const tab = e.target.closest(".tab");
+      if (!tab || close) return;
+      drag = { id: tab.dataset.id, startX: e.clientX, moved: false, el: tab, pointerId: e.pointerId };
+    });
+    tabsEl.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      if (!drag.moved && Math.abs(e.clientX - drag.startX) < 5) return;
+      if (!drag.moved) { drag.moved = true; try { tabsEl.setPointerCapture(drag.pointerId); } catch (err) {} drag.el.classList.add("dragging"); }
+      const els = $$(".tab", tabsEl);
+      els.forEach((t) => t.classList.remove("drop-before", "drop-after"));
+      let target = null, after = false;
+      for (const t of els) {
+        const r = t.getBoundingClientRect();
+        if (e.clientX < r.left + r.width / 2) { target = t; after = false; break; }
+        target = t; after = true;
+      }
+      if (target) { target.classList.add(after ? "drop-after" : "drop-before"); drag.target = target; drag.after = after; }
+    });
+    const endDrag = (e) => {
+      if (!drag) return;
+      const d = drag; drag = null;
+      $$(".tab", tabsEl).forEach((t) => t.classList.remove("drop-before", "drop-after", "dragging"));
+      try { tabsEl.releasePointerCapture(d.pointerId); } catch (err) {}
+      if (!d.moved) { activateTab(d.id); return; }
+      if (!d.target) return;
+      const from = state.tabs.findIndex((t) => String(t.id) === String(d.id));
+      let to = state.tabs.findIndex((t) => String(t.id) === String(d.target.dataset.id));
+      if (to < 0 || from < 0) return;
+      if (d.after) to = to + (from < to ? 0 : 1);
+      else to = to - (from < to ? 1 : 0);
+      reorderTab(d.id, to);
+    };
+    tabsEl.addEventListener("pointerup", endDrag);
+    tabsEl.addEventListener("pointercancel", () => { if (drag) { $$(".tab", tabsEl).forEach((t) => t.classList.remove("drop-before", "drop-after", "dragging")); drag = null; } });
+
+    tabsEl.addEventListener("click", (e) => {
+      const close = e.target.closest(".tab-close");
+      if (close) { e.stopPropagation(); closeTab(close.closest(".tab").dataset.id); return; }
+      const chip = e.target.closest(".group-chip");
+      if (chip) { toggleGroup(chip.dataset.groupId); }
+    });
+
+    tabsEl.addEventListener("contextmenu", (e) => {
+      const chip = e.target.closest(".group-chip");
+      const tab = e.target.closest(".tab");
+      if (chip) {
+        e.preventDefault();
+        const g = groupById(chip.dataset.groupId); if (!g) return;
+        showContextMenu(e.clientX, e.clientY,
+          '<div class="menu-label">Group “' + esc(g.name || "Group") + '”</div>' +
+          '<div class="color-row">' + GROUP_COLORS.map((c) => '<button class="color-dot' + (c === g.color ? " active" : "") + '" data-ctx="group-color" data-group="' + esc(g.id) + '" data-color="' + c + '" style="--sw:' + c + '"></button>').join("") + "</div>" +
+          '<button class="menu-item" data-ctx="group-rename" data-group="' + esc(g.id) + '"><svg class="icon"><use href="#i-edit"/></svg><span>Rename group…</span></button>' +
+          '<button class="menu-item" data-ctx="group-toggle" data-group="' + esc(g.id) + '"><svg class="icon"><use href="#i-' + (g.collapsed ? "down" : "up") + '"/></svg><span>' + (g.collapsed ? "Expand group" : "Collapse group") + "</span></button>" +
+          '<div class="menu-sep"></div>' +
+          '<button class="menu-item" data-ctx="group-ungroup" data-group="' + esc(g.id) + '"><svg class="icon"><use href="#i-tab"/></svg><span>Ungroup</span></button>' +
+          '<button class="menu-item danger" data-ctx="group-close" data-group="' + esc(g.id) + '"><svg class="icon"><use href="#i-close"/></svg><span>Close group</span></button>');
+        return;
+      }
+      if (tab) {
+        e.preventDefault();
+        const t = tabById(tab.dataset.id); if (!t) return;
+        const inGroup = t.groupId != null && groupById(t.groupId);
+        showContextMenu(e.clientX, e.clientY,
+          '<button class="menu-item" data-ctx="tab-new"><svg class="icon"><use href="#i-plus"/></svg><span>New tab</span></button>' +
+          '<button class="menu-item" data-ctx="tab-duplicate" data-id="' + esc(t.id) + '"><svg class="icon"><use href="#i-tab"/></svg><span>Duplicate tab</span></button>' +
+          '<button class="menu-item" data-ctx="tab-reload" data-id="' + esc(t.id) + '"><svg class="icon"><use href="#i-reload"/></svg><span>Reload</span></button>' +
+          '<div class="menu-sep"></div>' +
+          (inGroup
+            ? '<button class="menu-item" data-ctx="tab-ungroup" data-id="' + esc(t.id) + '"><svg class="icon"><use href="#i-leaf"/></svg><span>Remove from group</span></button>'
+            : '<button class="menu-item" data-ctx="tab-group" data-id="' + esc(t.id) + '"><svg class="icon"><use href="#i-leaf"/></svg><span>Add to new group</span></button>') +
+          state.groups.filter((g) => String(g.id) !== String(t.groupId)).map((g) => '<button class="menu-item" data-ctx="tab-to-group" data-id="' + esc(t.id) + '" data-group="' + esc(g.id) + '"><span class="color-dot" style="--sw:' + esc(g.color) + ';width:12px;height:12px"></span><span>Move to “' + esc(g.name || "Group") + '”</span></button>').join("") +
+          '<div class="menu-sep"></div>' +
+          '<button class="menu-item danger" data-ctx="tab-close" data-id="' + esc(t.id) + '"><svg class="icon"><use href="#i-close"/></svg><span>Close tab</span></button>');
+      }
+    });
+
+    $("#ctx-menu").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-ctx]"); if (!b) return;
+      const act = b.dataset.ctx, id = b.dataset.id, gid = b.dataset.group;
+      const t = id != null ? tabById(id) : null;
+      closePopovers();
+      switch (act) {
+        case "tab-new": newTab(); break;
+        case "tab-close": closeTab(id); break;
+        case "tab-reload": activateTab(id); navAction("reload"); break;
+        case "tab-duplicate":
+          sendIpc("tab.duplicate", { id });
+          if (demoMode && t) { const c = normalizeTab(Object.assign(clone(t), { id: uid("tab") })); state.tabs.splice(state.tabs.indexOf(t) + 1, 0, c); state.activeTabId = c.id; }
+          renderAll(); break;
+        case "tab-group": {
+          if (!t) break;
+          const g = { id: uid("g"), name: "Group", color: GROUP_COLORS[state.groups.length % GROUP_COLORS.length], collapsed: false };
+          sendIpc("group.update", { id: g.id, name: g.name, color: g.color, create: true });
+          sendIpc("tab.setGroup", { id: t.id, groupId: g.id });
+          if (demoMode) { state.groups.push(g); t.groupId = g.id; }
+          renderAll(); renameGroup(g.id); break;
+        }
+        case "tab-to-group": {
+          if (!t) break;
+          sendIpc("tab.setGroup", { id: t.id, groupId: gid });
+          if (demoMode) { t.groupId = gid; moveTabIntoGroup(t, gid); pruneGroups(); }
+          renderAll(); break;
+        }
+        case "tab-ungroup":
+          if (!t) break;
+          sendIpc("tab.setGroup", { id: t.id, groupId: null });
+          if (demoMode) { t.groupId = null; pruneGroups(); }
+          renderAll(); break;
+        case "group-color": {
+          const g = groupById(gid); if (!g) break;
+          sendIpc("group.update", { id: g.id, color: b.dataset.color });
+          g.color = b.dataset.color; renderAll(); break;
+        }
+        case "group-rename": renameGroup(gid); break;
+        case "group-toggle": toggleGroup(gid); break;
+        case "group-ungroup": {
+          sendIpc("group.remove", { id: gid });
+          if (demoMode) { state.tabs.forEach((x) => { if (String(x.groupId) === String(gid)) x.groupId = null; }); state.groups = state.groups.filter((g) => String(g.id) !== String(gid)); }
+          renderAll(); break;
+        }
+        case "group-close": {
+          sendIpc("group.closeTabs", { id: gid });
+          if (demoMode) {
+            const wasActive = activeTab() && String(activeTab().groupId) === String(gid);
+            state.tabs = state.tabs.filter((x) => String(x.groupId) !== String(gid));
+            state.groups = state.groups.filter((g) => String(g.id) !== String(gid));
+            if (!state.tabs.length) state.tabs.push(normalizeTab({ id: uid("tab"), url: "oxide://newtab" }));
+            if (wasActive || !tabById(state.activeTabId)) state.activeTabId = state.tabs[0].id;
+          }
+          renderAll(); break;
+        }
+      }
+    });
+  }
+  function moveTabIntoGroup(t, gid) {
+    const idx = state.tabs.indexOf(t);
+    state.tabs.splice(idx, 1);
+    let last = -1;
+    state.tabs.forEach((x, i) => { if (String(x.groupId) === String(gid)) last = i; });
+    state.tabs.splice(last + 1, 0, t);
+  }
+  function renameGroup(gid) {
+    const g = groupById(gid);
+    openModal({
+      title: "Rename group",
+      body: fieldHtml("name", "Group name", g ? g.name : ""),
+      actions: [{ label: "Cancel" }, { label: "Save", kind: "primary", onClick: () => {
+        const name = $('[data-field="name"]').value.trim() || "Group";
+        sendIpc("group.update", { id: gid, name });
+        const gg = groupById(gid); if (gg) gg.name = name;
+        renderAll();
+      } }],
+    });
+  }
+
+  function wireToolbar() {
+    $("#new-tab-btn").addEventListener("click", () => newTab());
+    $("#back-btn").addEventListener("click", () => navAction("back"));
+    $("#forward-btn").addEventListener("click", () => navAction("forward"));
+    $("#reload-btn").addEventListener("click", () => navAction("reload"));
+
+    const addr = $("#address-input");
+    addr.addEventListener("focus", () => { ui.addressEditing = true; setTimeout(() => addr.select(), 0); });
+    addr.addEventListener("mouseup", (e) => { if (addr.dataset.justFocused) { e.preventDefault(); delete addr.dataset.justFocused; } });
+    addr.addEventListener("mousedown", () => { if (document.activeElement !== addr) addr.dataset.justFocused = "1"; });
+    addr.addEventListener("input", () => { ui.addressEditing = true; });
+    addr.addEventListener("blur", () => { ui.addressEditing = false; renderToolbar(); });
+    $("#address-form").addEventListener("submit", (e) => { e.preventDefault(); navigateInput(addr.value); });
+    addr.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.preventDefault(); ui.addressEditing = false; addr.blur(); renderToolbar(); }
+    });
+
+    $("#star-btn").addEventListener("click", toggleBookmark);
+    $("#shield-btn").addEventListener("click", (e) => { e.stopPropagation(); renderShield(); togglePopover($("#shield-pop"), $("#shield-btn")); });
+    $("#menu-btn").addEventListener("click", (e) => { e.stopPropagation(); togglePopover($("#menu-pop"), $("#menu-btn")); });
+
+    $("#shield-master").addEventListener("click", () => {
+      const on = !(state.adblock.enabled && state.settings.adblockEnabled);
+      sendIpc("adblock.setEnabled", { enabled: on });
+      state.adblock.enabled = on; state.settings.adblockEnabled = on;
+      renderAll();
+    });
+    $("#shield-site").addEventListener("click", () => {
+      const info = siteInfo(); if (!info.host) return;
+      const on = !info.enabled;
+      sendIpc("adblock.setSiteEnabled", { host: info.host, enabled: on });
+      const s = state.adblock.sites[info.host] || { blocked: 0 };
+      s.enabled = on; state.adblock.sites[info.host] = s;
+      renderAll();
+    });
+
+    $("#menu-pop").addEventListener("click", (e) => {
+      const b = e.target.closest(".menu-item"); if (!b) return;
+      closePopovers();
+      switch (b.dataset.action) {
+        case "new-tab": newTab(); break;
+        case "bookmarks": openUrl("oxide://bookmarks", "current"); break;
+        case "history": openUrl("oxide://history", "current"); break;
+        case "downloads": openUrl("oxide://downloads", "current"); break;
+        case "settings": openUrl("oxide://settings", "current"); break;
+        case "find": openFind(); break;
+        case "toggle-bookmarks-bar": toggleBookmarksBar(); break;
+      }
+    });
+
+    // bookmarks bar
+    $("#bookmarks-items").addEventListener("click", (e) => {
+      const b = e.target.closest(".bm-item"); if (!b) return;
+      openUrl(b.dataset.url, e.ctrlKey || e.metaKey ? "new" : "current", false);
+    });
+    $("#bookmarks-items").addEventListener("auxclick", (e) => {
+      const b = e.target.closest(".bm-item"); if (b && e.button === 1) { e.preventDefault(); openUrl(b.dataset.url, "new", true); }
+    });
+    $("#bookmarks-bar").addEventListener("contextmenu", (e) => {
+      const b = e.target.closest(".bm-item");
+      e.preventDefault();
+      if (b) {
+        showContextMenu(e.clientX, e.clientY,
+          '<button class="menu-item" data-bm="open" data-url="' + esc(b.dataset.url) + '"><span>Open</span></button>' +
+          '<button class="menu-item" data-bm="new" data-url="' + esc(b.dataset.url) + '"><span>Open in new tab</span></button>' +
+          '<button class="menu-item" data-bm="edit" data-id="' + esc(b.dataset.id) + '"><span>Edit…</span></button>' +
+          '<div class="menu-sep"></div>' +
+          '<button class="menu-item danger" data-bm="delete" data-id="' + esc(b.dataset.id) + '"><span>Delete</span></button>');
+      } else {
+        showContextMenu(e.clientX, e.clientY, '<button class="menu-item" data-bm="hide"><span>Hide bookmarks bar</span></button><button class="menu-item" data-bm="manage"><span>Manage bookmarks</span></button>');
+      }
+    });
+    $("#ctx-menu").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-bm]"); if (!b) return;
+      closePopovers();
+      const bm = state.bookmarks.find((x) => String(x.id) === String(b.dataset.id));
+      switch (b.dataset.bm) {
+        case "open": openUrl(b.dataset.url, "current"); break;
+        case "new": openUrl(b.dataset.url, "new"); break;
+        case "edit": if (bm) bookmarkModal(bm); break;
+        case "delete": sendIpc("bookmark.remove", { id: b.dataset.id }); state.bookmarks = state.bookmarks.filter((x) => String(x.id) !== String(b.dataset.id)); renderAll(); break;
+        case "hide": toggleBookmarksBar(); break;
+        case "manage": openUrl("oxide://bookmarks", "current"); break;
+      }
+    });
+  }
+
+  function wireNewTab() {
+    $("#nt-search-form").addEventListener("submit", (e) => { e.preventDefault(); const v = $("#nt-search-input").value; $("#nt-search-input").value = ""; navigateInput(v); });
+    const tiles = $("#tiles");
+    tiles.addEventListener("click", (e) => {
+      if (tiles.dataset.dragged) { delete tiles.dataset.dragged; return; }
+      const act = e.target.closest("[data-act]");
+      const tile = e.target.closest(".tile");
+      if (!tile) return;
+      if (tile.id === "tile-add") { shortcutModal(null); return; }
+      if (tile.dataset.id && String(tile.dataset.id).startsWith("mv-")) materializeShortcuts();
+      const s = state.shortcuts.find((x) => String(x.id) === String(tile.dataset.id));
+      if (!s) return;
+      if (act) {
+        e.stopPropagation();
+        if (act.dataset.act === "edit") shortcutModal(s);
+        else if (act.dataset.act === "remove") removeShortcut(s.id);
+        return;
+      }
+      openUrl(s.url, e.ctrlKey || e.metaKey ? "new" : "current");
+    });
+    tiles.addEventListener("auxclick", (e) => { const tile = e.target.closest(".tile[data-url]"); if (tile && e.button === 1) { e.preventDefault(); openUrl(tile.dataset.url, "new", true); } });
+    tiles.addEventListener("keydown", (e) => { const tile = e.target.closest(".tile[data-url]"); if (tile && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openUrl(tile.dataset.url, "current"); } });
+
+    let dragId = null;
+    tiles.addEventListener("dragstart", (e) => {
+      const tile = e.target.closest(".tile[data-id]"); if (!tile) { e.preventDefault(); return; }
+      dragId = tile.dataset.id; tile.classList.add("dragging");
+      try { e.dataTransfer.setData("text/plain", dragId); e.dataTransfer.effectAllowed = "move"; } catch (err) {}
+    });
+    tiles.addEventListener("dragover", (e) => {
+      const tile = e.target.closest(".tile[data-id]"); if (!dragId || !tile) return;
+      e.preventDefault();
+      $$(".tile", tiles).forEach((t) => t.classList.toggle("drop-target", t === tile && t.dataset.id !== dragId));
+    });
+    tiles.addEventListener("dragleave", (e) => { const tile = e.target.closest(".tile"); if (tile) tile.classList.remove("drop-target"); });
+    tiles.addEventListener("drop", (e) => {
+      e.preventDefault();
+      const tile = e.target.closest(".tile[data-id]");
+      $$(".tile", tiles).forEach((t) => t.classList.remove("drop-target"));
+      if (!dragId || !tile || tile.dataset.id === dragId) return;
+      materializeShortcuts();
+      const from = state.shortcuts.findIndex((s) => String(s.id) === String(dragId));
+      const to = state.shortcuts.findIndex((s) => String(s.id) === String(tile.dataset.id));
+      if (from < 0 || to < 0) return;
+      const arr = state.shortcuts.slice();
+      const [m] = arr.splice(from, 1); arr.splice(to, 0, m);
+      state.shortcuts = arr;
+      sendIpc("shortcuts.save", {});
+      tiles.dataset.dragged = "1";
+      renderAll();
+    });
+    tiles.addEventListener("dragend", () => { $$(".tile", tiles).forEach((t) => t.classList.remove("dragging", "drop-target")); dragId = null; setTimeout(() => delete tiles.dataset.dragged, 0); });
+  }
+
+  function wireSettings() {
+    $(".settings-nav").addEventListener("click", (e) => {
+      const b = e.target.closest(".settings-nav-item"); if (!b) return;
+      ui.settingsSection = b.dataset.section; renderSettings();
+    });
+    const c = $("#settings-content");
+    c.addEventListener("click", (e) => {
+      const sw = e.target.closest("[data-setting-switch]");
+      if (sw) { const k = sw.dataset.settingSwitch; setSetting(k, !state.settings[k]); return; }
+      const seg = e.target.closest(".segmented button");
+      if (seg) { const key = seg.parentElement.dataset.settingSeg; if (key !== "theme") setSetting(key, seg.dataset.value); return; }
+      const acc = e.target.closest("[data-accent-pick]");
+      if (acc) { setSetting("accent", acc.dataset.accentPick); return; }
+      const act = e.target.closest("[data-action]");
+      if (act && act.dataset.action === "clear-history") clearHistoryConfirm();
+    });
+    c.addEventListener("change", (e) => {
+      const sel = e.target.closest("[data-setting-select]");
+      if (sel) setSetting(sel.dataset.settingSelect, sel.value);
+      const inp = e.target.closest("[data-setting-input]");
+      if (inp) setSetting(inp.dataset.settingInput, inp.value.trim());
+    });
+    c.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.matches("[data-setting-input]")) { e.preventDefault(); e.target.blur(); }
+    });
+  }
+
+  function clearHistoryConfirm() {
+    confirmModal("Clear history", "This removes all browsing history. This cannot be undone.", "Clear history", () => {
+      sendIpc("history.clear", { range: "all" });
+      if (demoMode) state.history = [];
+      renderAll();
+    });
+  }
+
+  function wirePages() {
+    $("#bm-search").addEventListener("input", (e) => { ui.bmSearch = e.target.value; renderBookmarks(); });
+    $("#bm-folders").addEventListener("click", (e) => { const c = e.target.closest(".chip"); if (c) { ui.bmFilter = c.dataset.folder; renderBookmarks(); } });
+    $("#bm-add").addEventListener("click", () => {
+      const t = activeTab();
+      bookmarkModal(null, { title: "", url: "", folder: ui.bmFilter !== "all" ? ui.bmFilter : "Bookmarks bar" });
+    });
+    $("#bm-list").addEventListener("click", (e) => {
+      const rowEl = e.target.closest(".list-row"); if (!rowEl) return;
+      const bm = state.bookmarks.find((x) => String(x.id) === String(rowEl.dataset.id));
+      const act = e.target.closest("[data-act]");
+      if (act) {
+        if (act.dataset.act === "new") openUrl(rowEl.dataset.url, "new");
+        else if (act.dataset.act === "edit" && bm) bookmarkModal(bm);
+        else if (act.dataset.act === "delete") { sendIpc("bookmark.remove", { id: rowEl.dataset.id }); state.bookmarks = state.bookmarks.filter((x) => String(x.id) !== String(rowEl.dataset.id)); renderAll(); }
+        return;
+      }
+      if (e.target.closest("[data-open]")) openUrl(rowEl.dataset.url, e.ctrlKey || e.metaKey ? "new" : "current");
+    });
+
+    let histSearchTimer = null;
+    $("#hist-search").addEventListener("input", (e) => {
+      ui.histSearch = e.target.value;
+      renderHistory();
+      if (!demoMode) {
+        clearTimeout(histSearchTimer);
+        const q = ui.histSearch.trim();
+        histSearchTimer = setTimeout(() => sendIpc(q ? "history.search" : "history.get", { query: q }), 150);
+      }
+    });
+    $("#hist-clear").addEventListener("click", clearHistoryConfirm);
+    $("#hist-list").addEventListener("click", (e) => {
+      const rowEl = e.target.closest(".list-row"); if (!rowEl) return;
+      const act = e.target.closest("[data-act]");
+      if (act) {
+        if (act.dataset.act === "new") openUrl(rowEl.dataset.url, "new");
+        else if (act.dataset.act === "delete") { sendIpc("history.remove", { id: rowEl.dataset.id }); if (demoMode) state.history = state.history.filter((x) => String(x.id) !== String(rowEl.dataset.id)); renderAll(); }
+        return;
+      }
+      if (e.target.closest("[data-open]")) openUrl(rowEl.dataset.url, e.ctrlKey || e.metaKey ? "new" : "current");
+    });
+
+    $("#dl-search").addEventListener("input", (e) => { ui.dlSearch = e.target.value; renderDownloads(); });
+    $("#dl-clear").addEventListener("click", () => {
+      sendIpc("download.clear", {});
+      if (demoMode) state.downloads = state.downloads.filter((d) => d.status === "in_progress");
+      renderAll();
+    });
+    $("#dl-list").addEventListener("click", (e) => {
+      const rowEl = e.target.closest(".list-row"); if (!rowEl) return;
+      const id = rowEl.dataset.id;
+      const d = state.downloads.find((x) => String(x.id) === String(id));
+      const act = e.target.closest("[data-act]");
+      if (act) {
+        const a = act.dataset.act;
+        if (a === "open") { sendIpc("download.open", { id }); if (demoMode) toast("Open " + d.filename); }
+        if (a === "folder") { sendIpc("download.showInFolder", { id }); if (demoMode) toast("Show in folder"); }
+        if (a === "cancel") { sendIpc("download.cancel", { id }); if (demoMode && d) d.status = "canceled"; }
+        if (a === "retry") { sendIpc("download.retry", { id }); if (demoMode && d) { d.status = "in_progress"; d.received = 0; } }
+        if (a === "remove") { sendIpc("download.remove", { id }); if (demoMode) state.downloads = state.downloads.filter((x) => String(x.id) !== String(id)); }
+        renderAll(); return;
+      }
+      if (e.target.closest('[data-open="file"]')) { sendIpc("download.open", { id }); if (demoMode && d) toast("Open " + d.filename); }
+    });
+  }
+
+  function wireFind() {
+    const inp = $("#find-input");
+    inp.addEventListener("input", findQueryChanged);
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); findStep(e.shiftKey ? -1 : 1); }
+      if (e.key === "Escape") { e.preventDefault(); closeFind(); }
+    });
+    $("#find-next").addEventListener("click", () => findStep(1));
+    $("#find-prev").addEventListener("click", () => findStep(-1));
+    $("#find-close").addEventListener("click", () => closeFind());
+  }
+
+  function wireGlobal() {
+    document.addEventListener("pointerdown", (e) => {
+      if (openPop && !e.target.closest(".popover") && !e.target.closest("#shield-btn") && !e.target.closest("#menu-btn")) closePopovers();
+    }, true);
+    $("#modal-backdrop").addEventListener("pointerdown", (e) => { if (e.target === $("#modal-backdrop")) closeModal(); });
+    $("#modal-body").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && modalOnClose) { e.preventDefault(); const btns = $$("[data-modal-action]", $("#modal-actions")); const last = btns[btns.length - 1]; if (last) last.click(); }
+    });
+    window.addEventListener("resize", () => { closePopovers(); });
+    window.addEventListener("blur", () => {});
+
+    document.addEventListener("keydown", (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key;
+      if (key === "Escape") {
+        if (modalOpen()) { closeModal(); return; }
+        if (openPop) { closePopovers(); return; }
+        if (ui.findOpen) { closeFind(); return; }
+        const t = activeTab();
+        if (t && t.loading) navAction("stop");
+        return;
+      }
+      if (!mod) {
+        if (e.altKey && key === "ArrowLeft") { e.preventDefault(); navAction("back"); }
+        if (e.altKey && key === "ArrowRight") { e.preventDefault(); navAction("forward"); }
+        if (key === "F5") { e.preventDefault(); navAction("reload"); }
+        if (key === "F3") { e.preventDefault(); if (!ui.findOpen) openFind(); else findStep(e.shiftKey ? -1 : 1); }
+        return;
+      }
+      const k = key.toLowerCase();
+      if (k === "t" && e.shiftKey) { e.preventDefault(); reopenClosedTab(); return; }
+      if (k === "t") { e.preventDefault(); newTab(); return; }
+      if (k === "w") { e.preventDefault(); const t = activeTab(); if (t) closeTab(t.id); return; }
+      if (k === "l") { e.preventDefault(); focusAddress(); return; }
+      if (k === "f") { e.preventDefault(); openFind(); return; }
+      if (k === "r") { e.preventDefault(); navAction("reload"); return; }
+      if (k === "b" && e.shiftKey) { e.preventDefault(); toggleBookmarksBar(); return; }
+      if (k === "o" && e.shiftKey) { e.preventDefault(); openUrl("oxide://bookmarks", "current"); return; }
+      if (key === ",") { e.preventDefault(); openUrl("oxide://settings", "current"); return; }
+      if (k === "h" && !e.shiftKey) { e.preventDefault(); openUrl("oxide://history", "current"); return; }
+      if (k === "j") { e.preventDefault(); openUrl("oxide://downloads", "current"); return; }
+      if (k === "d") { e.preventDefault(); toggleBookmark(); return; }
+      if (k === "tab") {
+        e.preventDefault();
+        const i = state.tabs.findIndex((t) => String(t.id) === String(state.activeTabId));
+        const n = state.tabs.length;
+        const j = e.shiftKey ? (i - 1 + n) % n : (i + 1) % n;
+        activateTab(state.tabs[j].id); return;
+      }
+      if (/^[1-9]$/.test(key) && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        const n = Number(key);
+        const t = n === 9 ? state.tabs[state.tabs.length - 1] : state.tabs[n - 1];
+        if (t) activateTab(t.id);
+      }
+    });
+  }
+
+  // ======================================================================
+  // Public API
+  // ======================================================================
+  window.__OXIDE_EVENT__ = dispatch;
+  window.addEventListener("oxide", (e) => { if (e && e.detail) dispatch(e.detail); });
+
+  window.__oxide = {
+    dispatch,
+    getState: () => clone(Object.assign({}, state, { ui: { findOpen: ui.findOpen, chromeHeight: chromeHeight() } })),
+    getChromeHeight: chromeHeight,
+    isInternalPage: () => { const t = activeTab(); return !t || isInternal(t.url); },
+    sendIpc,
+    sendCmd,
+    unsupportedActions: UNSUPPORTED,
+    isDemoMode: () => demoMode,
+    ipcLog,
+    version: "0.1.0",
+  };
+
+  function init() {
+    if (demoMode) { if (!demoLoad()) demoSeed(); }
+    ensureActive();
+    // apply ?accent= for quick previews
+    try { const a = new URLSearchParams(location.search).get("accent"); if (a) state.settings.accent = a; } catch (e) {}
+    wireTabs(); wireToolbar(); wireNewTab(); wireSettings(); wirePages(); wireFind(); wireGlobal();
+    sendIpc("chrome.ready", {});
+    renderAll();
+    updateLayout(true);
+    if (!demoMode) { sendCmd("GetSettings"); sendCmd("GetBookmarks"); sendCmd("GetNewTabData"); sendCmd("GetAdblockStats"); }
+    const t = activeTab();
+    if (demoMode && t && internalPageOf(t.url) === "newtab") setTimeout(() => $("#nt-search-input").focus(), 50);
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();

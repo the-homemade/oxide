@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en" data-accent="burnt-orange">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Oxide</title>
+<link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<!-- Shared icon sprite: 24x24 line icons, stroke=currentColor -->
+<svg class="sprite" aria-hidden="true" focusable="false" width="0" height="0" style="position:absolute">
+  <defs>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+    <symbol id="i-forward" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+    <symbol id="i-reload" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></symbol>
+    <symbol id="i-unlock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 7.6-1.7"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.6 3.6 5.4 3.6 8.5s-1 5.9-3.6 8.5c-2.6-2.6-3.6-5.4-3.6-8.5s1-5.9 3.6-8.5z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5l7 2.6v5.4c0 4.4-2.9 7.6-7 9-4.1-1.4-7-4.6-7-9V6.1z"/><path d="M9 12l2.2 2.2L15.2 10"/></symbol>
+    <symbol id="i-shield-off" viewBox="0 0 24 24"><path d="M12 3.5l7 2.6v5.4c0 4.4-2.9 7.6-7 9-4.1-1.4-7-4.6-7-9V6.1z"/><path d="M5 4l14 16"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.8l2.55 5.2 5.7.82-4.13 4.02.98 5.68L12 16.84l-5.1 2.68.98-5.68L3.75 9.82l5.7-.82z"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.4" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M6 14.5l6-6 6 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9.5l6 6 6-6"/></symbol>
+    <symbol id="i-tab" viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="M3.5 9.5h17"/></symbol>
+    <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M6.5 4.5h11v15.5l-5.5-3.6-5.5 3.6z"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4.5V9h4.5"/><path d="M12 8v4.3l2.8 1.7"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5"/><path d="M5 19.5h14"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 14.5a1.6 1.6 0 0 0 .32 1.77l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.6 1.6 0 0 0-1.77-.32 1.6 1.6 0 0 0-.97 1.47V20.3a2 2 0 1 1-4 0v-.09a1.6 1.6 0 0 0-1.05-1.47 1.6 1.6 0 0 0-1.77.32l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.6 1.6 0 0 0 .32-1.77 1.6 1.6 0 0 0-1.47-.97H3.3a2 2 0 1 1 0-4h.09a1.6 1.6 0 0 0 1.47-1.05 1.6 1.6 0 0 0-.32-1.77l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.6 1.6 0 0 0 1.77.32h.08a1.6 1.6 0 0 0 .97-1.47V3.3a2 2 0 1 1 4 0v.09a1.6 1.6 0 0 0 .97 1.47 1.6 1.6 0 0 0 1.77-.32l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.6 1.6 0 0 0-.32 1.77v.08a1.6 1.6 0 0 0 1.47.97h.09a2 2 0 1 1 0 4h-.09a1.6 1.6 0 0 0-1.47.97z"/></symbol>
+    <symbol id="i-bar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 9.5h17M7 13h4M7 16h7"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4.5 19.5l.9-3.8L15.8 5.3a1.8 1.8 0 0 1 2.6 0l.3.3a1.8 1.8 0 0 1 0 2.6L8.3 18.6z"/><path d="M14 7l3 3"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.8h5V7M6.5 7l.8 12.2h9.4L17.5 7"/><path d="M10 10.5v5.5M14 10.5v5.5"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 6.5a2 2 0 0 1 2-2h3.6l2 2h7.4a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4.5h5.5V10"/><path d="M19.5 4.5L11 13"/><path d="M17.5 14v4a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 18V8A1.5 1.5 0 0 1 6 6.5h4"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6.5 3.5h7l4 4v13h-11z"/><path d="M13.5 3.5v4h4"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4.5M12 17.2v.1"/></symbol>
+    <symbol id="i-leaf" viewBox="0 0 24 24"><path d="M5 19C5 10 10 5 19 5c0 9-5 14-14 14z"/><path d="M5 19c3-4 7-7 11-9"/></symbol>
+  </defs>
+</svg>
+
+<div id="chrome">
+  <!-- ============ TAB STRIP ============ -->
+  <header id="tabstrip" role="tablist" aria-label="Tabs">
+    <div id="tabs"></div>
+    <button class="strip-btn" id="new-tab-btn" title="New tab (Ctrl+T)" aria-label="New tab">
+      <svg class="icon"><use href="#i-plus"/></svg>
+    </button>
+    <div class="strip-spacer"></div>
+    <div class="strip-brand" title="Oxide {th}"><img src="../assets/logo.svg" alt="" draggable="false"><span class="vcr">{th}</span></div>
+  </header>
+
+  <!-- ============ TOOLBAR ============ -->
+  <div id="toolbar">
+    <div class="nav-buttons">
+      <button class="tool-btn" id="back-btn" title="Back (Alt+Left)" aria-label="Back"><svg class="icon"><use href="#i-back"/></svg></button>
+      <button class="tool-btn" id="forward-btn" title="Forward (Alt+Right)" aria-label="Forward"><svg class="icon"><use href="#i-forward"/></svg></button>
+      <button class="tool-btn" id="reload-btn" title="Reload (Ctrl+R)" aria-label="Reload"><svg class="icon"><use href="#i-reload"/></svg></button>
+    </div>
+
+    <form id="address-form" class="address" autocomplete="off" spellcheck="false">
+      <span class="address-icon" id="address-icon" title=""><svg class="icon"><use href="#i-search"/></svg></span>
+      <input id="address-input" type="text" placeholder="Search or enter address" aria-label="Search or enter address" autocomplete="off" spellcheck="false">
+      <span class="address-loading" id="address-loading" hidden></span>
+    </form>
+
+    <div class="tool-buttons">
+      <button class="tool-btn shield-btn" id="shield-btn" title="Ad blocker" aria-label="Ad blocker" aria-haspopup="dialog">
+        <svg class="icon"><use href="#i-shield"/></svg>
+        <span class="badge" id="shield-badge" hidden>0</span>
+      </button>
+      <button class="tool-btn star-btn" id="star-btn" title="Bookmark this page (Ctrl+D)" aria-label="Bookmark this page" aria-pressed="false">
+        <svg class="icon"><use href="#i-star"/></svg>
+      </button>
+      <button class="tool-btn" id="menu-btn" title="Menu" aria-label="Menu" aria-haspopup="menu">
+        <svg class="icon"><use href="#i-more"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <!-- ============ BOOKMARKS BAR ============ -->
+  <nav id="bookmarks-bar" aria-label="Bookmarks bar" hidden>
+    <div id="bookmarks-items"></div>
+  </nav>
+</div>
+
+<!-- ============ CONTENT (internal oxide:// views) ============ -->
+<main id="content" hidden>
+  <!-- NEW TAB -->
+  <section class="view" id="view-newtab" hidden>
+    <div class="nt-bg" aria-hidden="true">
+      <svg class="leaf l1" viewBox="0 0 100 120"><path d="M50 112 C 8 92 2 40 36 12 C 44 5 48 2 50 0 C 52 2 56 5 64 12 C 98 40 92 92 50 112 Z" fill="currentColor"/><path d="M50 108 L50 6 M50 70 L24 50 M50 70 L76 50 M50 44 L30 28 M50 44 L70 28" stroke="#1E1510" stroke-width="2.5" fill="none" stroke-linecap="round"/></svg>
+      <svg class="leaf l2" viewBox="0 0 100 120"><path d="M50 112 C 8 92 2 40 36 12 C 44 5 48 2 50 0 C 52 2 56 5 64 12 C 98 40 92 92 50 112 Z" fill="currentColor"/></svg>
+      <svg class="leaf l3" viewBox="0 0 100 120"><path d="M50 112 C 8 92 2 40 36 12 C 44 5 48 2 50 0 C 52 2 56 5 64 12 C 98 40 92 92 50 112 Z" fill="currentColor"/><path d="M50 108 L50 6 M50 70 L24 50 M50 70 L76 50" stroke="#1E1510" stroke-width="2.5" fill="none" stroke-linecap="round"/></svg>
+      <svg class="leaf l4" viewBox="0 0 100 120"><path d="M50 112 C 8 92 2 40 36 12 C 44 5 48 2 50 0 C 52 2 56 5 64 12 C 98 40 92 92 50 112 Z" fill="currentColor"/></svg>
+      <svg class="leaf l5" viewBox="0 0 100 120"><path d="M50 112 C 8 92 2 40 36 12 C 44 5 48 2 50 0 C 52 2 56 5 64 12 C 98 40 92 92 50 112 Z" fill="currentColor"/><path d="M50 108 L50 6" stroke="#1E1510" stroke-width="2.5" fill="none" stroke-linecap="round"/></svg>
+    </div>
+    <div class="nt-inner">
+      <div class="nt-brand">
+        <h1 class="wordmark">oxide</h1>
+        <span class="vcr nt-th">{th}</span>
+      </div>
+      <form class="nt-search" id="nt-search-form" autocomplete="off">
+        <svg class="icon"><use href="#i-search"/></svg>
+        <input id="nt-search-input" type="text" placeholder="Search the web or type a URL" aria-label="Search the web or type a URL" autocomplete="off" spellcheck="false">
+        <kbd class="nt-hint">Enter</kbd>
+      </form>
+      <div class="tiles" id="tiles" aria-label="Shortcuts"></div>
+    </div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section class="view page" id="view-settings" hidden>
+    <div class="page-wrap settings-wrap">
+      <aside class="settings-nav" aria-label="Settings sections">
+        <div class="settings-title"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>Settings</span></div>
+        <button class="settings-nav-item active" data-section="general"><svg class="icon"><use href="#i-settings"/></svg>General</button>
+        <button class="settings-nav-item" data-section="appearance"><svg class="icon"><use href="#i-leaf"/></svg>Appearance</button>
+        <button class="settings-nav-item" data-section="privacy"><svg class="icon"><use href="#i-shield"/></svg>Privacy</button>
+        <button class="settings-nav-item" data-section="shortcuts"><svg class="icon"><use href="#i-tab"/></svg>Shortcuts</button>
+        <div class="settings-version vcr">{th} · oxide 0.1</div>
+      </aside>
+      <div class="settings-content" id="settings-content"></div>
+    </div>
+  </section>
+
+  <!-- BOOKMARKS -->
+  <section class="view page" id="view-bookmarks" hidden>
+    <div class="page-wrap">
+      <div class="page-head">
+        <h2><svg class="icon"><use href="#i-bookmark"/></svg>Bookmarks</h2>
+        <div class="page-search"><svg class="icon"><use href="#i-search"/></svg><input id="bm-search" type="text" placeholder="Search bookmarks" aria-label="Search bookmarks"></div>
+        <button class="btn primary" id="bm-add"><svg class="icon"><use href="#i-plus"/></svg>Add bookmark</button>
+      </div>
+      <div class="chips" id="bm-folders"></div>
+      <div class="list" id="bm-list"></div>
+    </div>
+  </section>
+
+  <!-- HISTORY -->
+  <section class="view page" id="view-history" hidden>
+    <div class="page-wrap">
+      <div class="page-head">
+        <h2><svg class="icon"><use href="#i-history"/></svg>History</h2>
+        <div class="page-search"><svg class="icon"><use href="#i-search"/></svg><input id="hist-search" type="text" placeholder="Search history" aria-label="Search history"></div>
+        <button class="btn danger" id="hist-clear"><svg class="icon"><use href="#i-trash"/></svg>Clear history</button>
+      </div>
+      <div id="hist-list"></div>
+    </div>
+  </section>
+
+  <!-- DOWNLOADS -->
+  <section class="view page" id="view-downloads" hidden>
+    <div class="page-wrap">
+      <div class="page-head">
+        <h2><svg class="icon"><use href="#i-download"/></svg>Downloads</h2>
+        <div class="page-search"><svg class="icon"><use href="#i-search"/></svg><input id="dl-search" type="text" placeholder="Search downloads" aria-label="Search downloads"></div>
+        <button class="btn" id="dl-clear"><svg class="icon"><use href="#i-trash"/></svg>Clear list</button>
+      </div>
+      <div class="list" id="dl-list"></div>
+    </div>
+  </section>
+</main>
+
+<!-- Placeholder shown only in standalone demo mode for http(s) tabs -->
+<div id="demo-web" hidden>
+  <div class="demo-web-card">
+    <svg class="icon big"><use href="#i-globe"/></svg>
+    <div class="demo-web-title" id="demo-web-title"></div>
+    <div class="demo-web-url" id="demo-web-url"></div>
+    <p>Standalone preview: in the real browser the native web content view is shown here.</p>
+  </div>
+</div>
+
+<!-- ============ FIND BAR ============ -->
+<div id="findbar" role="search" hidden>
+  <svg class="icon"><use href="#i-search"/></svg>
+  <input id="find-input" type="text" placeholder="Find in page" aria-label="Find in page" spellcheck="false">
+  <span id="find-count" aria-live="polite">0/0</span>
+  <span class="find-sep"></span>
+  <button class="icon-btn" id="find-prev" title="Previous (Shift+Enter)" aria-label="Previous match"><svg class="icon"><use href="#i-up"/></svg></button>
+  <button class="icon-btn" id="find-next" title="Next (Enter)" aria-label="Next match"><svg class="icon"><use href="#i-down"/></svg></button>
+  <button class="icon-btn" id="find-close" title="Close (Esc)" aria-label="Close find bar"><svg class="icon"><use href="#i-close"/></svg></button>
+</div>
+
+<!-- ============ POPOVERS ============ -->
+<div class="popover" id="shield-pop" role="dialog" aria-label="Ad blocker" hidden>
+  <div class="pop-head">
+    <svg class="icon accent"><use href="#i-shield"/></svg>
+    <div><div class="pop-title">Ad blocker</div><div class="pop-sub" id="shield-host">—</div></div>
+  </div>
+  <label class="row switch-row"><span>Block ads &amp; trackers</span><button class="switch" id="shield-master" role="switch" aria-checked="true" aria-label="Block ads and trackers"></button></label>
+  <label class="row switch-row"><span id="shield-site-label">Enabled on this site</span><button class="switch" id="shield-site" role="switch" aria-checked="true" aria-label="Enabled on this site"></button></label>
+  <div class="pop-stats">
+    <div class="stat"><div class="stat-num" id="shield-page-count">0</div><div class="stat-label">Blocked on this page</div></div>
+    <div class="stat"><div class="stat-num" id="shield-today-count">0</div><div class="stat-label">Blocked today</div></div>
+  </div>
+</div>
+
+<div class="popover menu" id="menu-pop" role="menu" hidden>
+  <button class="menu-item" role="menuitem" data-action="new-tab"><svg class="icon"><use href="#i-plus"/></svg><span>New Tab</span><kbd>Ctrl+T</kbd></button>
+  <div class="menu-sep"></div>
+  <button class="menu-item" role="menuitem" data-action="bookmarks"><svg class="icon"><use href="#i-bookmark"/></svg><span>Bookmarks</span><kbd>Ctrl+Shift+O</kbd></button>
+  <button class="menu-item" role="menuitem" data-action="history"><svg class="icon"><use href="#i-history"/></svg><span>History</span><kbd>Ctrl+H</kbd></button>
+  <button class="menu-item" role="menuitem" data-action="downloads"><svg class="icon"><use href="#i-download"/></svg><span>Downloads</span><kbd>Ctrl+J</kbd></button>
+  <div class="menu-sep"></div>
+  <button class="menu-item" role="menuitem" data-action="find"><svg class="icon"><use href="#i-search"/></svg><span>Find in Page</span><kbd>Ctrl+F</kbd></button>
+  <button class="menu-item" role="menuitem" data-action="toggle-bookmarks-bar"><svg class="icon"><use href="#i-bar"/></svg><span id="menu-bm-label">Hide Bookmarks Bar</span><kbd>Ctrl+Shift+B</kbd></button>
+  <div class="menu-sep"></div>
+  <button class="menu-item" role="menuitem" data-action="settings"><svg class="icon"><use href="#i-settings"/></svg><span>Settings</span><kbd>Ctrl+,</kbd></button>
+</div>
+
+<div class="popover menu ctx" id="ctx-menu" role="menu" hidden></div>
+
+<!-- ============ MODAL ============ -->
+<div class="modal-backdrop" id="modal-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-title" id="modal-title">Edit</div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-actions" id="modal-actions"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="chrome.js"></script>
+</body>
+</html>
