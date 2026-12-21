@@ -10,6 +10,8 @@ Power-user layout features (no AI, no telemetry):
 - **Split View** — show two tabs side by side, with a draggable divider, pane focus, Swap Panes, and Close Split. Toggle with the split toolbar button, the `...` menu, or `Ctrl+Shift+S`.
 - **Reader View** — distraction-free article view for `http://` / `https://` pages, with font, size, and column-width controls. Toggle with the book icon in the address bar or `Ctrl+Alt+R`.
 - **Passwords** — local encrypted vault (`oxide://passwords`) with a master password, auto-lock, generator, CSV import/export, and user-initiated autofill. Private windows cannot use the vault. Toggle with the `...` menu or `Ctrl+Shift+P`.
+- **Command Palette** — `Ctrl+K` (or the `...` menu) searches open tabs, browser actions, bookmarks, recent history, and themes, with URL/search fallbacks. Works on internal pages and live sites, including Split View and Vertical Tabs.
+- **Themes & `.tob` files** — Warm Autumn plus Midnight Slate, Forest Moss, Ember Rose, Nordic Dusk, and Parchment Light. Custom themes live in `themes/` as validated JSON `.tob` files and can be imported or exported from Settings → Appearance.
 
 > **Status:** early MVP. Check the feature list below against what actually builds before relying on any of it.
 
@@ -38,6 +40,8 @@ cargo test             # unit tests
 | macOS | `~/Library/Application Support/oxide-browser/` | `~/Library/Application Support/oxide-browser/` |
 | Linux | `$XDG_CONFIG_HOME/oxide-browser/` (usually `~/.config/oxide-browser/`) | `$XDG_DATA_HOME/oxide-browser/` (usually `~/.local/share/oxide-browser/`) |
 
+Custom themes are stored as individual `.tob` files in `<config dir>/themes/`. The active theme id is saved in `config.toml` as `active_theme` (default `warm-autumn`).
+
 Downloads go to the system Downloads folder.
 
 ## Keyboard shortcuts
@@ -55,6 +59,7 @@ Downloads go to the system Downloads folder.
 | `Ctrl+F` | Find in page |
 | `Ctrl+,` | Settings |
 | `Ctrl+Shift+P` | Passwords |
+| `Ctrl+K` | Command Palette |
 
 ## OS support
 
@@ -97,6 +102,37 @@ git push origin v0.1.0
 | `src/adblock_engine.rs` | `adblock`-crate engine, list updater, allowlist, daily counter |
 | `src/downloads.rs` | Download tracking, filename sanitizing, collision-free paths |
 | `src/vault.rs` | Encrypted local password vault (Argon2id + AES-256-GCM), generator, CSV, origin matching |
+| `src/themes.rs` | Built-in themes, `.tob` validation, custom theme CRUD, atomic export |
+| `src/palette.rs` | Command Palette query matching and ranking |
+
+### `.tob` theme files
+
+A `.tob` file is UTF-8 JSON with a `.tob` extension. Unknown fields are rejected. Colors must be `#RGB` or `#RRGGBB`. Files larger than 32 KiB are rejected.
+
+```json
+{
+  "format": "oxide-theme",
+  "version": 1,
+  "id": "warm-autumn",
+  "name": "Warm Autumn",
+  "author": "Oxide",
+  "description": "Default dark warm autumn palette.",
+  "colors": {
+    "bg": "#1E1510",
+    "surface": "#2A1D14",
+    "surface_2": "#3A2A1D",
+    "deep": "#150E0A",
+    "border": "#54402E",
+    "text": "#F4E8D8",
+    "muted": "#BFA98F",
+    "accent": "#EE8434",
+    "accent_2": "#D4A24C",
+    "olive": "#8FA84B"
+  }
+}
+```
+
+The chrome applies tokens with `document.documentElement.style.setProperty` and escapes theme names with `esc()`. Export writes `<slug>.tob` from Rust into the Downloads folder (temp file + rename) because the chrome webview cannot navigate to `blob:` URLs.
 
 ### Chrome / tab security boundary
 
@@ -116,6 +152,8 @@ The chrome webview is the only view with an IPC handler. It loads the UI through
 - [ ] **Split view:** `Ctrl+Shift+S` opens a second pane. Click a pane to focus it (accent indicator). Drag the divider, double-click to reset 50/50, Swap Panes, Close Split. Closing either split tab exits split cleanly.
 - [ ] **Reader View:** on an article page, `Ctrl+Alt+R` or the book icon opens Reader View. Change font, size, and width, then Exit Reader View to restore the live page.
 - [ ] **Passwords:** `Ctrl+Shift+P` opens `oxide://passwords`. Create a master password, add a login, Reveal/Hide, Copy, lock, and unlock. Generate a password. Export and re-import CSV. On an `https://` page the key icon lists matching logins for that exact origin; Fill populates the form. A private window shows that passwords are unavailable and hides the key icon. Auto-lock timeout in Settings is kept after restart.
+- [ ] **Command Palette:** `Ctrl+K` opens the palette on New Tab and on a live `https://` page, including Split View and Vertical Tabs. The page does not paint over the palette. Arrow keys wrap, Enter runs the selection, Esc or backdrop click closes and restores tab webviews. Search finds tabs, actions, bookmarks, history, and themes. Typing a host offers “Go to …”; other text offers “Search …”.
+- [ ] **Themes:** Settings → Appearance lists built-in and custom themes with swatches. Apply Forest Moss and Parchment Light and confirm Settings, New Tab, Reader View, and the palette stay readable. Duplicate & Customize, edit colors with live preview, Save, Export `.tob` (file lands in Downloads), Import the exported file. Restart keeps the active theme. A private window can switch themes for the session but cannot save, import, or delete custom themes.
 
 ## Known issues
 

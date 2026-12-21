@@ -96,6 +96,11 @@ pub fn data_dir() -> Option<PathBuf> {
     project_dirs().map(|d| d.data_dir().to_path_buf())
 }
 
+/// Directory that stores custom `.tob` theme files (`<config dir>/themes`).
+pub fn themes_dir() -> Option<PathBuf> {
+    config_dir().map(|d| d.join(crate::themes::THEMES_DIR_NAME))
+}
+
 /// The user's Downloads folder, falling back to `<home>/Downloads` and then the temp dir.
 pub fn downloads_dir() -> PathBuf {
     if let Some(dirs) = UserDirs::new() {
@@ -338,6 +343,8 @@ pub struct Config {
     pub vertical_sidebar_collapsed: bool,
     /// Minutes of idle time before the password vault locks. `0` disables auto-lock.
     pub vault_auto_lock_minutes: u32,
+    /// Active theme id (`warm-autumn` by default). Missing custom themes fall back at runtime.
+    pub active_theme: String,
 }
 
 impl Default for Config {
@@ -354,6 +361,7 @@ impl Default for Config {
             tab_layout: TabLayout::Horizontal,
             vertical_sidebar_collapsed: false,
             vault_auto_lock_minutes: crate::vault::DEFAULT_AUTO_LOCK_MINUTES,
+            active_theme: crate::themes::DEFAULT_THEME_ID.to_string(),
         }
     }
 }
@@ -428,6 +436,17 @@ impl Config {
         }
         if self.vault_auto_lock_minutes > 24 * 60 {
             self.vault_auto_lock_minutes = 24 * 60;
+        }
+        let raw = self.active_theme.trim();
+        if raw.contains('/') || raw.contains('\\') || raw.contains("..") {
+            self.active_theme = crate::themes::DEFAULT_THEME_ID.to_string();
+        } else {
+            let slug = crate::themes::slugify(raw);
+            if crate::themes::is_safe_id(&slug) {
+                self.active_theme = slug;
+            } else {
+                self.active_theme = crate::themes::DEFAULT_THEME_ID.to_string();
+            }
         }
         let mut seen = Vec::new();
         for site in &self.adblock_allowlist {
@@ -525,6 +544,7 @@ mod tests {
         assert_eq!(c.tab_layout, TabLayout::Horizontal);
         assert!(!c.vertical_sidebar_collapsed);
         assert_eq!(c.vault_auto_lock_minutes, 15);
+        assert_eq!(c.active_theme, "warm-autumn");
     }
 
     #[test]
@@ -578,6 +598,7 @@ mod tests {
             https_only: true,
             tab_layout: TabLayout::Vertical,
             vertical_sidebar_collapsed: true,
+            active_theme: "forest-moss".into(),
             ..Config::default()
         };
         c.allowlist_add("https://www.Example.com/page");
@@ -611,6 +632,7 @@ mod tests {
         assert_eq!(c.tab_layout, TabLayout::Horizontal);
         assert!(!c.vertical_sidebar_collapsed);
         assert_eq!(c.vault_auto_lock_minutes, 15);
+        assert_eq!(c.active_theme, "warm-autumn");
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
     }
 
@@ -695,6 +717,32 @@ mod tests {
         assert!(toml::from_str::<Config>("search_engine = \"altavista\"").is_err());
         let json = serde_json::to_string(&SearchEngine::Brave).unwrap();
         assert_eq!(json, "\"brave\"");
+    }
+
+    #[test]
+    fn active_theme_round_trip_and_fallback() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.active_theme, "warm-autumn");
+        let c: Config = toml::from_str("active_theme = \"Forest Moss\"").unwrap();
+        let mut c = c;
+        c.normalize();
+        assert_eq!(c.active_theme, "forest-moss");
+        let mut c = Config {
+            active_theme: "../etc/passwd".into(),
+            ..Config::default()
+        };
+        c.normalize();
+        assert_eq!(c.active_theme, "warm-autumn");
+
+        let path = temp_path("theme");
+        let cfg = Config {
+            active_theme: "midnight-slate".into(),
+            ..Config::default()
+        };
+        cfg.save_to_path(&path).unwrap();
+        let loaded = Config::load_from_path(&path).unwrap();
+        assert_eq!(loaded.active_theme, "midnight-slate");
+        fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
     }
 
     #[test]

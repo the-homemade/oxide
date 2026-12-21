@@ -22,6 +22,7 @@ use crate::layout::{self, LayoutInput};
 use crate::reader::{self, ReaderArticle, ReaderPrefs};
 use crate::storage::{SessionTab, Storage};
 use crate::tabs::{CloseOutcome, InternalPage, NavTarget, SplitPane, TabId, TabManager, ZoomDirection};
+use crate::themes::{self, ThemeDraft, ThemeStore};
 use crate::vault::{self, GeneratorOptions, Vault, VaultStatus};
 use zeroize::Zeroize;
 use crate::webview::{self, AssetRoots, EventSink, HostEvent, RequestHooks, Shortcut, WindowHost};
@@ -66,6 +67,7 @@ pub struct Shared {
     pub roots: AssetRoots,
     pub shortcuts_path: Option<PathBuf>,
     pub vault: Vault,
+    pub themes: ThemeStore,
 }
 
 struct BrowserWindow {
@@ -405,6 +407,11 @@ pub fn run(start_private: bool) -> Result<(), String> {
             roots: AssetRoots::locate(),
             shortcuts_path: shortcuts_file(),
             vault,
+            themes: ThemeStore::load(
+                config::themes_dir().unwrap_or_else(|| {
+                    std::env::temp_dir().join(crate::brand::APP_DIR_NAME).join("themes")
+                }),
+            ),
         },
         windows: HashMap::new(),
         normal_context,
@@ -977,6 +984,160 @@ impl App {
         }
     }
 
+    fn send_themes(&mut self, wid: WindowId) {
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+        let active = self.config_for(wid).active_theme.clone();
+        let catalog = self.shared.themes.catalog(&active, private);
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ChromeEvent::Themes { catalog });
+        }
+    }
+
+    fn broadcast_themes(&mut self) {
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.send_themes(id);
+        }
+    }
+
+    fn theme_error(&mut self, wid: WindowId, err: themes::ThemeError) {
+        tracing::warn!(error = %err, "theme command failed");
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ChromeEvent::Error { message: err.to_string() });
+        }
+    }
+
+    fn apply_theme(&mut self, wid: WindowId, id: &str) {
+        let theme = self.shared.themes.resolve(id);
+        self.config_for_mut(wid).active_theme = theme.id.clone();
+        if self.persist_disk(wid) && themes::theme_persist_allowed(self.window_is_private(wid)) {
+            if let Err(e) = self.shared.config.save() {
+                tracing::warn!(error = %e, "could not save active theme");
+            }
+            self.broadcast_settings();
+            self.broadcast_themes();
+        } else {
+            self.send_settings(wid);
+            self.send_themes(wid);
+        }
+    }
+
+    fn reject_private_theme_edit(&mut self, wid: WindowId) -> bool {
+        if self.window_is_private(wid) {
+            self.theme_error(wid, themes::ThemeError::PrivateBlocked);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn save_theme(&mut self, wid: WindowId, draft: ThemeDraft) {
+        if self.reject_private_theme_edit(wid) {
+            return;
+        }
+        match self.shared.themes.save_draft(draft) {
+            Ok(theme) => {
+                self.config_for_mut(wid).active_theme = theme.id.clone();
+                if self.persist_disk(wid) {
+                    let _ = self.shared.config.save();
+                }
+                self.broadcast_settings();
+                self.broadcast_themes();
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::Toast { message: format!("Saved theme “{}”", theme.name) });
+                }
+            }
+            Err(e) => self.theme_error(wid, e),
+        }
+    }
+
+    fn delete_theme(&mut self, wid: WindowId, id: &str) {
+        if self.reject_private_theme_edit(wid) {
+            return;
+        }
+        match self.shared.themes.delete_custom(id) {
+            Ok(()) => {
+                if self.shared.config.active_theme == id {
+                    self.shared.config.active_theme = themes::DEFAULT_THEME_ID.to_string();
+                }
+                for w in self.windows.values_mut() {
+                    if let Some(cfg) = w.private_config.as_mut() {
+                        if cfg.active_theme == id {
+                            cfg.active_theme = themes::DEFAULT_THEME_ID.to_string();
+                        }
+                    }
+                }
+                if self.persist_disk(wid) {
+                    let _ = self.shared.config.save();
+                }
+                self.broadcast_settings();
+                self.broadcast_themes();
+            }
+            Err(e) => self.theme_error(wid, e),
+        }
+    }
+
+    fn duplicate_theme(&mut self, wid: WindowId, id: &str) {
+        if self.reject_private_theme_edit(wid) {
+            return;
+        }
+        match self.shared.themes.duplicate(id) {
+            Ok(theme) => {
+                self.broadcast_themes();
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::Toast {
+                        message: format!("Duplicated as “{}”", theme.name),
+                    });
+                }
+            }
+            Err(e) => self.theme_error(wid, e),
+        }
+    }
+
+    fn export_theme(&mut self, wid: WindowId, id: &str) {
+        let Some(theme) = self.shared.themes.get(id).or_else(|| {
+            let active = self.config_for(wid).active_theme.clone();
+            self.shared.themes.get(&active)
+        }) else {
+            self.theme_error(wid, themes::ThemeError::NotFound(id.into()));
+            return;
+        };
+        match themes::export_theme_to_dir(&theme, &config::downloads_dir()) {
+            Ok(path) => {
+                let path_str = path.display().to_string();
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::ThemeExported { path: path_str.clone() });
+                    w.emit(ChromeEvent::Toast {
+                        message: format!("Exported theme to {path_str}"),
+                    });
+                }
+            }
+            Err(e) => self.theme_error(wid, e),
+        }
+    }
+
+    fn import_theme(&mut self, wid: WindowId, contents: &str) {
+        if self.reject_private_theme_edit(wid) {
+            return;
+        }
+        match self.shared.themes.import_tob(contents) {
+            Ok(theme) => {
+                self.config_for_mut(wid).active_theme = theme.id.clone();
+                if self.persist_disk(wid) {
+                    let _ = self.shared.config.save();
+                }
+                self.broadcast_settings();
+                self.broadcast_themes();
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::Toast {
+                        message: format!("Imported theme “{}”", theme.name),
+                    });
+                }
+            }
+            Err(e) => self.theme_error(wid, e),
+        }
+    }
+
     fn broadcast_settings(&mut self) {
         debug_assert!(!broadcast_settings_includes_private());
         let ids: Vec<WindowId> = self
@@ -1470,6 +1631,7 @@ impl App {
                 self.send_adblock_stats(wid);
                 self.send_vault_state(wid);
                 self.send_origin_matches(wid);
+                self.send_themes(wid);
                 tracing::info!(elapsed_ms = self.started.elapsed().as_millis() as u64, "UI ready");
             }
             IpcCommand::NewTab { url } => {
@@ -2094,6 +2256,13 @@ impl App {
             IpcCommand::SaveVaultLogin { url, username, password } => {
                 self.vault_add(wid, "", &url, &username, password.as_str(), "")
             }
+            IpcCommand::GetThemes => self.send_themes(wid),
+            IpcCommand::ApplyTheme { id } => self.apply_theme(wid, &id),
+            IpcCommand::SaveTheme { theme } => self.save_theme(wid, *theme),
+            IpcCommand::DeleteTheme { id } => self.delete_theme(wid, &id),
+            IpcCommand::DuplicateTheme { id } => self.duplicate_theme(wid, &id),
+            IpcCommand::ExportTheme { id } => self.export_theme(wid, &id),
+            IpcCommand::ImportTheme { contents } => self.import_theme(wid, &contents),
         }
     }
 
@@ -2480,6 +2649,15 @@ impl App {
             Shortcut::ToggleReaderView => self.on_command(target, wid, IpcCommand::ToggleReaderView),
             Shortcut::Passwords => {
                 self.on_command(target, wid, IpcCommand::OpenInternalPage { page: InternalPage::Passwords })
+            }
+            Shortcut::CommandPalette => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.overlay = true;
+                    let cfg = w.config(&self.shared.config).clone();
+                    w.relayout(&cfg);
+                    let _ = w.chrome.focus();
+                }
+                ui_action(self, "commandpalette");
             }
         }
     }
@@ -3107,6 +3285,8 @@ mod tests {
         let merged = merge_settings(&c, &json!({"tab_layout": "vertical", "vertical_sidebar_collapsed": true})).unwrap();
         assert_eq!(merged.tab_layout, crate::config::TabLayout::Vertical);
         assert!(merged.vertical_sidebar_collapsed);
+        let merged = merge_settings(&c, &json!({"active_theme": "Forest Moss"})).unwrap();
+        assert_eq!(merged.active_theme, "forest-moss");
     }
 
     #[test]
@@ -3142,6 +3322,10 @@ mod tests {
         assert!(!broadcast_settings_includes_private());
         assert!(!vault_access_allowed(true));
         assert!(vault_access_allowed(false));
+        assert!(!themes::theme_edits_allowed(true));
+        assert!(themes::theme_edits_allowed(false));
+        assert!(!themes::theme_persist_allowed(true));
+        assert!(themes::theme_persist_allowed(false));
     }
 
     #[test]

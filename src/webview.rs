@@ -330,6 +330,7 @@ pub enum Shortcut {
     ToggleSplitView,
     ToggleReaderView,
     Passwords,
+    CommandPalette,
 }
 
 /// Matches a key press given modifier state and a key name.
@@ -373,6 +374,7 @@ pub fn match_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<S
         "v" if shift => Shortcut::ToggleTabLayout,
         "s" if shift => Shortcut::ToggleSplitView,
         "p" if shift => Shortcut::Passwords,
+        "k" if !shift => Shortcut::CommandPalette,
         "," | "comma" => Shortcut::Settings,
         "n" if shift => Shortcut::NewPrivateWindow,
         "n" => Shortcut::NewWindow,
@@ -1359,6 +1361,8 @@ mod tests {
         assert_eq!(match_shortcut(true, false, false, "r"), Some(Shortcut::Reload));
         assert_eq!(match_shortcut(true, true, false, "p"), Some(Shortcut::Passwords));
         assert_eq!(match_shortcut(true, false, false, "p"), None);
+        assert_eq!(match_shortcut(true, false, false, "k"), Some(Shortcut::CommandPalette));
+        assert_eq!(match_shortcut(true, true, false, "k"), None);
     }
 
     #[test]

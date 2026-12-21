@@ -21,8 +21,10 @@
  *   {cmd:"NewPrivateWindow"}                 {cmd:"GetNewTabData"}
  *   {cmd:"SaveShortcuts", shortcuts:[{title,url}]}
  *   {cmd:"OpenInternalPage", page:"newtab"|"settings"|"history"|"bookmarks"|"downloads"}
- *   {cmd:"SetChromeOverlay", open, height?}  popover/menu/modal/find bar open -> expand chrome
+ *   {cmd:"SetChromeOverlay", open, height?}  popover/menu/modal/palette/find bar open -> expand chrome
  *   {cmd:"SetChromeLayout", top_height}      tab strip + toolbar (+ bookmarks bar), CSS px
+ *   {cmd:"GetThemes"} {cmd:"ApplyTheme", id} {cmd:"SaveTheme", theme} {cmd:"DeleteTheme", id}
+ *   {cmd:"DuplicateTheme", id} {cmd:"ExportTheme", id} {cmd:"ImportTheme", contents}
  *
  * Rust -> Chrome: Rust evaluates window.__OXIDE_EVENT__(event) and also fires the "oxide"
  *   CustomEvent on window. event is a FLAT object with an "event" field:
@@ -34,6 +36,7 @@
  *   AdblockStats {enabled, site_enabled, host, page_blocked, blocked_today, request_blocking_supported}
  *   NewTabData {shortcuts:[{title,url}], most_visited}
  *   Shortcut {action}   FindResult {query, ...optional counts}   Toast {message}   Error {message}
+ *   Themes {catalog:{themes,active,private,can_edit}}   ThemeExported {path}
  *   window.__oxide.dispatch(event) is also provided and accepts the {event:...} shape as well
  *   as the generic {type, payload} shape.
  *
@@ -101,6 +104,7 @@
     ["Toggle split view", ["Ctrl", "Shift", "S"]],
     ["Reader view", ["Ctrl", "Alt", "R"]],
     ["Passwords", ["Ctrl", "Shift", "P"]],
+    ["Command Palette", ["Ctrl", "K"]],
   ];
 
   function internalPageOf(url) {
@@ -223,6 +227,7 @@
     tabLayout: (v) => ["tab_layout", v],
     verticalSidebarCollapsed: (v) => ["vertical_sidebar_collapsed", !!v],
     vaultAutoLockMinutes: (v) => ["vault_auto_lock_minutes", Number(v)],
+    activeTheme: (v) => ["active_theme", v],
   };
 
   function saveShortcutsNative() {
@@ -283,6 +288,13 @@
       case "shortcuts.save": saveShortcutsNative(); return true;
       case "internal.open": return sendCmd("OpenInternalPage", { page: p.page });
       case "window.private": return sendCmd("NewPrivateWindow");
+      case "themes.get": return sendCmd("GetThemes");
+      case "themes.apply": return sendCmd("ApplyTheme", { id: p.id });
+      case "themes.save": return sendCmd("SaveTheme", { theme: p.theme });
+      case "themes.delete": return sendCmd("DeleteTheme", { id: p.id });
+      case "themes.duplicate": return sendCmd("DuplicateTheme", { id: p.id });
+      case "themes.export": return sendCmd("ExportTheme", { id: p.id });
+      case "themes.import": return sendCmd("ImportTheme", { contents: p.contents || "" });
       case "zoom": return sendCmd("Zoom", { direction: p.direction });
       case "find.query": return sendCmd("FindInPage", { query: p.query || "", forward: true, close: false });
       case "find.next": return sendCmd("FindInPage", { query: ui.findQuery || "", forward: true, close: false });
@@ -354,6 +366,7 @@
     tabLayout: "horizontal",
     verticalSidebarCollapsed: false,
     vaultAutoLockMinutes: 15,
+    activeTheme: "warm-autumn",
   };
 
   const state = {
@@ -375,6 +388,8 @@
     reader: { active: false, article: null, prefs: { font: "sans", font_size: 18, width: "medium" } },
     readers: {},
     vault: { state: "uninitialized", private: false, available: true, autoLockMinutes: 15, entries: [], matches: [], origin: null, revealed: {}, generated: null },
+    themes: [],
+    themeCanEdit: true,
   };
 
   const ui = {
@@ -389,6 +404,13 @@
     histSearch: "",
     dlSearch: "",
     lastChromeHeight: -1,
+    paletteOpen: false,
+    paletteQuery: "",
+    paletteIndex: 0,
+    paletteItems: [],
+    themeEditorOpen: false,
+    themePreview: null,
+    accentOverride: null,
   };
 
   function activeTab() { return state.tabs.find((t) => t.id === state.activeTabId) || state.tabs[0] || null; }
@@ -475,6 +497,8 @@
     if (c.verticalSidebarCollapsed != null) o.verticalSidebarCollapsed = !!c.verticalSidebarCollapsed;
     if (c.vault_auto_lock_minutes != null) o.vaultAutoLockMinutes = Number(c.vault_auto_lock_minutes);
     if (c.vaultAutoLockMinutes != null) o.vaultAutoLockMinutes = Number(c.vaultAutoLockMinutes);
+    if (c.active_theme != null) o.activeTheme = String(c.active_theme);
+    if (c.activeTheme != null) o.activeTheme = String(c.activeTheme);
     return o;
   }
   function titleForUrl(url) {
@@ -751,6 +775,10 @@
         break;
       case "VaultExported": toast("Exported passwords to " + (ev.path || "Downloads")); return;
       case "VaultFilled": break;
+      case "Themes":
+        applyThemeCatalog(ev.catalog || ev);
+        break;
+      case "ThemeExported": toast("Exported theme to " + (ev.path || "Downloads")); return;
       case "Toast": toast(ev.message || ""); return;
       case "Error": toast(ev.message || "Something went wrong"); return;
       default: console.warn("[oxide] unknown event", name); return;
@@ -775,6 +803,7 @@
     else if (["togglebookmarksbar", "bookmarksbar"].includes(a)) toggleBookmarksBar();
     else if (["bookmark", "togglebookmark", "bookmarkpage"].includes(a)) toggleBookmark();
     else if (["menu"].includes(a)) togglePopover($("#menu-pop"), $("#menu-btn"));
+    else if (["commandpalette", "palette", "commands"].includes(a)) openPalette();
     else console.warn("[oxide] unknown shortcut action", action);
   }
 
@@ -1253,7 +1282,7 @@
     if (page === "bookmarks") sendCmd("GetBookmarks");
     else if (page === "history") sendCmd("GetHistory");
     else if (page === "downloads") sendCmd("GetDownloads");
-    else if (page === "settings") { sendCmd("GetSettings"); sendCmd("GetHistory"); }
+    else if (page === "settings") { sendCmd("GetSettings"); sendCmd("GetHistory"); sendCmd("GetThemes"); }
     else if (page === "newtab") sendCmd("GetNewTabData");
     else if (page === "passwords") sendCmd("GetVaultState");
   }
@@ -1262,7 +1291,7 @@
   // expand over the page area and draw it (SetChromeOverlay).
   let lastOverlay = null;
   function syncOverlay() {
-    const open = !$("#shield-pop").hidden || !$("#menu-pop").hidden || !$("#ctx-menu").hidden || !$("#password-pop").hidden || modalOpen();
+    const open = !$("#shield-pop").hidden || !$("#menu-pop").hidden || !$("#ctx-menu").hidden || !$("#password-pop").hidden || modalOpen() || ui.paletteOpen || ui.themeEditorOpen;
     document.documentElement.classList.toggle("overlay-open", open);
     if (open !== lastOverlay) { lastOverlay = open; sendIpc("chrome.overlay", { open }); }
   }
@@ -1605,14 +1634,18 @@
     renderBookmarksBar();
     renderContent();
     renderFind();
+    if (ui.paletteOpen) renderPaletteResults();
     updateLayout(false);
     syncOverlay();
     demoSave();
   }
 
   function applyAppearance() {
-    const a = ACCENTS.some((x) => x.id === state.settings.accent) ? state.settings.accent : "burnt-orange";
-    document.documentElement.setAttribute("data-accent", a);
+    applyThemeTokens(ui.themePreview || currentTheme());
+    if (!ui.themePreview && ui.accentOverride) {
+      document.documentElement.style.setProperty("--accent", ui.accentOverride);
+    }
+    document.documentElement.removeAttribute("data-accent");
   }
 
   // ---------------------------- New tab ----------------------------
@@ -1678,8 +1711,7 @@
         "</div>";
     } else if (ui.settingsSection === "appearance") {
       html += "<h2>Appearance</h2>";
-      html += '<div class="card"><h3>Accent color</h3><p class="card-desc">Pick an autumn accent. Changes apply instantly.</p>' +
-        '<div class="swatches">' + ACCENTS.map((a) => '<button class="swatch' + (s.accent === a.id ? " active" : "") + '" data-accent-pick="' + a.id + '" style="--sw:' + a.color + '" title="' + a.name + '" aria-label="' + a.name + '"></button>').join("") + "</div></div>";
+      html += renderThemeGallery();
       html += '<div class="card"><h3>Toolbar</h3>' +
         row("Show bookmarks bar", "Toggle anytime with Ctrl+Shift+B.", switchHtml("bookmarksBarVisible", s.bookmarksBarVisible)) +
         "</div>";
@@ -1693,8 +1725,6 @@
           [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200].map((p) => '<option value="' + (p / 100) + '"' + (zoomPct === p ? " selected" : "") + ">" + p + "%</option>").join("") +
           "</select>") +
         "</div>";
-      html += '<div class="card"><h3>Theme</h3><p class="card-desc">Oxide uses a warm dark autumn theme.</p>' +
-        row("Color mode", "", segmented("theme", [["dark", "Dark autumn"]], "dark")) + "</div>";
     } else if (ui.settingsSection === "privacy") {
       html += "<h2>Privacy</h2>";
       html += '<div class="card"><h3>Blocking</h3><p class="card-desc">Built-in protection against ads and trackers.</p>' +
@@ -2428,6 +2458,7 @@
       closePopovers();
       switch (b.dataset.action) {
         case "new-tab": newTab(); break;
+        case "command-palette": openPalette(); break;
         case "bookmarks": openUrl("oxide://bookmarks", "current"); break;
         case "history": openUrl("oxide://history", "current"); break;
         case "downloads": openUrl("oxide://downloads", "current"); break;
@@ -2544,7 +2575,14 @@
       const seg = e.target.closest(".segmented button");
       if (seg) { const key = seg.parentElement.dataset.settingSeg; if (key !== "theme") setSetting(key, seg.dataset.value); return; }
       const acc = e.target.closest("[data-accent-pick]");
-      if (acc) { setSetting("accent", acc.dataset.accentPick); return; }
+      if (acc) {
+        const preset = ACCENTS.find((x) => x.id === acc.dataset.accentPick);
+        ui.accentOverride = preset ? preset.color : null;
+        setSetting("accent", acc.dataset.accentPick);
+        applyAppearance();
+        return;
+      }
+      if (handleThemeSettingsClick(e)) return;
       const act = e.target.closest("[data-action]");
       if (act && act.dataset.action === "clear-history") clearHistoryConfirm();
       if (act && act.dataset.action === "clear-cookies") {
@@ -2679,6 +2717,8 @@
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key;
       if (key === "Escape") {
+        if (ui.paletteOpen) { closePalette(); return; }
+        if (ui.themeEditorOpen) { closeThemeEditor(true); return; }
         if (modalOpen()) { closeModal(); return; }
         if (openPop) { closePopovers(); return; }
         if (ui.findOpen) { closeFind(); return; }
@@ -2698,6 +2738,7 @@
       if (k === "t") { e.preventDefault(); newTab(); return; }
       if (k === "w") { e.preventDefault(); const t = activeTab(); if (t) closeTab(t.id); return; }
       if (k === "l") { e.preventDefault(); focusAddress(); return; }
+      if (k === "k" && !e.shiftKey && !e.altKey) { e.preventDefault(); if (ui.paletteOpen) closePalette(); else openPalette(); return; }
       if (k === "f") { e.preventDefault(); openFind(); return; }
       if (k === "r" && e.altKey) { e.preventDefault(); sendIpc("reader.toggle"); return; }
       if (k === "r" && !e.altKey) { e.preventDefault(); navAction("reload"); return; }
@@ -2826,16 +2867,475 @@
     }
   }
 
+  // ======================================================================
+  // Themes
+  // ======================================================================
+  const THEME_TOKENS = [
+    ["bg", "--bg", "Background"],
+    ["surface", "--surface", "Surface"],
+    ["surface_2", "--surface-2", "Surface 2"],
+    ["deep", "--deep", "Deep"],
+    ["border", "--border", "Border"],
+    ["text", "--text", "Text"],
+    ["muted", "--muted", "Muted"],
+    ["accent", "--accent", "Accent"],
+    ["accent_2", "--accent-2", "Accent 2"],
+    ["olive", "--olive", "Olive"],
+  ];
+  const BUILTIN_THEMES = [
+    { format: "oxide-theme", version: 1, id: "warm-autumn", name: "Warm Autumn", author: "Oxide", description: "Default dark warm autumn palette.", builtin: true, colors: { bg: "#1E1510", surface: "#2A1D14", surface_2: "#3A2A1D", deep: "#150E0A", border: "#54402E", text: "#F4E8D8", muted: "#BFA98F", accent: "#EE8434", accent_2: "#D4A24C", olive: "#8FA84B" } },
+    { format: "oxide-theme", version: 1, id: "midnight-slate", name: "Midnight Slate", author: "Oxide", description: "Cool blue-gray dark theme with high-contrast text.", builtin: true, colors: { bg: "#12161C", surface: "#1B222C", surface_2: "#273140", deep: "#0C1015", border: "#3A4658", text: "#E8EEF6", muted: "#9AABBE", accent: "#6EA8D8", accent_2: "#8BB8C9", olive: "#7BA38A" } },
+    { format: "oxide-theme", version: 1, id: "forest-moss", name: "Forest Moss", author: "Oxide", description: "Deep woodland greens with a moss accent.", builtin: true, colors: { bg: "#12180F", surface: "#1C2618", surface_2: "#2A3822", deep: "#0C100A", border: "#3E5234", text: "#E8F0DC", muted: "#A8B894", accent: "#8FBF5A", accent_2: "#C4B06A", olive: "#6F9A4A" } },
+    { format: "oxide-theme", version: 1, id: "ember-rose", name: "Ember Rose", author: "Oxide", description: "Warm dusk reds with a rose-gold highlight.", builtin: true, colors: { bg: "#1A1214", surface: "#2A1A1E", surface_2: "#3A242A", deep: "#120C0E", border: "#5A3840", text: "#F6E6E4", muted: "#C4A09A", accent: "#E06A6A", accent_2: "#D4A07A", olive: "#A3A86A" } },
+    { format: "oxide-theme", version: 1, id: "nordic-dusk", name: "Nordic Dusk", author: "Oxide", description: "Muted violet dusk with readable cool text.", builtin: true, colors: { bg: "#16141C", surface: "#221F2C", surface_2: "#2E2A3C", deep: "#0E0C14", border: "#45405A", text: "#EDE8F4", muted: "#B0A8C0", accent: "#9B8AD4", accent_2: "#C4A0D4", olive: "#7A9E9A" } },
+    { format: "oxide-theme", version: 1, id: "parchment-light", name: "Parchment Light", author: "Oxide", description: "Warm paper light theme with dark ink text.", builtin: true, colors: { bg: "#F4EDE0", surface: "#EBE1D0", surface_2: "#DFD2BC", deep: "#E4D8C4", border: "#C4B49A", text: "#2A2118", muted: "#6E5E4C", accent: "#C45C26", accent_2: "#8A6A28", olive: "#5A7A32" } },
+  ];
+
+  function normalizeHex(input) {
+    const s = String(input || "").trim();
+    const m = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(s);
+    if (!m) return "";
+    let hex = m[1];
+    if (hex.length === 3) hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+    return "#" + hex.toUpperCase();
+  }
+  function hexLuminance(hex) {
+    const n = normalizeHex(hex);
+    if (!n) return 0;
+    const r = parseInt(n.slice(1, 3), 16) / 255;
+    const g = parseInt(n.slice(3, 5), 16) / 255;
+    const b = parseInt(n.slice(5, 7), 16) / 255;
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  function applyThemeTokens(theme) {
+    if (!theme || !theme.colors) return;
+    THEME_TOKENS.forEach(([key, cssVar]) => {
+      const hex = normalizeHex(theme.colors[key]);
+      if (hex) document.documentElement.style.setProperty(cssVar, hex);
+    });
+    const light = hexLuminance(theme.colors.bg) > 0.55;
+    document.documentElement.style.colorScheme = light ? "light" : "dark";
+    document.documentElement.classList.toggle("theme-light", light);
+  }
+  function currentTheme() {
+    const id = state.settings.activeTheme || "warm-autumn";
+    return (state.themes || []).find((t) => t.id === id) || BUILTIN_THEMES.find((t) => t.id === id) || BUILTIN_THEMES[0];
+  }
+  function applyThemeCatalog(catalog) {
+    const themes = Array.isArray(catalog.themes) ? catalog.themes : BUILTIN_THEMES;
+    state.themes = themes.map((t) => Object.assign({ builtin: false, author: "", description: "" }, t, { colors: Object.assign({}, t.colors || {}) }));
+    if (catalog.active) state.settings.activeTheme = String(catalog.active);
+    state.themeCanEdit = catalog.can_edit !== false && !state.private;
+    ui.accentOverride = null;
+    applyAppearance();
+  }
+  function themeById(id) {
+    return (state.themes || []).find((t) => String(t.id) === String(id)) || null;
+  }
+  function canEditThemes() {
+    return !state.private && state.themeCanEdit !== false;
+  }
+  function renderThemeGallery() {
+    const themes = (state.themes && state.themes.length) ? state.themes : BUILTIN_THEMES;
+    const active = state.settings.activeTheme || "warm-autumn";
+    const edit = canEditThemes();
+    let html = '<div class="card"><h3>Themes</h3><p class="card-desc">Apply a built-in palette or a custom <code>.tob</code> theme. Colors are applied as CSS tokens only.</p>';
+    html += '<div class="theme-toolbar">';
+    html += '<button class="btn small" data-theme-act="import"' + (edit ? "" : " disabled") + ">Import .tob</button>";
+    html += '<button class="btn small" data-theme-act="export-current">Export current .tob</button>';
+    html += '<button class="btn small" data-theme-act="new"' + (edit ? "" : " disabled") + ">New custom theme</button>";
+    html += "</div>";
+    if (state.private) html += '<p class="card-desc">Private windows can switch themes for this session. Saving, importing, and deleting custom themes is disabled.</p>';
+    html += '<div class="theme-grid">';
+    html += themes.map((t) => {
+      const c = t.colors || {};
+      const sw = ["bg", "surface", "accent", "accent_2", "olive", "text"].map((k) => '<span style="background:' + esc(normalizeHex(c[k]) || "#000000") + '"></span>').join("");
+      const isActive = t.id === active;
+      return '<article class="theme-card' + (isActive ? " active" : "") + '" data-theme-id="' + esc(t.id) + '">' +
+        '<div class="theme-swatches">' + sw + "</div>" +
+        "<h4>" + esc(t.name || t.id) + "</h4>" +
+        '<div class="theme-meta">' + esc(t.author || "Unknown") + (t.description ? " · " + esc(t.description) : "") + "</div>" +
+        '<div class="theme-badges"><span class="theme-badge">' + (t.builtin ? "Built-in" : "Custom") + "</span>" +
+        (isActive ? '<span class="theme-badge active">Active</span>' : "") + "</div>" +
+        '<div class="theme-actions">' +
+        '<button class="btn small" data-theme-act="apply">Apply</button>' +
+        '<button class="btn small" data-theme-act="duplicate"' + (edit ? "" : " disabled") + ">Duplicate &amp; Customize</button>" +
+        (!t.builtin ? '<button class="btn small" data-theme-act="edit"' + (edit ? "" : " disabled") + ">Edit</button>" : "") +
+        (!t.builtin ? '<button class="btn small" data-theme-act="delete"' + (edit ? "" : " disabled") + ">Delete</button>" : "") +
+        '<button class="btn small" data-theme-act="export">Export .tob</button>' +
+        "</div></article>";
+    }).join("");
+    html += "</div></div>";
+    html += '<div class="card"><h3>Accent color</h3><p class="card-desc">Optional accent override on top of the active theme.</p>' +
+      '<div class="swatches">' + ACCENTS.map((a) => '<button class="swatch' + (state.settings.accent === a.id ? " active" : "") + '" data-accent-pick="' + a.id + '" style="--sw:' + a.color + '" title="' + a.name + '" aria-label="' + a.name + '"></button>').join("") + "</div></div>";
+    return html;
+  }
+  function handleThemeSettingsClick(e) {
+    const toolbar = e.target.closest("[data-theme-act]");
+    if (!toolbar) return false;
+    const act = toolbar.dataset.themeAct;
+    const card = toolbar.closest("[data-theme-id]");
+    const id = card ? card.dataset.themeId : (state.settings.activeTheme || "warm-autumn");
+    if (act === "import") { const inp = $("#theme-import-input"); if (inp) inp.click(); return true; }
+    if (act === "export-current") { exportTheme(state.settings.activeTheme || "warm-autumn"); return true; }
+    if (act === "new") { openThemeEditor(null); return true; }
+    if (act === "apply") { applyThemeId(id); return true; }
+    if (act === "duplicate") { duplicateTheme(id); return true; }
+    if (act === "edit") { openThemeEditor(themeById(id)); return true; }
+    if (act === "delete") { deleteTheme(id); return true; }
+    if (act === "export") { exportTheme(id); return true; }
+    return true;
+  }
+  function applyThemeId(id) {
+    ui.accentOverride = null;
+    ui.themePreview = null;
+    state.settings.activeTheme = id;
+    sendIpc("themes.apply", { id });
+    if (demoMode) applyThemeCatalog({ themes: state.themes.length ? state.themes : BUILTIN_THEMES, active: id, private: !!state.private, can_edit: canEditThemes() });
+    renderAll();
+  }
+  function exportTheme(id) {
+    sendIpc("themes.export", { id });
+    if (demoMode) toast("Export writes a .tob file from the native app");
+  }
+  function duplicateTheme(id) {
+    if (!canEditThemes()) { toast("Custom themes cannot be changed in a private window"); return; }
+    sendIpc("themes.duplicate", { id });
+    if (demoMode) {
+      const src = themeById(id) || currentTheme();
+      const copy = clone(src);
+      copy.builtin = false;
+      copy.id = (src.id || "theme") + "-copy";
+      copy.name = (src.name || "Theme") + " Copy";
+      state.themes = (state.themes || []).concat([copy]);
+      openThemeEditor(copy);
+    }
+  }
+  function deleteTheme(id) {
+    if (!canEditThemes()) { toast("Custom themes cannot be changed in a private window"); return; }
+    const theme = themeById(id);
+    if (!theme || theme.builtin) return;
+    confirmModal("Delete theme", "Delete “" + theme.name + "”? This cannot be undone.", "Delete", () => {
+      sendIpc("themes.delete", { id });
+      if (demoMode) {
+        state.themes = state.themes.filter((t) => t.id !== id);
+        if (state.settings.activeTheme === id) state.settings.activeTheme = "warm-autumn";
+        renderAll();
+      }
+    });
+  }
+  function openThemeEditor(theme) {
+    if (!canEditThemes() && theme && !theme.builtin) { toast("Custom themes cannot be changed in a private window"); return; }
+    if (!canEditThemes() && !theme) { toast("Custom themes cannot be created in a private window"); return; }
+    const base = theme ? clone(theme) : clone(currentTheme());
+    if (!theme) {
+      base.id = "";
+      base.name = "Custom Theme";
+      base.author = "";
+      base.description = "";
+      base.builtin = false;
+    }
+    ui.themeEditorOpen = true;
+    ui.themeEditorDraft = base;
+    ui.themeEditorOriginal = clone(currentTheme());
+    ui.themePreview = clone(base);
+    renderThemeEditor();
+    applyAppearance();
+    syncOverlay();
+  }
+  function renderThemeEditor() {
+    const d = ui.themeEditorDraft;
+    if (!d) return;
+    const body = $("#theme-editor-body");
+    const actions = $("#theme-editor-actions");
+    $("#theme-editor-title").textContent = d.id ? "Edit theme" : "New custom theme";
+    let html = '<p class="theme-preview-note">Live preview updates the chrome as you edit. Save writes a custom <code>.tob</code> theme.</p>';
+    html += fieldHtml("theme-name", "Name", d.name, "Theme name");
+    html += fieldHtml("theme-author", "Author", d.author, "Author");
+    html += fieldHtml("theme-desc", "Description", d.description, "Short description");
+    html += '<div class="theme-token-grid">';
+    THEME_TOKENS.forEach(([key, , label]) => {
+      const hex = normalizeHex(d.colors[key]) || "#000000";
+      html += '<label class="theme-token"><input type="color" data-theme-color="' + key + '" value="' + esc(hex) + '"><span>' + esc(label) + '</span><input class="text-field" data-theme-hex="' + key + '" value="' + esc(hex) + '" spellcheck="false"></label>';
+    });
+    html += "</div>";
+    body.innerHTML = html;
+    actions.innerHTML = '<button class="btn" data-theme-ed="reset">Reset</button><span class="spacer"></span><button class="btn" data-theme-ed="cancel">Cancel</button><button class="btn primary" data-theme-ed="save">Save as Custom Theme</button>';
+    $("#theme-editor-backdrop").hidden = false;
+  }
+  function closeThemeEditor(restore) {
+    ui.themeEditorOpen = false;
+    ui.themePreview = null;
+    $("#theme-editor-backdrop").hidden = true;
+    if (restore) applyAppearance();
+    syncOverlay();
+  }
+  function readThemeEditorDraft() {
+    const d = ui.themeEditorDraft;
+    if (!d) return null;
+    const name = $("#mf-theme-name");
+    const author = $("#mf-theme-author");
+    const desc = $("#mf-theme-desc");
+    if (name) d.name = name.value;
+    if (author) d.author = author.value;
+    if (desc) d.description = desc.value;
+    return d;
+  }
+  function saveThemeEditor() {
+    if (!canEditThemes()) { toast("Custom themes cannot be changed in a private window"); return; }
+    const d = readThemeEditorDraft();
+    if (!d) return;
+    const colors = {};
+    for (const [key] of THEME_TOKENS) {
+      const hex = normalizeHex(d.colors[key]);
+      if (!hex) { toast("Every color must be #RRGGBB"); return; }
+      colors[key] = hex;
+    }
+    if (!String(d.name || "").trim()) { toast("Theme name is required"); return; }
+    const theme = {
+      id: d.builtin ? undefined : (d.id || undefined),
+      name: String(d.name).trim(),
+      author: String(d.author || "").trim(),
+      description: String(d.description || "").trim(),
+      colors,
+    };
+    sendIpc("themes.save", { theme });
+    if (demoMode) {
+      const saved = Object.assign({ format: "oxide-theme", version: 1, builtin: false, id: theme.id || ("custom-" + Date.now()) }, theme);
+      state.themes = (state.themes || []).filter((t) => t.id !== saved.id).concat([saved]);
+      state.settings.activeTheme = saved.id;
+    }
+    closeThemeEditor(false);
+    renderAll();
+  }
+  function wireThemes() {
+    const backdrop = $("#theme-editor-backdrop");
+    if (backdrop) backdrop.addEventListener("pointerdown", (e) => { if (e.target === backdrop) closeThemeEditor(true); });
+    const body = $("#theme-editor-body");
+    if (body) {
+      body.addEventListener("input", (e) => {
+        const d = ui.themeEditorDraft; if (!d) return;
+        const color = e.target.closest("[data-theme-color]");
+        const hex = e.target.closest("[data-theme-hex]");
+        if (color) {
+          const key = color.dataset.themeColor;
+          const n = normalizeHex(color.value);
+          if (n) { d.colors[key] = n; const field = body.querySelector('[data-theme-hex="' + key + '"]'); if (field) field.value = n; }
+        } else if (hex) {
+          const key = hex.dataset.themeHex;
+          const n = normalizeHex(hex.value);
+          if (n) { d.colors[key] = n; const picker = body.querySelector('[data-theme-color="' + key + '"]'); if (picker) picker.value = n; }
+        }
+        readThemeEditorDraft();
+        ui.themePreview = clone(d);
+        applyAppearance();
+      });
+    }
+    const actions = $("#theme-editor-actions");
+    if (actions) actions.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-theme-ed]"); if (!b) return;
+      if (b.dataset.themeEd === "cancel") closeThemeEditor(true);
+      if (b.dataset.themeEd === "reset" && ui.themeEditorOriginal) {
+        ui.themeEditorDraft.colors = clone((themeById(ui.themeEditorDraft.id) || ui.themeEditorOriginal).colors);
+        ui.themePreview = clone(ui.themeEditorDraft);
+        renderThemeEditor();
+        applyAppearance();
+      }
+      if (b.dataset.themeEd === "save") saveThemeEditor();
+    });
+    const inp = $("#theme-import-input");
+    if (inp) inp.addEventListener("change", () => {
+      const file = inp.files && inp.files[0];
+      inp.value = "";
+      if (!file) return;
+      if (!canEditThemes()) { toast("Custom themes cannot be imported in a private window"); return; }
+      if (file.size > 32 * 1024) { toast("Theme file is too large"); return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        sendIpc("themes.import", { contents: String(reader.result || "") });
+        if (demoMode) toast("Import is validated by the native app");
+      };
+      reader.readAsText(file);
+    });
+  }
+
+  // ======================================================================
+  // Command Palette
+  // ======================================================================
+  function paletteScore(query, text) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return 0;
+    const t = String(text || "").toLowerCase();
+    if (!t) return null;
+    if (t === q) return 1000;
+    if (t.startsWith(q)) return 800 - Math.min(t.length, 200);
+    const idx = t.indexOf(q);
+    if (idx >= 0) return 600 - Math.min(idx, 200) - Math.floor(t.length / 8);
+    const qq = q.replace(/\s+/g, "");
+    let qi = 0, first = -1, last = 0, run = 0, best = 0;
+    for (let i = 0; i < t.length && qi < qq.length; i++) {
+      if (t[i] === qq[qi]) {
+        if (first < 0) first = i;
+        if (qi > 0 && i === last + 1) { run++; best = Math.max(best, run); } else run = 0;
+        last = i; qi++;
+      }
+    }
+    if (qi !== qq.length) return null;
+    return 300 - Math.min(first, 80) - Math.max(0, last - first + 1 - qq.length) + best * 4;
+  }
+  function paletteItemScore(query, item) {
+    const bias = { tab: 40, action: 30, theme: 20, bookmark: 10, history: 0, fallback: -20 }[item.kind] || 0;
+    const a = paletteScore(query, item.title);
+    const b = paletteScore(query, item.subtitle);
+    if (a == null && b == null) return String(query || "").trim() ? null : bias;
+    return Math.max(a == null ? -999 : a, b == null ? -999 : b - 40) + bias;
+  }
+  function looksLikeUrl(query) {
+    const s = String(query || "").trim();
+    if (!s || /\s/.test(s)) return false;
+    if (s.indexOf("://") >= 0) return true;
+    if (/^localhost(:\d+)?$/i.test(s) || /^(oxide|about|file):/i.test(s)) return true;
+    return s.indexOf(".") > 0 && !s.endsWith(".");
+  }
+  function paletteActions() {
+    return [
+      { id: "new-tab", title: "New Tab", subtitle: "Ctrl+T", run: () => newTab() },
+      { id: "new-private", title: "New Private Window", subtitle: "Ctrl+Shift+N", run: () => sendIpc("window.private") },
+      { id: "close-tab", title: "Close Tab", subtitle: "Ctrl+W", run: () => { const t = activeTab(); if (t) closeTab(t.id); } },
+      { id: "reopen-tab", title: "Reopen Closed Tab", subtitle: "Ctrl+Shift+T", run: () => reopenClosedTab() },
+      { id: "toggle-vertical", title: "Toggle Vertical Tabs", subtitle: "Ctrl+Shift+V", run: () => sendIpc("layout.toggle") },
+      { id: "toggle-split", title: "Toggle Split View", subtitle: "Ctrl+Shift+S", run: () => sendIpc("split.toggle") },
+      { id: "swap-split", title: "Swap Split Panes", subtitle: "Split View", run: () => sendIpc("split.swap") },
+      { id: "toggle-reader", title: "Toggle Reader View", subtitle: "Ctrl+Alt+R", run: () => sendIpc("reader.toggle") },
+      { id: "toggle-bmbar", title: "Toggle Bookmarks Bar", subtitle: "Ctrl+Shift+B", run: () => toggleBookmarksBar() },
+      { id: "settings", title: "Open Settings", subtitle: "Ctrl+,", run: () => openUrl("oxide://settings", "current") },
+      { id: "bookmarks", title: "Bookmarks", subtitle: "Ctrl+Shift+O", run: () => openUrl("oxide://bookmarks", "current") },
+      { id: "history", title: "History", subtitle: "Ctrl+H", run: () => openUrl("oxide://history", "current") },
+      { id: "downloads", title: "Downloads", subtitle: "Ctrl+J", run: () => openUrl("oxide://downloads", "current") },
+      { id: "passwords", title: "Passwords", subtitle: "Ctrl+Shift+P", run: () => openUrl("oxide://passwords", "current") },
+      { id: "lock-vault", title: "Lock Vault", subtitle: "Passwords", run: () => sendIpc("vault.lock") },
+      { id: "theme-editor", title: "Switch Theme / Open Theme Editor", subtitle: "Appearance", run: () => { ui.settingsSection = "appearance"; openUrl("oxide://settings", "current"); } },
+      { id: "export-theme", title: "Export Current Theme as .tob", subtitle: currentTheme().name, run: () => exportTheme(state.settings.activeTheme || "warm-autumn") },
+      { id: "import-theme", title: "Import .tob Theme", subtitle: "Appearance", run: () => { const inp = $("#theme-import-input"); if (inp) inp.click(); } },
+    ];
+  }
+  function buildPaletteItems(query) {
+    const items = [];
+    (state.tabs || []).forEach((t) => {
+      items.push({ kind: "tab", id: "tab-" + t.id, title: t.title || titleForUrl(t.url), subtitle: t.url, run: () => activateTab(t.id) });
+    });
+    paletteActions().forEach((a) => items.push({ kind: "action", id: "act-" + a.id, title: a.title, subtitle: a.subtitle, run: a.run }));
+    (state.bookmarks || []).forEach((b) => {
+      items.push({ kind: "bookmark", id: "bm-" + b.id, title: b.title || b.url, subtitle: b.url, run: (ev) => openUrl(b.url, ev && (ev.ctrlKey || ev.metaKey) ? "new" : "current") });
+      items.push({ kind: "bookmark", id: "bmn-" + b.id, title: "Open bookmark in new tab: " + (b.title || b.url), subtitle: b.url, run: () => openUrl(b.url, "new") });
+    });
+    (state.history || []).slice(0, 80).forEach((h) => {
+      items.push({ kind: "history", id: "hist-" + h.id, title: h.title || h.url, subtitle: h.url, run: (ev) => openUrl(h.url, ev && (ev.ctrlKey || ev.metaKey) ? "new" : "current") });
+    });
+    ((state.themes && state.themes.length) ? state.themes : BUILTIN_THEMES).forEach((th) => {
+      items.push({ kind: "theme", id: "theme-" + th.id, title: "Theme: " + th.name, subtitle: (th.builtin ? "Built-in" : "Custom") + " · " + (th.author || ""), run: () => applyThemeId(th.id) });
+    });
+    const q = String(query || "").trim();
+    if (q) {
+      if (looksLikeUrl(q)) items.push({ kind: "fallback", id: "goto", title: "Go to " + q, subtitle: resolveInput(q), run: () => navigateInput(q) });
+      const engine = (SEARCH_ENGINES[state.settings.searchEngine] || SEARCH_ENGINES.duckduckgo).name;
+      items.push({ kind: "fallback", id: "search", title: "Search " + engine + " for " + q, subtitle: q, run: () => navigateInput(q) });
+    }
+    const ranked = items.map((item) => ({ item, score: paletteItemScore(q, item) })).filter((x) => x.score != null);
+    ranked.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title));
+    return ranked.map((x) => x.item).slice(0, 40);
+  }
+  function openPalette() {
+    closePopovers();
+    ui.paletteOpen = true;
+    ui.paletteQuery = "";
+    ui.paletteIndex = 0;
+    const backdrop = $("#palette-backdrop");
+    const input = $("#palette-input");
+    if (backdrop) backdrop.hidden = false;
+    if (input) { input.value = ""; }
+    if (!demoMode) { sendCmd("GetBookmarks"); sendCmd("GetHistory"); sendCmd("GetThemes"); }
+    renderPaletteResults();
+    syncOverlay();
+    setTimeout(() => { const el = $("#palette-input"); if (el) { el.focus(); el.select(); } }, 0);
+  }
+  function closePalette() {
+    ui.paletteOpen = false;
+    const backdrop = $("#palette-backdrop");
+    if (backdrop) backdrop.hidden = true;
+    syncOverlay();
+  }
+  function renderPaletteResults() {
+    const list = $("#palette-list");
+    if (!list || !ui.paletteOpen) return;
+    const input = $("#palette-input");
+    const query = input ? input.value : ui.paletteQuery;
+    ui.paletteQuery = query;
+    ui.paletteItems = buildPaletteItems(query);
+    if (ui.paletteIndex >= ui.paletteItems.length) ui.paletteIndex = Math.max(0, ui.paletteItems.length - 1);
+    if (!ui.paletteItems.length) {
+      list.innerHTML = '<div class="palette-empty">No matching commands</div>';
+      return;
+    }
+    list.innerHTML = ui.paletteItems.map((item, i) => {
+      return '<button type="button" class="palette-item' + (i === ui.paletteIndex ? " active" : "") + '" role="option" data-palette-index="' + i + '" aria-selected="' + (i === ui.paletteIndex ? "true" : "false") + '">' +
+        '<span class="kind">' + esc(item.kind) + "</span>" +
+        '<span><div class="title">' + esc(item.title) + '</div><div class="sub">' + esc(item.subtitle || "") + "</div></span>" +
+        "<span></span></button>";
+    }).join("");
+    const active = list.querySelector(".palette-item.active");
+    if (active && active.scrollIntoView) active.scrollIntoView({ block: "nearest" });
+    if (input && document.activeElement !== input) input.focus();
+  }
+  function movePalette(delta) {
+    const n = ui.paletteItems.length;
+    if (!n) return;
+    ui.paletteIndex = (ui.paletteIndex + delta + n) % n;
+    renderPaletteResults();
+  }
+  function runPaletteItem(index, ev) {
+    const item = ui.paletteItems[index];
+    if (!item) return;
+    closePalette();
+    try { item.run(ev); } catch (err) { console.error(err); }
+  }
+  function wirePalette() {
+    const backdrop = $("#palette-backdrop");
+    const input = $("#palette-input");
+    const list = $("#palette-list");
+    if (backdrop) backdrop.addEventListener("pointerdown", (e) => { if (e.target === backdrop) closePalette(); });
+    if (input) {
+      input.addEventListener("input", () => { ui.paletteIndex = 0; renderPaletteResults(); });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown") { e.preventDefault(); movePalette(1); }
+        else if (e.key === "ArrowUp") { e.preventDefault(); movePalette(-1); }
+        else if (e.key === "Enter") { e.preventDefault(); runPaletteItem(ui.paletteIndex, e); }
+        else if (e.key === "Escape") { e.preventDefault(); closePalette(); }
+      });
+    }
+    if (list) list.addEventListener("click", (e) => {
+      const row = e.target.closest("[data-palette-index]");
+      if (row) runPaletteItem(Number(row.dataset.paletteIndex), e);
+    });
+    if (list) list.addEventListener("mousemove", (e) => {
+      const row = e.target.closest("[data-palette-index]");
+      if (!row) return;
+      const idx = Number(row.dataset.paletteIndex);
+      if (idx !== ui.paletteIndex) { ui.paletteIndex = idx; renderPaletteResults(); }
+    });
+  }
+
   function init() {
     if (demoMode) { if (!demoLoad()) demoSeed(); }
     ensureActive();
     // apply ?accent= for quick previews
     try { const a = new URLSearchParams(location.search).get("accent"); if (a) state.settings.accent = a; } catch (e) {}
-    wireTabs(); wireToolbar(); wireNewTab(); wireSettings(); wirePages(); wireFind(); wireGlobal(); wirePowerUser(); wirePasswords();
+    wireTabs(); wireToolbar(); wireNewTab(); wireSettings(); wirePages(); wireFind(); wireGlobal(); wirePowerUser(); wirePasswords(); wirePalette(); wireThemes();
+    if (demoMode && (!state.themes || !state.themes.length)) applyThemeCatalog({ themes: BUILTIN_THEMES, active: state.settings.activeTheme || "warm-autumn", private: false, can_edit: true });
     sendIpc("chrome.ready", {});
     renderAll();
     updateLayout(true);
-    if (!demoMode) { sendCmd("GetSettings"); sendCmd("GetBookmarks"); sendCmd("GetNewTabData"); sendCmd("GetAdblockStats"); sendCmd("GetVaultState"); sendCmd("LookupVaultOrigin"); }
+    if (!demoMode) { sendCmd("GetSettings"); sendCmd("GetBookmarks"); sendCmd("GetHistory"); sendCmd("GetNewTabData"); sendCmd("GetAdblockStats"); sendCmd("GetVaultState"); sendCmd("LookupVaultOrigin"); sendCmd("GetThemes"); }
     const t = activeTab();
     if (demoMode && t && internalPageOf(t.url) === "newtab") setTimeout(() => $("#nt-search-input").focus(), 50);
   }
