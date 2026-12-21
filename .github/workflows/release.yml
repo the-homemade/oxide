@@ -1,0 +1,206 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Windows release (${{ matrix.target }})
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            artifact: windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $match = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            $version = $match.Matches[0].Groups[1].Value
+          }
+          if (-not $version) { throw "Could not resolve package version" }
+          echo "VERSION=$version" >> $env:GITHUB_ENV
+          echo "Resolved version $version"
+
+      - name: Build release
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $name = "oxide-browser-$env:VERSION-windows-x86_64"
+          $stage = Join-Path "dist" $name
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "target/${{ matrix.target }}/release/oxide-browser.exe" $stage
+          Copy-Item "README.md" $stage
+          Copy-Item "LICENSE" $stage
+          Copy-Item -Recurse "ui" (Join-Path $stage "ui")
+          Copy-Item -Recurse "assets" (Join-Path $stage "assets")
+
+          $sums = Join-Path $stage "SHA256SUMS.txt"
+          Get-ChildItem -Path $stage -Recurse -File |
+            Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
+            Sort-Object FullName |
+            ForEach-Object {
+              $rel = $_.FullName.Substring((Resolve-Path $stage).Path.Length + 1).Replace("\", "/")
+              $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+              "$hash  $rel"
+            } | Set-Content -Path $sums -Encoding ascii
+
+          $zip = Join-Path "dist" "$name.zip"
+          if (Test-Path $zip) { Remove-Item $zip }
+          Compress-Archive -Path $stage -DestinationPath $zip
+
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          "$zipHash  $name.zip" | Set-Content -Path (Join-Path "dist" "SHA256SUMS-windows-x86_64.txt") -Encoding ascii
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxide-browser-windows-x86_64
+          path: |
+            dist/oxide-browser-*-windows-x86_64.zip
+            dist/SHA256SUMS-windows-x86_64.txt
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux release (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            artifact: linux-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTK3 and WebKitGTK 4.1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          if [[ -z "${VERSION}" ]]; then
+            echo "Could not resolve package version" >&2
+            exit 1
+          fi
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "Resolved version ${VERSION}"
+
+      - name: Build release
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package tarball
+        run: |
+          name="oxide-browser-${VERSION}-linux-x86_64"
+          stage="dist/${name}"
+          mkdir -p "${stage}"
+
+          cp "target/${{ matrix.target }}/release/oxide-browser" "${stage}/"
+          cp README.md LICENSE "${stage}/"
+          cp -a ui assets "${stage}/"
+          chmod +x "${stage}/oxide-browser"
+
+          (
+            cd "${stage}"
+            find . -type f ! -name SHA256SUMS.txt -print0 \
+              | sort -z \
+              | xargs -0 sha256sum \
+              | sed 's|  \./|  |' \
+              > SHA256SUMS.txt
+          )
+
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          (
+            cd dist
+            sha256sum "${name}.tar.gz" > SHA256SUMS-linux-x86_64.txt
+          )
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxide-browser-linux-x86_64
+          path: |
+            dist/oxide-browser-*-linux-x86_64.tar.gz
+            dist/SHA256SUMS-linux-x86_64.txt
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: oxide-browser-windows-x86_64
+          path: dist
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: oxide-browser-linux-x86_64
+          path: dist
+
+      - name: Write combined checksums
+        run: |
+          cd dist
+          sha256sum oxide-browser-*-windows-x86_64.zip oxide-browser-*-linux-x86_64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/oxide-browser-*-windows-x86_64.zip \
+            dist/oxide-browser-*-linux-x86_64.tar.gz \
+            dist/SHA256SUMS.txt \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
