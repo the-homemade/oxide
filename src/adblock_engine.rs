@@ -175,6 +175,8 @@ pub struct AdblockEngine {
     dir: Option<PathBuf>,
     source: ListSource,
     stats: Stats,
+    /// When false, `stats.json` is not written (private-only startup, list updater).
+    persist_stats: bool,
 }
 
 fn today_local() -> String {
@@ -218,6 +220,26 @@ impl AdblockEngine {
         enabled: bool,
         allowlist: &[String],
     ) -> AdblockEngine {
+        Self::with_cache_dir_mode(dir, enabled, allowlist, true)
+    }
+
+    /// Loads cached lists from `dir` without writing `stats.json` or creating the cache
+    /// directory. Used for `--private` startup and the background list updater.
+    pub fn with_cache_dir_readonly(
+        dir: Option<PathBuf>,
+        enabled: bool,
+        allowlist: &[String],
+    ) -> AdblockEngine {
+        Self::with_cache_dir_mode(dir, enabled, allowlist, false)
+    }
+
+    fn with_cache_dir_mode(
+        dir: Option<PathBuf>,
+        enabled: bool,
+        allowlist: &[String],
+        persist_stats: bool,
+    ) -> AdblockEngine {
+        let persist_stats = persist_stats && dir.is_some();
         let mut lists = Vec::new();
         if let Some(d) = &dir {
             for name in [EASYLIST_FILE, EASYPRIVACY_FILE] {
@@ -233,11 +255,14 @@ impl AdblockEngine {
         } else {
             ListSource::Downloaded
         };
-        let stats = dir
-            .as_ref()
-            .and_then(|d| fs::read_to_string(d.join(STATS_FILE)).ok())
-            .and_then(|t| serde_json::from_str::<Stats>(&t).ok())
-            .unwrap_or_default();
+        let stats = if persist_stats {
+            dir.as_ref()
+                .and_then(|d| fs::read_to_string(d.join(STATS_FILE)).ok())
+                .and_then(|t| serde_json::from_str::<Stats>(&t).ok())
+                .unwrap_or_default()
+        } else {
+            Stats::default()
+        };
         let mut e = AdblockEngine {
             engine: build_engine(&lists),
             enabled,
@@ -245,10 +270,32 @@ impl AdblockEngine {
             dir,
             source,
             stats,
+            persist_stats,
         };
         e.set_allowlist(allowlist);
-        e.roll_day();
+        if persist_stats {
+            e.roll_day();
+        }
         e
+    }
+
+    /// Enables writing stats/cache. Used when a normal window opens after `--private`.
+    pub fn enable_persistence(&mut self) {
+        if self.dir.is_some() {
+            self.persist_stats = true;
+            if let Some(d) = &self.dir {
+                if let Ok(text) = fs::read_to_string(d.join(STATS_FILE)) {
+                    if let Ok(stats) = serde_json::from_str::<Stats>(&text) {
+                        self.stats = stats;
+                    }
+                }
+            }
+            self.roll_day();
+        }
+    }
+
+    pub fn persistence_enabled(&self) -> bool {
+        self.persist_stats
     }
 
     /// Engine with only the given filter list text (plus the built-in baseline), no disk I/O.
@@ -260,6 +307,7 @@ impl AdblockEngine {
             dir: None,
             source: ListSource::Downloaded,
             stats: Stats::default(),
+            persist_stats: false,
         }
     }
 
@@ -444,6 +492,9 @@ impl AdblockEngine {
     }
 
     fn save_stats(&self) {
+        if !self.persist_stats {
+            return;
+        }
         if let Some(d) = &self.dir {
             if fs::create_dir_all(d).is_ok() {
                 if let Ok(json) = serde_json::to_string(&self.stats) {
@@ -675,5 +726,19 @@ mod tests {
 
         let builtin = AdblockEngine::with_cache_dir(None, true, &[]);
         assert_eq!(builtin.list_source(), ListSource::Builtin);
+    }
+
+    #[test]
+    fn readonly_engine_does_not_write_stats() {
+        let dir = std::env::temp_dir().join(format!("oxide-adblock-ro-{}", uuid::Uuid::new_v4()));
+        write_cache(&dir, "! [Adblock Plus 2.0]\n||cached-ads.test^\n", "").unwrap();
+        let stats_path = dir.join(STATS_FILE);
+        assert!(!stats_path.exists());
+        let mut e = AdblockEngine::with_cache_dir_readonly(Some(dir.clone()), true, &[]);
+        assert!(!e.persistence_enabled());
+        assert!(e.should_block("https://cached-ads.test/a", PAGE, "script"));
+        assert_eq!(e.daily_blocked_count(), 1);
+        assert!(!stats_path.exists(), "readonly engine must not write stats.json");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

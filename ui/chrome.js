@@ -93,15 +93,24 @@
 
   function internalPageOf(url) {
     if (!url) return "newtab";
-    const m = /^(?:oxide:(?:\/\/)?|https?:\/\/oxide\.)([a-z-]*)\/?(?:[?#].*)?$/i.exec(String(url).trim());
+    const s = String(url).trim();
+    let m = /^oxide:(?:\/\/)?([a-z-]*)\/?(?:[?#].*)?$/i.exec(s);
+    if (!m) {
+      // Windows/Android rewrite oxide:// to http(s)://oxide.localhost/... only.
+      m = /^https?:\/\/oxide\.localhost(?::\d+)?(?:\/([a-z-]*))?\/?(?:[?#].*)?$/i.exec(s);
+    }
     if (!m) return null;
-    const p = (m[1] || "newtab").toLowerCase();
+    const p = ((m[1] != null ? m[1] : "newtab") || "newtab").toLowerCase();
     return INTERNAL_PAGES[p] ? p : "newtab";
   }
   function isInternal(url) { return internalPageOf(url) !== null; }
 
   function hostOf(url) {
-    try { const u = new URL(url); return u.hostname || ""; } catch (e) { return ""; }
+    try {
+      const u = new URL(url);
+      const h = (u.hostname || "").toLowerCase();
+      return h.replace(/^www\./, "");
+    } catch (e) { return ""; }
   }
   function safeFavicon(src) {
     // Only allow inline/local sources so the chrome never reaches the network.
@@ -230,10 +239,20 @@
       case "nav.go": return p.tabId != null ? sendCmd("Navigate", { input: p.input, tab_id: p.tabId }) : sendCmd("Navigate", { input: p.input });
       case "bookmark.toggle": return sendCmd("ToggleBookmark");
       case "bookmark.remove": return sendCmd("DeleteBookmark", { id: Number(p.id) });
+      case "bookmark.add": return sendCmd("AddBookmark", { url: p.url, title: p.title || "", in_bar: p.in_bar !== false && p.folder !== "Other bookmarks" });
+      case "bookmark.update": return sendCmd("UpdateBookmark", { id: Number(p.id), url: p.url, title: p.title || "", in_bar: p.in_bar !== false && p.folder !== "Other bookmarks" });
       case "bookmarks.get": return sendCmd("GetBookmarks");
       case "history.get": return sendCmd("GetHistory");
       case "history.search": return sendCmd("SearchHistory", { query: p.query || "" });
+      case "history.remove": return sendCmd("DeleteHistoryEntry", { id: Number(p.id) });
       case "history.clear": return sendCmd("ClearBrowsingData", { history: true, cookies: false, cache: false });
+      case "data.clear": return sendCmd("ClearBrowsingData", { history: !!p.history, cookies: !!p.cookies, cache: !!p.cache });
+      case "download.open": return sendCmd("OpenDownload", { id: Number(p.id) });
+      case "download.showInFolder": return sendCmd("ShowDownloadInFolder", { id: Number(p.id) });
+      case "download.cancel": return sendCmd("CancelDownload", { id: Number(p.id) });
+      case "download.remove": return sendCmd("RemoveDownload", { id: Number(p.id) });
+      case "download.clear": return sendCmd("ClearDownloads");
+      case "download.retry": return sendCmd("RetryDownload", { id: Number(p.id) });
       case "settings.get": return sendCmd("GetSettings");
       case "settings.update": {
         const out = {};
@@ -254,7 +273,7 @@
       case "find.next": return sendCmd("FindInPage", { query: ui.findQuery || "", forward: true, close: false });
       case "find.previous": return sendCmd("FindInPage", { query: ui.findQuery || "", forward: false, close: false });
       case "find.close": return sendCmd("FindInPage", { query: "", forward: true, close: true });
-      case "find.open": return false;
+      case "find.open": return sendCmd("FindInPage", { query: ui.findQuery || "", forward: true, close: false });
       case "open": {
         const page = internalPageOf(p.url);
         if (p.target === "new") return sendCmd("NewTab", { url: p.url });
@@ -294,7 +313,8 @@
     downloads: [],
     shortcuts: [],
     settings: clone(DEFAULT_SETTINGS),
-    adblock: { enabled: true, blockedToday: 0, sites: {} },
+    adblock: { enabled: true, blockedToday: 0, sites: {}, requestBlockingSupported: true },
+    historyCount: 0,
   };
 
   const ui = {
@@ -529,6 +549,8 @@
         if (b.logo) $$('img[src$="logo.svg"]').forEach((img) => (img.src = b.logo));
         document.documentElement.classList.toggle("private", !!ev.private);
         state.private = !!ev.private;
+        const badge = $("#private-badge");
+        if (badge) badge.hidden = !ev.private;
         break;
       }
       case "TabsChanged": {
@@ -563,6 +585,7 @@
       case "Settings":
         state.settings = Object.assign({}, state.settings, settingsFromRust(ev.settings));
         if (ev.settings && ev.settings.adblock_enabled != null) state.adblock.enabled = !!ev.settings.adblock_enabled;
+        if (ev.history_count != null) state.historyCount = Number(ev.history_count) || 0;
         break;
       case "Bookmarks": state.bookmarks = asArray(ev.bookmarks, "bookmarks").map(normalizeBookmark); break;
       case "BookmarkState": { const t = activeTab(); if (t) t.bookmarked = !!ev.bookmarked; break; }
@@ -574,7 +597,7 @@
         if (ev.blocked_today !== undefined) a.blockedToday = Number(ev.blocked_today) || 0;
         a.requestBlockingSupported = ev.request_blocking_supported !== false;
         const t = activeTab();
-        const host = ev.host || (t && !isInternal(t.url) ? hostOf(t.url) : "");
+        const host = hostOf(ev.host ? ("https://" + ev.host) : "") || (t && !isInternal(t.url) ? hostOf(t.url) : "");
         if (host) {
           const s0 = a.sites[host] || { enabled: true, blocked: 0 };
           if (ev.site_enabled !== undefined) s0.enabled = !!ev.site_enabled;
@@ -674,7 +697,7 @@
     return true;
   }
   function chromeHeight() {
-    return 44 + 48 + (bookmarksBarVisible() ? 32 : 0);
+    return 44 + 48 + (bookmarksBarVisible() ? 32 : 0) + (ui.findOpen ? 42 : 0);
   }
   function updateLayout(force) {
     const h = chromeHeight();
@@ -777,6 +800,14 @@
     icon.title = title;
     icon.innerHTML = '<svg class="icon"><use href="#' + sym + '"/></svg>';
 
+    const zoomPill = $("#zoom-pill");
+    if (zoomPill) {
+      const z = t && t.zoom != null ? Number(t.zoom) : 1;
+      const pct = Math.round(z * 100);
+      zoomPill.hidden = !t || isInternal(t.url) || pct === 100;
+      zoomPill.textContent = pct + "%";
+    }
+
     const star = $("#star-btn");
     const bm = !!(t && (t.bookmarked !== undefined && !demoMode ? t.bookmarked : isBookmarked(t.url)));
     star.classList.toggle("bookmarked", bm);
@@ -799,7 +830,18 @@
     const on = master && info.enabled;
     const btn = $("#shield-btn");
     btn.classList.toggle("off", !on);
-    btn.innerHTML = '<svg class="icon"><use href="#' + (on ? "i-shield" : "i-shield-off") + '"/></svg><span class="badge" id="shield-badge"' + (on && info.blocked > 0 ? "" : " hidden") + ">" + (info.blocked > 99 ? "99+" : info.blocked) + "</span>";
+    const use = btn.querySelector("use");
+    if (use) use.setAttribute("href", "#" + (on ? "i-shield" : "i-shield-off"));
+    let badge = $("#shield-badge");
+    if (!badge) {
+      badge = document.createElement("span");
+      badge.className = "badge";
+      badge.id = "shield-badge";
+      btn.appendChild(badge);
+    }
+    const cosmeticOnly = state.adblock.requestBlockingSupported === false;
+    badge.hidden = !(on && info.blocked > 0 && !cosmeticOnly);
+    badge.textContent = info.blocked > 99 ? "99+" : String(info.blocked);
     $("#shield-master").setAttribute("aria-checked", master ? "true" : "false");
     const site = $("#shield-site");
     site.setAttribute("aria-checked", info.enabled ? "true" : "false");
@@ -807,8 +849,13 @@
     site.closest(".switch-row").classList.toggle("disabled", !master || !info.host);
     $("#shield-host").textContent = info.host || "Oxide page";
     $("#shield-site-label").textContent = info.host ? "Enabled on " + info.host : "Enabled on this site";
-    $("#shield-page-count").textContent = String(info.blocked);
-    $("#shield-today-count").textContent = Number(state.adblock.blockedToday || 0).toLocaleString();
+    const note = $("#shield-note");
+    if (note) {
+      note.hidden = !cosmeticOnly;
+      note.textContent = cosmeticOnly ? "Cosmetic filtering only on this OS" : "";
+    }
+    $("#shield-page-count").textContent = cosmeticOnly ? "—" : String(info.blocked);
+    $("#shield-today-count").textContent = cosmeticOnly ? "—" : Number(state.adblock.blockedToday || 0).toLocaleString();
   }
 
   function renderBookmarksBar() {
@@ -864,7 +911,7 @@
     if (page === "bookmarks") sendCmd("GetBookmarks");
     else if (page === "history") sendCmd("GetHistory");
     else if (page === "downloads") sendCmd("GetDownloads");
-    else if (page === "settings") sendCmd("GetSettings");
+    else if (page === "settings") { sendCmd("GetSettings"); sendCmd("GetHistory"); }
     else if (page === "newtab") sendCmd("GetNewTabData");
   }
 
@@ -872,7 +919,7 @@
   // expand over the page area and draw it (SetChromeOverlay).
   let lastOverlay = null;
   function syncOverlay() {
-    const open = !$("#shield-pop").hidden || !$("#menu-pop").hidden || !$("#ctx-menu").hidden || modalOpen() || ui.findOpen;
+    const open = !$("#shield-pop").hidden || !$("#menu-pop").hidden || !$("#ctx-menu").hidden || modalOpen();
     document.documentElement.classList.toggle("overlay-open", open);
     if (open !== lastOverlay) { lastOverlay = open; sendIpc("chrome.overlay", { open }); }
   }
@@ -959,6 +1006,13 @@
       html += '<div class="card"><h3>Toolbar</h3>' +
         row("Show bookmarks bar", "Toggle anytime with Ctrl+Shift+B.", switchHtml("bookmarksBarVisible", s.bookmarksBarVisible)) +
         "</div>";
+      const zoomPct = Math.round((Number(s.defaultZoom) || 1) * 100);
+      html += '<div class="card"><h3>Zoom</h3>' +
+        row("Default zoom", "Applied to new tabs. Ctrl+0 resets the current page to 100%.",
+          '<select class="select-field" data-setting-select="defaultZoom">' +
+          [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200].map((p) => '<option value="' + (p / 100) + '"' + (zoomPct === p ? " selected" : "") + ">" + p + "%</option>").join("") +
+          "</select>") +
+        "</div>";
       html += '<div class="card"><h3>Theme</h3><p class="card-desc">Oxide uses a warm dark autumn theme.</p>' +
         row("Color mode", "", segmented("theme", [["dark", "Dark autumn"]], "dark")) + "</div>";
     } else if (ui.settingsSection === "privacy") {
@@ -967,8 +1021,11 @@
         row("Ad blocker", "Block ads and unwanted pop-ups.", switchHtml("adblockEnabled", s.adblockEnabled)) +
         row("HTTPS-only mode", "Upgrade connections to HTTPS when possible.", switchHtml("httpsOnly", s.httpsOnly)) +
         "</div>";
+      const histN = state.historyCount || state.history.length;
       html += '<div class="card"><h3>Browsing data</h3>' +
-        row("Browsing history", state.history.length + " entries", '<button class="btn danger small" data-action="clear-history">Clear history</button>') +
+        row("Browsing history", histN + " entries", '<button class="btn danger small" data-action="clear-history">Clear history</button>') +
+        row("Cookies and cache", "Clears cookies and cached files for this profile.", '<button class="btn danger small" data-action="clear-cookies">Clear cookies &amp; cache</button>') +
+        row("All browsing data", "History, cookies, and cache.", '<button class="btn danger small" data-action="clear-all-data">Clear browsing data</button>') +
         "</div>";
     } else if (ui.settingsSection === "shortcuts") {
       html += "<h2>Keyboard shortcuts</h2>";
@@ -1221,8 +1278,9 @@
     const c = $("#find-count");
     c.textContent = ui.findTotal ? ui.findActive + "/" + ui.findTotal : "0/0";
     c.classList.toggle("none", !!ui.findQuery && !ui.findTotal);
-    $("#find-prev").disabled = !ui.findTotal;
-    $("#find-next").disabled = !ui.findTotal;
+    const canStep = !!ui.findQuery;
+    $("#find-prev").disabled = !canStep;
+    $("#find-next").disabled = !canStep;
   }
   function openFind() {
     ui.findOpen = true;
@@ -1616,7 +1674,13 @@
     });
 
     $("#star-btn").addEventListener("click", toggleBookmark);
-    $("#shield-btn").addEventListener("click", (e) => { e.stopPropagation(); renderShield(); togglePopover($("#shield-pop"), $("#shield-btn")); });
+    $("#shield-btn").addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      sendIpc("adblock.get", {});
+      renderShield();
+      togglePopover($("#shield-pop"), $("#shield-btn"));
+    });
     $("#menu-btn").addEventListener("click", (e) => { e.stopPropagation(); togglePopover($("#menu-pop"), $("#menu-btn")); });
 
     $("#shield-master").addEventListener("click", () => {
@@ -1754,10 +1818,27 @@
       if (acc) { setSetting("accent", acc.dataset.accentPick); return; }
       const act = e.target.closest("[data-action]");
       if (act && act.dataset.action === "clear-history") clearHistoryConfirm();
+      if (act && act.dataset.action === "clear-cookies") {
+        confirmModal("Clear cookies and cache", "This removes cookies and cached files for this profile.", "Clear", () => {
+          sendIpc("data.clear", { history: false, cookies: true, cache: true });
+          renderAll();
+        });
+      }
+      if (act && act.dataset.action === "clear-all-data") {
+        confirmModal("Clear browsing data", "This removes history, cookies, and cache. This cannot be undone.", "Clear data", () => {
+          sendIpc("data.clear", { history: true, cookies: true, cache: true });
+          state.history = [];
+          state.historyCount = 0;
+          renderAll();
+        });
+      }
     });
     c.addEventListener("change", (e) => {
       const sel = e.target.closest("[data-setting-select]");
-      if (sel) setSetting(sel.dataset.settingSelect, sel.value);
+      if (sel) {
+        const key = sel.dataset.settingSelect;
+        setSetting(key, key === "defaultZoom" ? Number(sel.value) : sel.value);
+      }
       const inp = e.target.closest("[data-setting-input]");
       if (inp) setSetting(inp.dataset.settingInput, inp.value.trim());
     });
@@ -1850,6 +1931,8 @@
     $("#find-next").addEventListener("click", () => findStep(1));
     $("#find-prev").addEventListener("click", () => findStep(-1));
     $("#find-close").addEventListener("click", () => closeFind());
+    const zoomPill = $("#zoom-pill");
+    if (zoomPill) zoomPill.addEventListener("click", () => sendIpc("zoom", { direction: "reset" }));
   }
 
   function wireGlobal() {
@@ -1894,6 +1977,9 @@
       if (k === "h" && !e.shiftKey) { e.preventDefault(); openUrl("oxide://history", "current"); return; }
       if (k === "j") { e.preventDefault(); openUrl("oxide://downloads", "current"); return; }
       if (k === "d") { e.preventDefault(); toggleBookmark(); return; }
+      if (k === "0") { e.preventDefault(); sendIpc("zoom", { direction: "reset" }); return; }
+      if (k === "=" || k === "+") { e.preventDefault(); sendIpc("zoom", { direction: "in" }); return; }
+      if (k === "-" || k === "_") { e.preventDefault(); sendIpc("zoom", { direction: "out" }); return; }
       if (k === "tab") {
         e.preventDefault();
         const i = state.tabs.findIndex((t) => String(t.id) === String(state.activeTabId));

@@ -36,6 +36,8 @@ pub const TAB_STRIP_HEIGHT: f64 = 44.0;
 pub const TOOLBAR_HEIGHT: f64 = 48.0;
 /// Height of the bookmarks bar in CSS px.
 pub const BOOKMARKS_BAR_HEIGHT: f64 = 32.0;
+/// Height of the find-in-page bar in CSS px.
+pub const FIND_BAR_HEIGHT: f64 = 42.0;
 /// Default chrome height without the bookmarks bar.
 pub const DEFAULT_CHROME_HEIGHT: f64 = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT;
 
@@ -316,6 +318,9 @@ pub enum Shortcut {
     Bookmark,
     History,
     Downloads,
+    Bookmarks,
+    ToggleBookmarksBar,
+    Settings,
     NewWindow,
     NewPrivateWindow,
 }
@@ -353,6 +358,9 @@ pub fn match_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<S
         "d" => Shortcut::Bookmark,
         "h" => Shortcut::History,
         "j" => Shortcut::Downloads,
+        "o" if shift => Shortcut::Bookmarks,
+        "b" if shift => Shortcut::ToggleBookmarksBar,
+        "," | "comma" => Shortcut::Settings,
         "n" if shift => Shortcut::NewPrivateWindow,
         "n" => Shortcut::NewWindow,
         k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && k != "0" => {
@@ -414,6 +422,10 @@ pub enum HostEvent {
     /// Windows only: a request was blocked by the ad blocker.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     RequestBlocked { window: WindowId, tab: u64 },
+    /// Combined cosmetic CSS (site-specific + generic class/id rules) for a tab.
+    CosmeticCss { window: WindowId, tab: u64, css: String },
+    /// Find-in-page match counts from the tab webview.
+    FindResult { window: WindowId, query: String, active: u32, total: u32 },
 }
 
 pub type EventSink = dyn Fn(HostEvent) + Send + Sync + 'static;
@@ -449,10 +461,14 @@ impl WindowHost {
         } else {
             BRAND_NAME.to_string()
         };
-        let window = WindowBuilder::new()
+        let mut builder = WindowBuilder::new()
             .with_title(title)
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
-            .with_min_inner_size(LogicalSize::new(480.0, 320.0))
+            .with_min_inner_size(LogicalSize::new(480.0, 320.0));
+        if let Some(pos) = centered_window_position(target, 1280.0, 820.0) {
+            builder = builder.with_position(pos);
+        }
+        let window = builder
             .build(target)
             .map_err(|e| format!("could not create window: {e}"))?;
 
@@ -602,6 +618,9 @@ impl WindowHost {
                 true
             })
             .with_download_completed_handler(move |url, path, success| {
+                if let Some(p) = path.as_ref() {
+                    crate::downloads::release_download_path(p);
+                }
                 s5(HostEvent::DownloadFinished { window: window_id, url, path, success });
             })
             .with_visible(false)
@@ -664,25 +683,98 @@ impl WindowHost {
     }
 }
 
+/// Centers a window on the primary monitor and clamps it so it cannot open off-screen.
+pub fn centered_window_position<T>(
+    target: &EventLoopWindowTarget<T>,
+    width: f64,
+    height: f64,
+) -> Option<LogicalPosition<f64>> {
+    let monitor = target
+        .primary_monitor()
+        .or_else(|| target.available_monitors().next())?;
+    let scale = monitor.scale_factor().max(0.1);
+    let mpos = monitor.position();
+    let msize = monitor.size();
+    let mon_x = mpos.x as f64 / scale;
+    let mon_y = mpos.y as f64 / scale;
+    let mon_w = msize.width as f64 / scale;
+    let mon_h = msize.height as f64 / scale;
+    let mut x = mon_x + ((mon_w - width) / 2.0);
+    let mut y = mon_y + ((mon_h - height) / 2.0);
+    let max_x = mon_x + (mon_w - width).max(0.0);
+    let max_y = mon_y + (mon_h - height).max(0.0);
+    x = x.clamp(mon_x, max_x);
+    y = y.clamp(mon_y, max_y);
+    Some(LogicalPosition::new(x, y))
+}
+
 /// Picks a non-existing path in `dir` after sanitizing `name`. Never returns a path
-/// that already exists; falls back to a timestamp suffix if the numbered names are exhausted.
+/// that already exists or is reserved by a parallel download. Creates `dir` if missing.
 pub fn unique_download_path(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
     let sanitized = crate::downloads::sanitize_filename(&name.to_string_lossy());
-    crate::downloads::unique_path(dir, &sanitized, &[])
+    crate::downloads::allocate_download_path(dir, &sanitized)
 }
 
 /// JS run in a tab to discover its favicon; the result comes back through
 /// \`evaluate_script_with_callback\` as a JSON string.
 pub const FAVICON_PROBE_JS: &str = "(function(){try{var l=document.querySelector(\"link[rel~='icon'],link[rel='shortcut icon'],link[rel='apple-touch-icon']\");var h=l&&l.href?l.href:(location.origin&&location.origin!=='null'?location.origin+'/favicon.ico':'');return h||'';}catch(e){return '';}})()";
 
-/// Find-in-page script.
+/// Find-in-page script. Returns JSON `{query, active, total}` via the script result.
 pub fn find_script(query: &str, forward: bool) -> String {
     let q = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
     format!(
-        "window.find({q}, false, {}, true, false, true, false);",
-        !forward
+        r#"(function(){{
+  var q={q};
+  var forward={forward};
+  function countMatches(text, query) {{
+    if (!query) return 0;
+    var hay = String(text || '').toLowerCase();
+    var needle = String(query).toLowerCase();
+    var n = 0, i = 0;
+    while (needle && (i = hay.indexOf(needle, i)) !== -1) {{ n++; i += needle.length; }}
+    return n;
+  }}
+  var total = 0;
+  try {{
+    var walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, null);
+    var node;
+    while ((node = walker.nextNode())) {{
+      if (node.parentElement && /^(SCRIPT|STYLE|NOSCRIPT)$/.test(node.parentElement.tagName)) continue;
+      total += countMatches(node.nodeValue, q);
+    }}
+  }} catch (e) {{}}
+  var found = false;
+  try {{ found = !!window.find(q, false, !forward, true, false, true, false); }} catch (e) {{}}
+  var active = 0;
+  if (found && total > 0) {{
+    active = window.__oxideFindIndex || 0;
+    if (!active) active = 1;
+    else if (forward) active = active >= total ? 1 : active + 1;
+    else active = active <= 1 ? total : active - 1;
+    window.__oxideFindIndex = active;
+  }} else {{
+    window.__oxideFindIndex = 0;
+  }}
+  return JSON.stringify({{query:q, active:active, total:total, found:found}});
+}})()"#,
+        q = q,
+        forward = if forward { "true" } else { "false" },
     )
 }
+
+/// Collects unique class names and ids from the page for generic cosmetic rules.
+pub const COLLECT_CLASS_ID_JS: &str = r#"(function(){
+  var classes = {}, ids = {}, n = 0;
+  try {
+    var all = document.querySelectorAll('[class],[id]');
+    for (var i = 0; i < all.length && n < 4000; i++) {
+      var el = all[i];
+      if (el.id) { ids[el.id] = 1; n++; }
+      if (el.classList) { for (var j = 0; j < el.classList.length; j++) { classes[el.classList[j]] = 1; n++; } }
+    }
+  } catch (e) {}
+  return JSON.stringify({classes: Object.keys(classes), ids: Object.keys(ids)});
+})()"#;
 
 pub const FIND_CLEAR_JS: &str =
     "(function(){try{var s=window.getSelection();if(s){s.removeAllRanges();}}catch(e){}})();";
@@ -871,6 +963,7 @@ mod platform {
             0x30..=0x39 => ((b'0' + (vk - 0x30) as u8) as char).to_string(),
             0x60..=0x69 => ((b'0' + (vk - 0x60) as u8) as char).to_string(),
             0x41..=0x5A => ((b'a' + (vk - 0x41) as u8) as char).to_string(),
+            0xBC => ",".to_string(),
             _ => return None,
         };
         match_shortcut(ctrl, shift, alt, &key)
@@ -1079,6 +1172,9 @@ mod tests {
         assert_eq!(match_shortcut(true, false, false, "0"), Some(Shortcut::ZoomReset));
         assert_eq!(match_shortcut(true, false, false, "l"), Some(Shortcut::FocusAddressBar));
         assert_eq!(match_shortcut(true, false, false, "f"), Some(Shortcut::Find));
+        assert_eq!(match_shortcut(true, true, false, "o"), Some(Shortcut::Bookmarks));
+        assert_eq!(match_shortcut(true, true, false, "b"), Some(Shortcut::ToggleBookmarksBar));
+        assert_eq!(match_shortcut(true, false, false, ","), Some(Shortcut::Settings));
         assert_eq!(match_shortcut(false, false, true, "arrowleft"), Some(Shortcut::Back));
         assert_eq!(match_shortcut(false, false, true, "ArrowRight"), Some(Shortcut::Forward));
         assert_eq!(match_shortcut(false, false, false, "F5"), Some(Shortcut::Reload));
@@ -1095,7 +1191,29 @@ mod tests {
         let sneaky = unique_download_path(&dir, std::ffi::OsStr::new("../../etc/passwd"));
         assert_eq!(sneaky.file_name().unwrap(), "passwd");
         assert_eq!(sneaky.parent().unwrap(), dir.as_path());
+        crate::downloads::release_download_path(&p);
+        crate::downloads::release_download_path(&sneaky);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unique_download_path_creates_missing_directory() {
+        let dir = std::env::temp_dir().join(format!("oxide-dl-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!dir.exists());
+        let p = unique_download_path(&dir, std::ffi::OsStr::new("fresh.txt"));
+        assert!(dir.is_dir());
+        assert_eq!(p, dir.join("fresh.txt"));
+        crate::downloads::release_download_path(&p);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn find_script_returns_counts() {
+        let js = find_script("leaf", true);
+        assert!(js.contains("leaf"));
+        assert!(js.contains("total"));
+        assert!(js.contains("window.find"));
     }
 }
 

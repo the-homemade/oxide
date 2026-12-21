@@ -123,11 +123,18 @@ pub fn parse_internal_page(url: &str) -> Option<InternalPage> {
 
 fn is_local_host(host: &str) -> bool {
     let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
-    h == "localhost"
-        || h.ends_with(".localhost")
-        || h == "::1"
-        || h == "0.0.0.0"
-        || h.starts_with("127.")
+    if h == "localhost" || h.ends_with(".localhost") || h == "::1" || h == "0.0.0.0" {
+        return true;
+    }
+    // Parse IPv4 so public names like `127.example.com` are not treated as loopback.
+    h.parse::<std::net::Ipv4Addr>()
+        .map(|ip| ip.octets()[0] == 127)
+        .unwrap_or(false)
+}
+
+/// True for localhost, `*.localhost`, loopback IPv4 (`127.0.0.0/8`) and `[::1]`.
+pub fn is_local_hostname(host: &str) -> bool {
+    is_local_host(host)
 }
 
 fn is_ipv4(host: &str) -> bool {
@@ -345,7 +352,12 @@ pub fn resolve_input_detailed(
         let host = split_host_port(host_port).map(|(h, _)| h).unwrap_or(host_port);
         let local = is_local_host(host);
         let lan_or_local = local || is_ipv4(host) || host.starts_with('[');
-        let scheme = if lan_or_local && !https_only { "http" } else { "https" };
+        // Local hosts stay on HTTP even under HTTPS-only, including bare `localhost:3000`.
+        let scheme = if local || (lan_or_local && !https_only) {
+            "http"
+        } else {
+            "https"
+        };
         let candidate = format!("{scheme}://{trimmed}");
         let url = Url::parse(&candidate)
             .map(|p| p.to_string())
@@ -453,9 +465,16 @@ mod tests {
         assert_eq!(resolve_input("http://example.com/", &se, true), "https://example.com/");
         assert_eq!(resolve_input("http://localhost:3000/", &se, true), "http://localhost:3000/");
         assert_eq!(resolve_input("http://127.0.0.1/", &se, true), "http://127.0.0.1/");
-        assert_eq!(resolve_input("localhost:3000", &se, true), "https://localhost:3000/");
+        assert_eq!(resolve_input("localhost:3000", &se, true), "http://localhost:3000/");
+        assert_eq!(resolve_input("app.localhost:3000", &se, true), "http://app.localhost:3000/");
+        assert_eq!(resolve_input("[::1]:8000", &se, true), "http://[::1]:8000/");
         assert_eq!(resolve_input("example.com", &se, true), "https://example.com/");
         assert_eq!(upgrade_to_https("http://[::1]/x"), "http://[::1]/x");
+        assert_eq!(upgrade_to_https("http://127.example.com/"), "https://127.example.com/");
+        assert!(!is_local_hostname("127.example.com"));
+        assert!(is_local_hostname("127.0.0.1"));
+        assert!(is_local_hostname("127.1.2.3"));
+        assert!(is_local_hostname("localhost"));
     }
 
     #[test]

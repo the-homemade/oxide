@@ -122,6 +122,13 @@ pub struct Tab {
     pub history: Vec<NavTarget>,
     #[serde(skip)]
     pub history_index: usize,
+    /// True while a user-initiated load (or redirect chain) should replace the current
+    /// history entry with the final URL instead of pushing a second one.
+    #[serde(skip)]
+    pub pending_commit: bool,
+    /// True while Back/Forward is restoring an existing history entry.
+    #[serde(skip)]
+    pub restoring_history: bool,
 }
 
 impl Tab {
@@ -146,6 +153,8 @@ impl Tab {
                 None => NavTarget::Web(String::new()),
             }],
             history_index: 0,
+            pending_commit: false,
+            restoring_history: false,
         }
     }
 
@@ -166,6 +175,51 @@ impl Tab {
         self.history.push(target);
         self.history_index = self.history.len() - 1;
         self.sync_nav_flags();
+    }
+
+    /// Replaces the current history entry without touching Forward history.
+    pub fn replace_current_navigation(&mut self, target: NavTarget) {
+        if self.history.is_empty() {
+            self.history.push(target);
+            self.history_index = 0;
+        } else if let Some(slot) = self.history.get_mut(self.history_index) {
+            *slot = target;
+        }
+        self.sync_nav_flags();
+    }
+
+    /// Marks the next finished page load as a user navigation / redirect chain.
+    pub fn begin_navigation(&mut self, target: NavTarget) {
+        self.restoring_history = false;
+        self.pending_commit = true;
+        self.record_navigation(target);
+    }
+
+    /// Marks the next finished page load as Back/Forward restore.
+    pub fn begin_restore(&mut self) {
+        self.pending_commit = false;
+        self.restoring_history = true;
+    }
+
+    /// Applies the URL from `PageLoad(Finished)` to history.
+    ///
+    /// * Restore: rewrite the current entry if the engine normalized the URL; keep Forward.
+    /// * Pending user navigation: replace the pre-redirect entry with the final URL.
+    /// * Otherwise (in-page / link click): push a new entry.
+    pub fn commit_loaded_url(&mut self, url: &str) {
+        let target = NavTarget::Web(url.to_string());
+        if self.restoring_history {
+            self.replace_current_navigation(target);
+            self.restoring_history = false;
+            self.pending_commit = false;
+            return;
+        }
+        if self.pending_commit {
+            self.replace_current_navigation(target);
+            self.pending_commit = false;
+            return;
+        }
+        self.record_navigation(target);
     }
 
     pub fn history_back(&mut self) -> Option<NavTarget> {
@@ -349,6 +403,7 @@ impl TabManager {
         tab.zoom = self.default_zoom;
         tab.history = vec![NavTarget::Web(url.to_string())];
         tab.history_index = 0;
+        tab.pending_commit = true;
         tab.sync_nav_flags();
         let at = self
             .active
@@ -508,7 +563,10 @@ impl TabManager {
         let default = self.default_zoom;
         let tab = self.get_mut(id)?;
         tab.zoom = match direction {
-            ZoomDirection::Reset => default,
+            ZoomDirection::Reset => {
+                let _ = default;
+                DEFAULT_ZOOM
+            }
             ZoomDirection::In => ZOOM_STEPS
                 .iter()
                 .copied()
@@ -768,6 +826,61 @@ mod tests {
             assert!(!t.can_go_forward);
             assert_eq!(t.current_nav(), Some(NavTarget::Internal(InternalPage::History)));
         }
+    }
+
+    #[test]
+    fn redirect_replaces_pending_history_entry() {
+        let mut m = TabManager::new(false);
+        let id = m.open_new_tab();
+        {
+            let t = m.get_mut(id).unwrap();
+            t.begin_navigation(NavTarget::Web("http://example.com/".into()));
+            t.commit_loaded_url("https://www.example.com/");
+            assert_eq!(
+                t.history,
+                vec![
+                    NavTarget::Internal(InternalPage::NewTab),
+                    NavTarget::Web("https://www.example.com/".into())
+                ]
+            );
+            assert!(t.can_go_back);
+            assert_eq!(t.history_back(), Some(NavTarget::Internal(InternalPage::NewTab)));
+        }
+    }
+
+    #[test]
+    fn restore_keeps_forward_history_when_url_normalizes() {
+        let mut m = TabManager::new(false);
+        let id = m.open_new_tab();
+        {
+            let t = m.get_mut(id).unwrap();
+            t.record_navigation(NavTarget::Web("https://a.test/".into()));
+            t.record_navigation(NavTarget::Web("https://b.test/".into()));
+            assert_eq!(t.history_back(), Some(NavTarget::Web("https://a.test/".into())));
+            assert!(t.can_go_forward);
+            t.begin_restore();
+            t.commit_loaded_url("https://a.test");
+            assert!(t.can_go_forward, "normalization during Back must keep Forward");
+            assert_eq!(t.history_forward(), Some(NavTarget::Web("https://b.test/".into())));
+        }
+    }
+
+    #[test]
+    fn open_url_does_not_seed_about_blank() {
+        let mut m = TabManager::new(false);
+        let id = m.open_url("https://docs.example/", true);
+        let t = m.get(id).unwrap();
+        assert_eq!(t.history, vec![NavTarget::Web("https://docs.example/".into())]);
+        assert!(!t.can_go_back);
+        assert!(!t.history.iter().any(|h| matches!(h, NavTarget::Web(u) if u == "about:blank")));
+    }
+
+    #[test]
+    fn zoom_reset_goes_to_100_percent() {
+        let (mut m, ids) = mgr_with(1);
+        m.set_default_zoom(1.25);
+        assert_eq!(m.zoom(ids[0], ZoomDirection::In), Some(1.1));
+        assert_eq!(m.zoom(ids[0], ZoomDirection::Reset), Some(1.0));
     }
 
     #[test]

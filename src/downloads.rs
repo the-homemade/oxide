@@ -173,6 +173,34 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Process-wide destinations reserved by in-flight webview downloads.
+static RESERVED_PATHS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Ensures `dir` exists and returns a unique destination, also avoiding paths already
+/// reserved by parallel downloads that have not yet created a file on disk.
+pub fn allocate_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let _ = std::fs::create_dir_all(dir);
+    let mut reserved = RESERVED_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let dest = unique_path(dir, filename, &reserved);
+    reserved.push(dest.clone());
+    dest
+}
+
+/// Drops a previously reserved destination (completed, failed, or cancelled).
+pub fn release_download_path(path: &Path) {
+    if let Ok(mut reserved) = RESERVED_PATHS.lock() {
+        reserved.retain(|p| p != path);
+    }
+}
+
+/// Snapshot of currently reserved download destinations.
+pub fn reserved_download_paths() -> Vec<PathBuf> {
+    RESERVED_PATHS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
 /// Returns a path in `dir` for `filename` that doesn't exist and isn't in `reserved`,
 /// adding ` (1)`, ` (2)`, ... before the extension on collision.
 pub fn unique_path(dir: &Path, filename: &str, reserved: &[PathBuf]) -> PathBuf {
@@ -271,12 +299,14 @@ impl DownloadManager {
         } else {
             sanitize_filename(suggested_name)
         };
-        let reserved: Vec<PathBuf> = self
+        let _ = std::fs::create_dir_all(&self.dir);
+        let mut reserved: Vec<PathBuf> = self
             .items
             .iter()
             .filter(|i| i.status == DownloadStatus::InProgress)
             .map(|i| i.destination.clone())
             .collect();
+        reserved.extend(reserved_download_paths());
         let destination = unique_path(&self.dir, &name, &reserved);
         let filename = destination
             .file_name()
@@ -505,6 +535,54 @@ impl DownloadManager {
 }
 
 #[allow(dead_code)]
+/// Opens a downloaded file with the platform handler.
+pub fn open_download_file(path: &Path) -> std::io::Result<()> {
+    open_with_system(path)
+}
+
+/// Reveals a downloaded file in the system file manager.
+pub fn show_download_in_folder(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg("/select,")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let dir = path.parent().unwrap_or(path);
+        open_with_system(dir)
+    }
+}
+
+fn open_with_system(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn().map(|_| ())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ())
+    }
+}
+
 /// Convenience: map of id -> item.
 pub fn items_by_id(items: &[DownloadItem]) -> HashMap<u64, DownloadItem> {
     items.iter().map(|i| (i.id, i.clone())).collect()
@@ -556,6 +634,20 @@ mod tests {
         // Reserved (in-progress) paths count as taken.
         let reserved = vec![dir.join("other.bin")];
         assert_eq!(unique_path(&dir, "other.bin", &reserved), dir.join("other (1).bin"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn allocate_creates_missing_dir_and_avoids_parallel_names() {
+        let dir = std::env::temp_dir().join(format!("oxide-dl-alloc-{}", uuid::Uuid::new_v4()));
+        assert!(!dir.exists());
+        let a = allocate_download_path(&dir, "same.bin");
+        let b = allocate_download_path(&dir, "same.bin");
+        assert!(dir.is_dir());
+        assert_eq!(a, dir.join("same.bin"));
+        assert_eq!(b, dir.join("same (1).bin"));
+        release_download_path(&a);
+        release_download_path(&b);
         std::fs::remove_dir_all(&dir).ok();
     }
 

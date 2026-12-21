@@ -384,6 +384,14 @@ impl Storage {
         )? > 0)
     }
 
+    /// Number of stored history entries.
+    pub fn history_count(&self) -> Result<u64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
     /// Most recently visited entries first.
     pub fn list_recent_history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
         let mut stmt = self.conn.prepare(&format!(
@@ -587,6 +595,7 @@ mod tests {
         assert_eq!(found[0].title, "Example Domain");
         assert_eq!(s.search_history("RUST-LANG", 10).unwrap().len(), 1);
         assert_eq!(s.search_history("", 10).unwrap().len(), 2);
+        assert_eq!(s.history_count().unwrap(), 2);
         assert_eq!(s.search_history("%", 10).unwrap().len(), 0);
 
         assert!(s.delete_history_entry(found[0].id).unwrap());

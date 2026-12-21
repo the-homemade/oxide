@@ -54,6 +54,7 @@
     </button>
     <div class="strip-spacer"></div>
     <div class="strip-brand" title="Oxide {th}"><img src="../assets/logo.svg" alt="" draggable="false"><span class="vcr">{th}</span></div>
+    <span id="private-badge" class="private-badge" hidden>Private</span>
   </header>
 
   <!-- ============ TOOLBAR ============ -->
@@ -71,10 +72,11 @@
     </form>
 
     <div class="tool-buttons">
-      <button class="tool-btn shield-btn" id="shield-btn" title="Ad blocker" aria-label="Ad blocker" aria-haspopup="dialog">
+      <button class="tool-btn shield-btn" id="shield-btn" aria-label="Ad blocker" aria-haspopup="dialog">
         <svg class="icon"><use href="#i-shield"/></svg>
         <span class="badge" id="shield-badge" hidden>0</span>
       </button>
+      <button class="zoom-pill" id="zoom-pill" hidden title="Reset zoom (Ctrl+0)">100%</button>
       <button class="tool-btn star-btn" id="star-btn" title="Bookmark this page (Ctrl+D)" aria-label="Bookmark this page" aria-pressed="false">
         <svg class="icon"><use href="#i-star"/></svg>
       </button>
@@ -88,6 +90,17 @@
   <nav id="bookmarks-bar" aria-label="Bookmarks bar" hidden>
     <div id="bookmarks-items"></div>
   </nav>
+
+  <!-- FIND BAR sits in chrome so the page stays visible below it -->
+  <div id="findbar" role="search" hidden>
+    <svg class="icon"><use href="#i-search"/></svg>
+    <input id="find-input" type="text" placeholder="Find in page" aria-label="Find in page" spellcheck="false">
+    <span id="find-count" aria-live="polite">0/0</span>
+    <span class="find-sep"></span>
+    <button class="icon-btn" id="find-prev" title="Previous (Shift+Enter)" aria-label="Previous match"><svg class="icon"><use href="#i-up"/></svg></button>
+    <button class="icon-btn" id="find-next" title="Next (Enter)" aria-label="Next match"><svg class="icon"><use href="#i-down"/></svg></button>
+    <button class="icon-btn" id="find-close" title="Close (Esc)" aria-label="Close find bar"><svg class="icon"><use href="#i-close"/></svg></button>
+  </div>
 </div>
 
 <!-- ============ CONTENT (internal oxide:// views) ============ -->
@@ -178,17 +191,6 @@
   </div>
 </div>
 
-<!-- ============ FIND BAR ============ -->
-<div id="findbar" role="search" hidden>
-  <svg class="icon"><use href="#i-search"/></svg>
-  <input id="find-input" type="text" placeholder="Find in page" aria-label="Find in page" spellcheck="false">
-  <span id="find-count" aria-live="polite">0/0</span>
-  <span class="find-sep"></span>
-  <button class="icon-btn" id="find-prev" title="Previous (Shift+Enter)" aria-label="Previous match"><svg class="icon"><use href="#i-up"/></svg></button>
-  <button class="icon-btn" id="find-next" title="Next (Enter)" aria-label="Next match"><svg class="icon"><use href="#i-down"/></svg></button>
-  <button class="icon-btn" id="find-close" title="Close (Esc)" aria-label="Close find bar"><svg class="icon"><use href="#i-close"/></svg></button>
-</div>
-
 <!-- ============ POPOVERS ============ -->
 <div class="popover" id="shield-pop" role="dialog" aria-label="Ad blocker" hidden>
   <div class="pop-head">
@@ -201,6 +203,7 @@
     <div class="stat"><div class="stat-num" id="shield-page-count">0</div><div class="stat-label">Blocked on this page</div></div>
     <div class="stat"><div class="stat-num" id="shield-today-count">0</div><div class="stat-label">Blocked today</div></div>
   </div>
+  <p class="pop-note" id="shield-note" hidden></p>
 </div>
 
 <div class="popover menu" id="menu-pop" role="menu" hidden>

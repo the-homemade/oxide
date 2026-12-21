@@ -12,7 +12,7 @@ The product name is defined in one place, `src/brand.rs` (`BRAND_NAME`, currentl
 
 ## Build & run
 
-Requirements: a current stable Rust toolchain, plus the platform webview described below. The crate declares `rust-version = "1.85"`, but `Cargo.lock` has at times resolved dependencies that need Rust 1.86–1.88 or newer (for example `icu_*`, `idna_adapter` and `field-offset`). If the build fails with "requires rustc …", use a newer stable toolchain or pin those crates to older versions.
+Requirements: Rust **1.89** or newer (`rust-version` in `Cargo.toml`), plus the platform webview described below. The locked dependencies currently need at least 1.89 (`uuid` 1.29 as a dev-dependency; `icu_*` 2.4 needs 1.88). If the build fails with "requires rustc …", update to a current stable toolchain.
 
 ```bash
 cargo build            # debug build
@@ -74,5 +74,5 @@ The chrome webview is the only view with an IPC handler. It loads the UI through
 
 ## Known issues
 
-- **Rust version:** see Requirements above. Use a recent stable toolchain.
+- **Rust version:** the crate requires Rust 1.89 or newer. Use a current stable toolchain.
 - **`AdblockEngine` is not `Send`/`Sync`.** `adblock` 0.13 is built with its default `single-thread` feature. Code that puts it in an `Arc<Mutex<_>>` or moves it to another thread will not compile; keep it on the UI thread, e.g. in an `Rc<RefCell<_>>`. Alternatively, disable that feature in `Cargo.toml`: `adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }`. The crate's README says this makes `Engine` `Send + Sync`.

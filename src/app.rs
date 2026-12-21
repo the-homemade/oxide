@@ -56,6 +56,9 @@ struct BrowserWindow {
     download_ids: HashMap<PathBuf, u64>,
     /// Session-only New Tab shortcuts for a private window.
     private_shortcuts: Option<Vec<ipc::ShortcutTile>>,
+    /// In-memory settings for a private window; never written to `config.toml`.
+    private_config: Option<Config>,
+    find_open: bool,
 }
 
 impl BrowserWindow {
@@ -63,6 +66,11 @@ impl BrowserWindow {
         webview::TAB_STRIP_HEIGHT
             + webview::TOOLBAR_HEIGHT
             + if cfg.show_bookmarks_bar { webview::BOOKMARKS_BAR_HEIGHT } else { 0.0 }
+            + if self.find_open { webview::FIND_BAR_HEIGHT } else { 0.0 }
+    }
+
+    fn config<'a>(&'a self, shared: &'a Config) -> &'a Config {
+        self.private_config.as_ref().unwrap_or(shared)
     }
 
     fn emit(&mut self, ev: ChromeEvent) {
@@ -91,7 +99,7 @@ impl BrowserWindow {
         };
         self.host
             .layout(&self.chrome, &views, active, height, show_content, self.overlay);
-        if show_content && !self.overlay {
+        if show_content && !self.overlay && !self.find_open {
             if let Some(v) = active.and_then(|a| self.views.get(&a)) {
                 let _ = v.focus();
             }
@@ -108,6 +116,9 @@ thread_local! {
     /// The ad-block engine lives on the UI thread only (it is not Send).
     static ADBLOCK: std::cell::RefCell<Option<std::rc::Rc<std::cell::RefCell<AdblockEngine>>>> =
         const { std::cell::RefCell::new(None) };
+    /// Per-window ad-block enabled flag + allowlist (private windows keep their own).
+    static WINDOW_ADBLOCK: std::cell::RefCell<HashMap<u64, (bool, Vec<String>)>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 pub struct App {
@@ -121,6 +132,53 @@ pub struct App {
     start_private: bool,
     exit_requested: bool,
     filter_stop: Arc<AtomicBool>,
+    filter_updates_started: bool,
+    adblock_persist: bool,
+}
+
+fn spawn_filter_updates(update_proxy: EventLoopProxy<UserEvent>, stop: Arc<AtomicBool>) {
+    std::thread::Builder::new()
+        .name("filter-updates".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::warn!(error = %e, "no runtime for filter updates");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let dir = crate::adblock_engine::default_cache_dir();
+                    // Read-only engine: never roll_day()/save_stats() from this thread.
+                    let mut tmp = AdblockEngine::with_cache_dir_readonly(dir.clone(), true, &[]);
+                    let outcome = tmp.update_lists_if_due().await;
+                    tracing::info!(?outcome, "filter list update check");
+                    if let Some(d) = dir {
+                        let lists: Vec<String> = ["easylist.txt", "easyprivacy.txt"]
+                            .iter()
+                            .filter_map(|n| std::fs::read_to_string(d.join(n)).ok())
+                            .filter(|s| !s.trim().is_empty())
+                            .collect();
+                        if !lists.is_empty()
+                            && matches!(outcome, crate::adblock_engine::UpdateOutcome::Updated)
+                        {
+                            let _ = update_proxy.send_event(UserEvent::FilterLists(lists));
+                        }
+                    }
+                    for _ in 0..(6 * 60 * 60) {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+            });
+        })
+        .ok();
 }
 
 fn shortcuts_file() -> Option<PathBuf> {
@@ -150,11 +208,20 @@ pub fn run(start_private: bool) -> Result<(), String> {
     .map_err(|e| format!("storage unavailable: {e}"))?;
 
     let cache_dir = crate::adblock_engine::default_cache_dir();
-    let adblock = std::rc::Rc::new(std::cell::RefCell::new(AdblockEngine::with_cache_dir(
-        cache_dir,
-        config.adblock_enabled,
-        &config.adblock_allowlist,
-    )));
+    // `--private` with no normal window yet: load lists read-only so stats.json is not written.
+    let adblock = std::rc::Rc::new(std::cell::RefCell::new(if start_private {
+        AdblockEngine::with_cache_dir_readonly(
+            cache_dir,
+            config.adblock_enabled,
+            &config.adblock_allowlist,
+        )
+    } else {
+        AdblockEngine::with_cache_dir(
+            cache_dir,
+            config.adblock_enabled,
+            &config.adblock_allowlist,
+        )
+    }));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -169,51 +236,12 @@ pub fn run(start_private: bool) -> Result<(), String> {
     });
 
     // Filter list updates run in the background so startup is not delayed.
+    // Skip the disk-writing updater when launching with `--private` until a normal window exists.
     let filter_stop = Arc::new(AtomicBool::new(false));
-    {
-        let update_proxy = proxy.clone();
-        let stop = filter_stop.clone();
-        std::thread::Builder::new()
-            .name("filter-updates".into())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "no runtime for filter updates");
-                        return;
-                    }
-                };
-                rt.block_on(async move {
-                    loop {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let dir = crate::adblock_engine::default_cache_dir();
-                        let mut tmp = AdblockEngine::with_cache_dir(dir.clone(), true, &[]);
-                        let outcome = tmp.update_lists_if_due().await;
-                        tracing::info!(?outcome, "filter list update check");
-                        if let Some(d) = dir {
-                            let lists: Vec<String> = ["easylist.txt", "easyprivacy.txt"]
-                                .iter()
-                                .filter_map(|n| std::fs::read_to_string(d.join(n)).ok())
-                                .filter(|s| !s.trim().is_empty())
-                                .collect();
-                            if !lists.is_empty()
-                                && matches!(outcome, crate::adblock_engine::UpdateOutcome::Updated)
-                            {
-                                let _ = update_proxy.send_event(UserEvent::FilterLists(lists));
-                            }
-                        }
-                        for _ in 0..(6 * 60 * 60) {
-                            if stop.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                        }
-                    }
-                });
-            })
-            .ok();
+    let mut filter_updates_started = false;
+    if !start_private {
+        spawn_filter_updates(proxy.clone(), filter_stop.clone());
+        filter_updates_started = true;
     }
 
     let data_dir = config::data_dir();
@@ -241,6 +269,8 @@ pub fn run(start_private: bool) -> Result<(), String> {
         start_private,
         exit_requested: false,
         filter_stop,
+        filter_updates_started,
+        adblock_persist: !start_private,
     };
 
     webview::log_blocking_support();
@@ -278,7 +308,8 @@ pub fn run(start_private: bool) -> Result<(), String> {
                 }
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                     if let Some(w) = app.windows.get(&window_id) {
-                        w.relayout(&app.shared.config);
+                        let cfg = w.config(&app.shared.config).clone();
+                        w.relayout(&cfg);
                     }
                 }
                 WindowEvent::ModifiersChanged(m) => webview::set_modifiers(m),
@@ -294,6 +325,53 @@ pub fn run(start_private: bool) -> Result<(), String> {
 }
 
 impl App {
+    fn config_for(&self, wid: WindowId) -> &Config {
+        self.windows
+            .get(&wid)
+            .and_then(|w| w.private_config.as_ref())
+            .unwrap_or(&self.shared.config)
+    }
+
+    fn config_for_mut(&mut self, wid: WindowId) -> &mut Config {
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+        if private {
+            if self.windows.get(&wid).and_then(|w| w.private_config.as_ref()).is_none() {
+                let clone = self.shared.config.clone();
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.private_config = Some(clone);
+                }
+            }
+            return self
+                .windows
+                .get_mut(&wid)
+                .and_then(|w| w.private_config.as_mut())
+                .expect("private config");
+        }
+        &mut self.shared.config
+    }
+
+    fn apply_adblock_for(&self, wid: WindowId) {
+        let cfg = self.config_for(wid);
+        WINDOW_ADBLOCK.with(|slot| {
+            slot.borrow_mut()
+                .insert(window_key(wid), (cfg.adblock_enabled, cfg.adblock_allowlist.clone()));
+        });
+        let mut e = self.shared.adblock.borrow_mut();
+        e.set_enabled(cfg.adblock_enabled);
+        e.set_allowlist(&cfg.adblock_allowlist);
+    }
+
+    fn ensure_normal_profile_io(&mut self) {
+        if !self.adblock_persist {
+            self.shared.adblock.borrow_mut().enable_persistence();
+            self.adblock_persist = true;
+        }
+        if !self.filter_updates_started {
+            spawn_filter_updates(self.proxy.clone(), self.filter_stop.clone());
+            self.filter_updates_started = true;
+        }
+    }
+
     fn open_window(
         &mut self,
         target: &EventLoopWindowTarget<UserEvent>,
@@ -311,8 +389,16 @@ impl App {
             .build_chrome(context, self.shared.roots.clone(), self.sink.clone(), id, private)
             .map_err(|e| format!("could not create the UI webview: {e}"))?;
 
+        if !private {
+            self.ensure_normal_profile_io();
+        }
+        let win_cfg = if private {
+            self.shared.config.clone()
+        } else {
+            self.shared.config.clone()
+        };
         let mut tabs = TabManager::new(private);
-        tabs.set_default_zoom(self.shared.config.default_zoom);
+        tabs.set_default_zoom(win_cfg.default_zoom);
         let mut win = BrowserWindow {
             host,
             chrome,
@@ -325,8 +411,10 @@ impl App {
             pending_events: Vec::new(),
             download_ids: HashMap::new(),
             private_shortcuts: None,
+            private_config: if private { Some(win_cfg.clone()) } else { None },
+            find_open: false,
         };
-        win.chrome_height = win.chrome_height_default(&self.shared.config);
+        win.chrome_height = win.chrome_height_default(&win_cfg);
 
         // Initial tabs.
         if let Some(url) = open_url {
@@ -355,6 +443,7 @@ impl App {
         }
 
         self.windows.insert(id, win);
+        self.apply_adblock_for(id);
         // Create webviews for restored web tabs lazily: only the active one now.
         if let Some(active) = self.windows.get(&id).and_then(|w| w.tabs.active().cloned()) {
             if !active.is_internal() && !active.url.is_empty() {
@@ -363,7 +452,8 @@ impl App {
             }
         }
         if let Some(w) = self.windows.get(&id) {
-            w.relayout(&self.shared.config);
+            let cfg = w.config(&self.shared.config).clone();
+            w.relayout(&cfg);
         }
         tracing::info!(private, elapsed_ms = self.started.elapsed().as_millis() as u64, "window created");
         Ok(())
@@ -416,12 +506,21 @@ impl App {
         }
     }
 
-    fn hooks(&self) -> RequestHooks {
+    fn hooks(&self, wid: WindowId) -> RequestHooks {
+        let key = window_key(wid);
         RequestHooks {
-            should_block: Some(Arc::new(|url: &str, source: &str| {
+            should_block: Some(Arc::new(move |url: &str, source: &str| {
                 ADBLOCK.with(|slot| match slot.borrow().as_ref() {
-                    // The resource type is not known here, so "other" is used.
-                    Some(e) => e.borrow_mut().should_block(url, source, "other"),
+                    Some(e) => {
+                        let mut engine = e.borrow_mut();
+                        WINDOW_ADBLOCK.with(|map| {
+                            if let Some((enabled, allowlist)) = map.borrow().get(&key) {
+                                engine.set_enabled(*enabled);
+                                engine.set_allowlist(allowlist);
+                            }
+                        });
+                        engine.should_block(url, source, "other")
+                    }
                     None => false,
                 })
             })),
@@ -431,7 +530,7 @@ impl App {
 
     /// Creates the content webview for a tab if it does not exist yet, otherwise loads \`url\`.
     fn ensure_view(&mut self, wid: WindowId, tab: TabId, url: &str) {
-        let hooks = self.hooks();
+        let hooks = self.hooks(wid);
         let sink = self.sink.clone();
         let Some(private) = self.windows.get(&wid).map(|w| w.private) else { return };
         let dl_dir = self.downloads_for(private).downloads_dir().to_path_buf();
@@ -505,13 +604,19 @@ impl App {
             let title = if t.title.is_empty() { BRAND_NAME.to_string() } else { format!("{} - {}", t.title, BRAND_NAME) };
             w.host.window.set_title(&if w.private { format!("{title} (Private)") } else { title });
         }
-        w.relayout(&self.shared.config);
+        let cfg = w.config(&self.shared.config).clone();
+        w.relayout(&cfg);
     }
 
     fn send_settings(&mut self, wid: WindowId) {
-        let settings = serde_json::to_value(&self.shared.config).unwrap_or(Value::Null);
+        let settings = serde_json::to_value(self.config_for(wid)).unwrap_or(Value::Null);
+        let history_count = if self.windows.get(&wid).map(|w| w.private).unwrap_or(false) {
+            0
+        } else {
+            self.shared.storage.history_count().unwrap_or(0)
+        };
         if let Some(w) = self.windows.get_mut(&wid) {
-            w.emit(ChromeEvent::Settings { settings });
+            w.emit(ChromeEvent::Settings { settings, history_count });
         }
     }
 
@@ -527,11 +632,12 @@ impl App {
     }
 
     fn send_adblock_stats(&mut self, wid: WindowId) {
+        self.apply_adblock_for(wid);
         let (enabled, page_blocked, url) = {
             let Some(w) = self.windows.get(&wid) else { return };
             let t = w.tabs.active();
             (
-                self.shared.config.adblock_enabled,
+                self.config_for(wid).adblock_enabled,
                 t.map(|t| t.blocked_count).unwrap_or(0),
                 t.map(|t| t.url.clone()).unwrap_or_default(),
             )
@@ -592,9 +698,10 @@ impl App {
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         for id in ids {
             self.send_settings(id);
+            let cfg = self.config_for(id).clone();
             if let Some(w) = self.windows.get_mut(&id) {
-                w.chrome_height = w.chrome_height_default(&self.shared.config);
-                w.relayout(&self.shared.config);
+                w.chrome_height = w.chrome_height_default(&cfg);
+                w.relayout(&cfg);
             }
         }
     }
@@ -607,8 +714,8 @@ impl App {
     fn navigate_tab(&mut self, wid: WindowId, tab: TabId, input: &str) {
         let resolved = crate::url::resolve_input_detailed(
             input,
-            &self.shared.config.search_engine,
-            self.shared.config.https_only,
+            &self.config_for(wid).search_engine,
+            self.config_for(wid).https_only,
         );
         let url = resolved.url;
         if let Some(page) = crate::tabs::internal_page_from_url(&url) {
@@ -629,7 +736,7 @@ impl App {
                 if t.title.is_empty() || t.title == "New Tab" {
                     t.title = url.clone();
                 }
-                t.record_navigation(NavTarget::Web(url.clone()));
+                t.begin_navigation(NavTarget::Web(url.clone()));
             }
         }
         self.ensure_view(wid, tab, &url);
@@ -671,6 +778,7 @@ impl App {
                         t.url = url.clone();
                         t.loading = true;
                         t.blocked_count = 0;
+                        t.begin_restore();
                     }
                 }
                 self.ensure_view(wid, tab, &url);
@@ -772,7 +880,7 @@ impl App {
                     t.favicon = None;
                 }
                 if !started && !url.is_empty() && url != "about:blank" {
-                    t.record_navigation(NavTarget::Web(url.clone()));
+                    t.commit_loaded_url(&url);
                 } else if let Some(t) = w.tabs.get_mut(tab) {
                     t.can_go_back = t.history_index > 0;
                     t.can_go_forward = t.history_index + 1 < t.history.len();
@@ -791,6 +899,7 @@ impl App {
                 if !started {
                     self.apply_cosmetics(window, tab, &url);
                     self.probe_favicon(window, tab);
+                    self.send_adblock_stats(window);
                 }
                 self.sync_tabs(window);
             }
@@ -876,6 +985,16 @@ impl App {
                 self.send_downloads(window);
             }
             HostEvent::Shortcut { window, shortcut } => self.on_shortcut(target, window, shortcut),
+            HostEvent::FindResult { window, query, active, total } => {
+                if let Some(w) = self.windows.get_mut(&window) {
+                    w.emit(ChromeEvent::FindResult { query, active, total });
+                }
+            }
+            HostEvent::CosmeticCss { window, tab, css } => {
+                if let Some(v) = self.windows.get(&window).and_then(|w| w.views.get(&tab)) {
+                    webview::inject_cosmetic_css(v, &css);
+                }
+            }
             HostEvent::RequestBlocked { window, tab } => {
                 if let Some(w) = self.windows.get_mut(&window) {
                     if let Some(t) = w.tabs.get_mut(tab) {
@@ -889,12 +1008,57 @@ impl App {
     }
 
     fn apply_cosmetics(&mut self, wid: WindowId, tab: TabId, url: &str) {
+        self.apply_adblock_for(wid);
         let css = self.shared.adblock.borrow().cosmetic_css(url);
-        if css.is_empty() {
-            return;
-        }
+        let url_owned = url.to_string();
+        let proxy = self.proxy.clone();
+        let css_for_cb = css.clone();
         if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
-            webview::inject_cosmetic_css(v, &css);
+            if !css.is_empty() {
+                webview::inject_cosmetic_css(v, &css);
+            }
+            let _ = v.evaluate_script_with_callback(webview::COLLECT_CLASS_ID_JS, move |result| {
+                let parsed = parse_script_json(&result);
+                let classes = parsed
+                    .get("classes")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let ids = parsed
+                    .get("ids")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let extra = ADBLOCK.with(|slot| {
+                    slot.borrow().as_ref().map(|e| {
+                        e.borrow()
+                            .hidden_class_id_selectors(&url_owned, &classes, &ids)
+                    })
+                });
+                if let Some(selectors) = extra {
+                    if !selectors.is_empty() {
+                        let more = AdblockEngine::css_for_selectors(&selectors);
+                        let combined = if css_for_cb.is_empty() {
+                            more
+                        } else {
+                            format!("{css_for_cb}\n{more}")
+                        };
+                        let _ = proxy.send_event(UserEvent::Host(HostEvent::CosmeticCss {
+                            window: wid,
+                            tab,
+                            css: combined,
+                        }));
+                    }
+                }
+            });
         }
     }
 
@@ -943,16 +1107,30 @@ impl App {
                 tracing::info!(elapsed_ms = self.started.elapsed().as_millis() as u64, "UI ready");
             }
             IpcCommand::NewTab { url } => {
-                let tab = {
-                    let w = self.windows.get_mut(&wid).unwrap();
-                    match &url {
-                        Some(u) if !u.trim().is_empty() => w.tabs.open_url("about:blank", true),
-                        _ => w.tabs.open_new_tab(),
-                    }
-                };
                 if let Some(u) = url.filter(|u| !u.trim().is_empty()) {
-                    self.navigate_tab(wid, tab, &u);
+                    let resolved = crate::url::resolve_input_detailed(
+                        &u,
+                        &self.config_for(wid).search_engine,
+                        self.config_for(wid).https_only,
+                    );
+                    if let Some(page) = crate::tabs::internal_page_from_url(&resolved.url) {
+                        let tab = self.windows.get_mut(&wid).unwrap().tabs.open_internal(page);
+                        self.show_internal(wid, tab, page, false);
+                    } else if crate::url::is_internal_url(&resolved.url) {
+                        let tab = self.windows.get_mut(&wid).unwrap().tabs.open_new_tab();
+                        self.show_internal(wid, tab, InternalPage::NewTab, false);
+                    } else {
+                        let tab = self
+                            .windows
+                            .get_mut(&wid)
+                            .unwrap()
+                            .tabs
+                            .open_url(&resolved.url, true);
+                        self.ensure_view(wid, tab, &resolved.url);
+                        self.sync_tabs(wid);
+                    }
                 } else {
+                    self.windows.get_mut(&wid).unwrap().tabs.open_new_tab();
                     self.send_new_tab_data(wid);
                     self.sync_tabs(wid);
                 }
@@ -974,6 +1152,7 @@ impl App {
                 }
                 self.ensure_active_view(wid);
                 self.sync_tabs(wid);
+                self.send_adblock_stats(wid);
             }
             IpcCommand::ReorderTab { id, to_index } => {
                 if let Some(w) = self.windows.get_mut(&wid) {
@@ -1024,15 +1203,51 @@ impl App {
             }
             IpcCommand::Zoom { direction } => self.zoom(wid, direction),
             IpcCommand::FindInPage { query, forward, close } => {
-                if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
-                    if close || query.is_empty() {
-                        let _ = v.evaluate_script(webview::FIND_CLEAR_JS);
-                    } else {
-                        let _ = v.evaluate_script(&webview::find_script(&query, forward));
+                if close {
+                    if let Some(w) = self.windows.get_mut(&wid) {
+                        w.find_open = false;
+                        let cfg = w.config(&self.shared.config).clone();
+                        w.chrome_height = w.chrome_height_default(&cfg);
+                        w.relayout(&cfg);
                     }
-                }
-                if let Some(w) = self.windows.get_mut(&wid) {
-                    w.emit(ChromeEvent::FindResult { query });
+                    if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
+                        let _ = v.evaluate_script(webview::FIND_CLEAR_JS);
+                    }
+                    if let Some(w) = self.windows.get_mut(&wid) {
+                        w.emit(ChromeEvent::FindResult { query, active: 0, total: 0 });
+                    }
+                } else {
+                    if let Some(w) = self.windows.get_mut(&wid) {
+                        w.find_open = true;
+                        let _ = w.chrome.focus();
+                    }
+                    if query.is_empty() {
+                        if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
+                            let _ = v.evaluate_script(webview::FIND_CLEAR_JS);
+                        }
+                        if let Some(w) = self.windows.get_mut(&wid) {
+                            w.emit(ChromeEvent::FindResult { query, active: 0, total: 0 });
+                        }
+                    } else if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
+                        let proxy = self.proxy.clone();
+                        let q = query.clone();
+                        let _ = v.evaluate_script_with_callback(
+                            &webview::find_script(&query, forward),
+                            move |result| {
+                                let parsed = parse_script_json(&result);
+                                let active = parsed.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                let total = parsed.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                let _ = proxy.send_event(UserEvent::Host(HostEvent::FindResult {
+                                    window: wid,
+                                    query: q.clone(),
+                                    active,
+                                    total,
+                                }));
+                            },
+                        );
+                    } else if let Some(w) = self.windows.get_mut(&wid) {
+                        w.emit(ChromeEvent::FindResult { query, active: 0, total: 0 });
+                    }
                 }
             }
             IpcCommand::ToggleBookmark => {
@@ -1067,6 +1282,34 @@ impl App {
                 self.send_bookmarks(wid);
                 self.sync_tabs(wid);
             }
+            IpcCommand::AddBookmark { url, title, in_bar } => {
+                if !self.windows.get(&wid).map(|w| w.private).unwrap_or(false)
+                    && crate::url::is_storable_user_url(&url)
+                {
+                    let title = if title.trim().is_empty() { url.clone() } else { title };
+                    let _ = self.shared.storage.add_bookmark(&url, &title, in_bar.unwrap_or(true));
+                }
+                self.send_bookmarks(wid);
+                self.sync_tabs(wid);
+            }
+            IpcCommand::UpdateBookmark { id, url, title, in_bar } => {
+                if !self.windows.get(&wid).map(|w| w.private).unwrap_or(false)
+                    && crate::url::is_storable_user_url(&url)
+                {
+                    let title = if title.trim().is_empty() { url.clone() } else { title };
+                    let bar = in_bar.unwrap_or(true);
+                    let _ = self.shared.storage.update_bookmark(id, &url, &title, bar);
+                }
+                self.send_bookmarks(wid);
+                self.sync_tabs(wid);
+            }
+            IpcCommand::DeleteHistoryEntry { id } => {
+                if history_clear_allowed(self.windows.get(&wid).map(|w| w.private).unwrap_or(true)) {
+                    let _ = self.shared.storage.delete_history_entry(id);
+                }
+                self.send_history(wid, None, 500);
+                self.send_settings(wid);
+            }
             IpcCommand::GetHistory { limit, .. } => {
                 self.send_history(wid, None, limit.unwrap_or(500) as usize)
             }
@@ -1093,24 +1336,40 @@ impl App {
             }
             IpcCommand::GetSettings => self.send_settings(wid),
             IpcCommand::UpdateSettings { settings } => {
-                match merge_settings(&self.shared.config, &settings) {
+                let current = self.config_for(wid).clone();
+                match merge_settings(&current, &settings) {
                     Ok(new) => {
-                        self.shared.config = new;
-                        if self.persist_disk(wid) {
-                            if let Err(e) = self.shared.config.save() {
-                                tracing::warn!(error = %e, "could not save settings");
+                        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+                        if private {
+                            if let Some(w) = self.windows.get_mut(&wid) {
+                                w.private_config = Some(new.clone());
+                                w.tabs.set_default_zoom(new.default_zoom);
+                            }
+                        } else {
+                            self.shared.config = new.clone();
+                            if self.persist_disk(wid) {
+                                if let Err(e) = self.shared.config.save() {
+                                    tracing::warn!(error = %e, "could not save settings");
+                                }
+                            }
+                            let z = self.shared.config.default_zoom;
+                            for w in self.windows.values_mut() {
+                                if !w.private {
+                                    w.tabs.set_default_zoom(z);
+                                }
                             }
                         }
-                        {
-                            let mut e = self.shared.adblock.borrow_mut();
-                            e.set_enabled(self.shared.config.adblock_enabled);
-                            e.set_allowlist(&self.shared.config.adblock_allowlist);
+                        self.apply_adblock_for(wid);
+                        if private {
+                            self.send_settings(wid);
+                            if let Some(w) = self.windows.get_mut(&wid) {
+                                let cfg = w.config(&self.shared.config).clone();
+                                w.chrome_height = w.chrome_height_default(&cfg);
+                                w.relayout(&cfg);
+                            }
+                        } else {
+                            self.broadcast_settings();
                         }
-                        let z = self.shared.config.default_zoom;
-                        for w in self.windows.values_mut() {
-                            w.tabs.set_default_zoom(z);
-                        }
-                        self.broadcast_settings();
                         self.send_adblock_stats(wid);
                     }
                     Err(e) => {
@@ -1122,13 +1381,17 @@ impl App {
                 }
             }
             IpcCommand::ToggleAdblockMaster { enabled } => {
-                let new = enabled.unwrap_or(!self.shared.config.adblock_enabled);
-                self.shared.config.adblock_enabled = new;
+                let new = enabled.unwrap_or(!self.config_for(wid).adblock_enabled);
+                self.config_for_mut(wid).adblock_enabled = new;
                 if self.persist_disk(wid) {
                     let _ = self.shared.config.save();
                 }
-                self.shared.adblock.borrow_mut().set_enabled(new);
-                self.broadcast_settings();
+                self.apply_adblock_for(wid);
+                if self.windows.get(&wid).map(|w| w.private).unwrap_or(false) {
+                    self.send_settings(wid);
+                } else {
+                    self.broadcast_settings();
+                }
                 self.send_adblock_stats(wid);
                 self.reload_active(wid);
             }
@@ -1141,23 +1404,71 @@ impl App {
                 });
                 if let Some(site) = site {
                     // \`enabled\` here means "blocking enabled for this site".
-                    let currently_allowed = self.shared.config.is_allowlisted(&site);
+                    let currently_allowed = self.config_for(wid).is_allowlisted(&site);
                     let blocking = enabled.unwrap_or(currently_allowed);
                     if blocking {
-                        self.shared.config.allowlist_remove(&site);
+                        self.config_for_mut(wid).allowlist_remove_covering(&site);
                     } else {
-                        self.shared.config.allowlist_add(&site);
+                        self.config_for_mut(wid).allowlist_add(&site);
                     }
                     if self.persist_disk(wid) {
                         let _ = self.shared.config.save();
                     }
-                    self.shared.adblock.borrow_mut().set_allowlist(&self.shared.config.adblock_allowlist);
+                    self.apply_adblock_for(wid);
                     self.send_adblock_stats(wid);
                     self.reload_active(wid);
                 }
             }
             IpcCommand::GetAdblockStats => self.send_adblock_stats(wid),
             IpcCommand::GetDownloads => self.send_downloads(wid),
+            IpcCommand::OpenDownload { id } => {
+                let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+                if let Some(item) = self.downloads_for(private).get(id).cloned() {
+                    if item.status == crate::downloads::DownloadStatus::Completed {
+                        if let Err(e) = crate::downloads::open_download_file(&item.destination) {
+                            tracing::warn!(error = %e, "could not open download");
+                        }
+                    }
+                }
+            }
+            IpcCommand::ShowDownloadInFolder { id } => {
+                let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+                if let Some(item) = self.downloads_for(private).get(id).cloned() {
+                    if let Err(e) = crate::downloads::show_download_in_folder(&item.destination) {
+                        tracing::warn!(error = %e, "could not show download in folder");
+                    }
+                }
+            }
+            IpcCommand::CancelDownload { id } => {
+                let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+                if let Some(item) = self.downloads_for(private).get(id).cloned() {
+                    crate::downloads::release_download_path(&item.destination);
+                }
+                self.downloads_for(private).cancel(id);
+                self.send_downloads(wid);
+            }
+            IpcCommand::RemoveDownload { id } => {
+                let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+                self.downloads_for(private).remove(id);
+                self.send_downloads(wid);
+            }
+            IpcCommand::ClearDownloads => {
+                let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+                self.downloads_for(private).clear_completed();
+                self.send_downloads(wid);
+            }
+            IpcCommand::RetryDownload { id } => {
+                let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+                if let Some(item) = self.downloads_for(private).get(id).cloned() {
+                    if item.status != crate::downloads::DownloadStatus::InProgress {
+                        let url = item.url.clone();
+                        if let Some(tab) = self.windows.get(&wid).and_then(|w| w.tabs.active_id()) {
+                            self.navigate_tab(wid, tab, &url);
+                        }
+                    }
+                }
+                self.send_downloads(wid);
+            }
             IpcCommand::NewPrivateWindow => {
                 if let Err(e) = self.open_window(target, true, None) {
                     tracing::error!(error = %e, "could not open private window");
@@ -1200,15 +1511,21 @@ impl App {
             IpcCommand::SetChromeOverlay { open, height: _ } => {
                 if let Some(w) = self.windows.get_mut(&wid) {
                     w.overlay = open;
-                    w.relayout(&self.shared.config);
+                    let cfg = w.config(&self.shared.config).clone();
+                    w.relayout(&cfg);
                 }
             }
             IpcCommand::SetChromeLayout { top_height } => {
+                let find_open = self.windows.get(&wid).map(|w| w.find_open).unwrap_or(false);
                 if let Some(w) = self.windows.get_mut(&wid) {
                     if top_height > 0.0 {
                         w.chrome_height = top_height;
                     }
-                    w.relayout(&self.shared.config);
+                    let cfg = w.config(&self.shared.config).clone();
+                    w.relayout(&cfg);
+                    if find_open {
+                        let _ = w.chrome.focus();
+                    }
                 }
             }
         }
@@ -1266,7 +1583,16 @@ impl App {
                 self.ensure_active_view(wid);
                 self.sync_tabs(wid);
             }
-            Shortcut::Find => ui_action(self, "find"),
+            Shortcut::Find => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.find_open = true;
+                    let cfg = w.config(&self.shared.config).clone();
+                    w.chrome_height = w.chrome_height_default(&cfg);
+                    w.relayout(&cfg);
+                    let _ = w.chrome.focus();
+                }
+                ui_action(self, "find");
+            }
             Shortcut::ZoomIn => self.zoom(wid, ZoomDirection::In),
             Shortcut::ZoomOut => self.zoom(wid, ZoomDirection::Out),
             Shortcut::ZoomReset => self.zoom(wid, ZoomDirection::Reset),
@@ -1280,6 +1606,20 @@ impl App {
             }
             Shortcut::Downloads => {
                 self.on_command(target, wid, IpcCommand::OpenInternalPage { page: InternalPage::Downloads })
+            }
+            Shortcut::Bookmarks => {
+                self.on_command(target, wid, IpcCommand::OpenInternalPage { page: InternalPage::Bookmarks })
+            }
+            Shortcut::ToggleBookmarksBar => {
+                let next = !self.config_for(wid).show_bookmarks_bar;
+                self.on_command(
+                    target,
+                    wid,
+                    IpcCommand::UpdateSettings { settings: json!({ "show_bookmarks_bar": next }) },
+                );
+            }
+            Shortcut::Settings => {
+                self.on_command(target, wid, IpcCommand::OpenInternalPage { page: InternalPage::Settings })
             }
             Shortcut::NewWindow => {
                 if let Err(e) = self.open_window(target, false, None) {
@@ -1354,6 +1694,21 @@ pub fn download_profile_key(private: bool) -> &'static str {
     } else {
         "normal"
     }
+}
+
+fn parse_script_json(result: &str) -> Value {
+    match serde_json::from_str::<Value>(result) {
+        Ok(Value::String(s)) => serde_json::from_str(&s).unwrap_or(json!({})),
+        Ok(v) => v,
+        Err(_) => json!({}),
+    }
+}
+
+fn window_key(id: WindowId) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub fn tab_security_state(internal: bool, url: &str) -> crate::url::SecurityState {
