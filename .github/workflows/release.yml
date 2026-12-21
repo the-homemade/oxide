@@ -202,5 +202,6 @@ jobs:
             dist/oxide-browser-*-windows-x86_64.zip \
             dist/oxide-browser-*-linux-x86_64.tar.gz \
             dist/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes
