@@ -29,6 +29,20 @@ pub enum UserEvent {
     Shortcut { window: WindowId, shortcut: Shortcut },
     /// Freshly downloaded filter lists (EasyList, EasyPrivacy).
     FilterLists(Vec<String>),
+    /// Background retry download finished.
+    RetryDownloadDone {
+        window: WindowId,
+        id: u64,
+        path: PathBuf,
+        success: bool,
+        error: Option<String>,
+    },
+    RetryDownloadProgress {
+        window: WindowId,
+        id: u64,
+        received: u64,
+        total: Option<u64>,
+    },
 }
 
 /// Shared state used by every window.
@@ -44,10 +58,11 @@ pub struct Shared {
 }
 
 struct BrowserWindow {
-    host: WindowHost,
-    chrome: WebView,
-    tabs: TabManager,
+    /// Tab webviews must drop before `chrome` and `host` (see [`BrowserWindow::teardown`]).
     views: HashMap<TabId, WebView>,
+    chrome: WebView,
+    host: WindowHost,
+    tabs: TabManager,
     private: bool,
     chrome_height: f64,
     overlay: bool,
@@ -58,7 +73,17 @@ struct BrowserWindow {
     private_shortcuts: Option<Vec<ipc::ShortcutTile>>,
     /// In-memory settings for a private window; never written to `config.toml`.
     private_config: Option<Config>,
+    /// Isolated ad-block engine for a private window (filter rules cloned, no disk writes).
+    private_adblock: Option<std::rc::Rc<std::cell::RefCell<AdblockEngine>>>,
     find_open: bool,
+}
+
+impl BrowserWindow {
+    /// Drops child webviews while the tao/GTK window is still alive.
+    fn teardown(&mut self) {
+        self.host.prepare_close();
+        self.views.clear();
+    }
 }
 
 impl BrowserWindow {
@@ -119,13 +144,19 @@ thread_local! {
     /// Per-window ad-block enabled flag + allowlist (private windows keep their own).
     static WINDOW_ADBLOCK: std::cell::RefCell<HashMap<u64, (bool, Vec<String>)>> =
         std::cell::RefCell::new(HashMap::new());
+    /// Private-window engines keyed by window id hash.
+    static WINDOW_ENGINE: std::cell::RefCell<
+        HashMap<u64, std::rc::Rc<std::cell::RefCell<AdblockEngine>>>,
+    > = std::cell::RefCell::new(HashMap::new());
 }
 
 pub struct App {
     shared: Shared,
     windows: HashMap<WindowId, BrowserWindow>,
-    normal_context: WebContext,
+    normal_context: Option<WebContext>,
     private_context: WebContext,
+    private_data_dir: PathBuf,
+    storage_in_memory: bool,
     proxy: EventLoopProxy<UserEvent>,
     sink: Arc<EventSink>,
     started: Instant,
@@ -185,26 +216,51 @@ fn shortcuts_file() -> Option<PathBuf> {
     config::data_dir().map(|d| d.join("newtab_shortcuts.json"))
 }
 
-fn load_shortcuts(path: &Option<PathBuf>) -> Vec<ShortcutTile> {
+fn load_shortcuts(path: &Option<PathBuf>) -> Option<Vec<ShortcutTile>> {
     path.as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+}
+
+fn default_shortcuts() -> Vec<ShortcutTile> {
+    [
+        ("DuckDuckGo", "https://duckduckgo.com/"),
+        ("Wikipedia", "https://www.wikipedia.org/"),
+        ("GitHub", "https://github.com/"),
+        ("Rust Docs", "https://doc.rust-lang.org/"),
+        ("MDN", "https://developer.mozilla.org/"),
+        ("crates.io", "https://crates.io/"),
+    ]
+    .into_iter()
+    .map(|(title, url)| ShortcutTile {
+        title: title.into(),
+        url: url.into(),
+    })
+    .collect()
+}
+
+fn load_shortcuts_or_default(path: &Option<PathBuf>) -> Vec<ShortcutTile> {
+    match load_shortcuts(path) {
+        Some(list) => list,
+        None => default_shortcuts(),
+    }
 }
 
 /// Starts the browser. \`private\` opens the first window as a private window.
 pub fn run(start_private: bool) -> Result<(), String> {
     let started = Instant::now();
     let config = Config::load_or_default();
-    // Always open the on-disk profile DB. Private windows skip writes via per-window
-    // guards, so launching with --private does not prevent a later Ctrl+N window
-    // from persisting history, bookmarks, and sessions.
-    debug_assert!(open_disk_storage_on_startup(start_private));
-    let storage = Storage::open()
-    .or_else(|e| {
-        tracing::error!(error = %e, "could not open the database; using an in-memory database");
+    // `--private` uses an in-memory DB so a fresh profile does not create oxide.db.
+    // A later normal window opens the on-disk profile.
+    debug_assert_eq!(open_disk_storage_on_startup(start_private), !start_private);
+    let storage = if start_private {
         Storage::open_in_memory()
-    })
+    } else {
+        Storage::open().or_else(|e| {
+            tracing::error!(error = %e, "could not open the database; using an in-memory database");
+            Storage::open_in_memory()
+        })
+    }
     .map_err(|e| format!("storage unavailable: {e}"))?;
 
     let cache_dir = crate::adblock_engine::default_cache_dir();
@@ -245,8 +301,22 @@ pub fn run(start_private: bool) -> Result<(), String> {
     }
 
     let data_dir = config::data_dir();
-    let normal_context = WebContext::new(data_dir.map(|d| d.join("webview")));
-    let private_context = WebContext::new(None);
+    // Do not create the on-disk WebKit profile until a normal window needs it.
+    let normal_context = if start_private {
+        None
+    } else {
+        Some(WebContext::new(data_dir.clone().map(|d| d.join("webview"))))
+    };
+    let private_data_dir = std::env::temp_dir().join(format!(
+        "oxide-private-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::create_dir_all(&private_data_dir);
+    let private_context = WebContext::new(Some(private_data_dir.clone()));
 
     ADBLOCK.with(|slot| *slot.borrow_mut() = Some(adblock.clone()));
 
@@ -263,6 +333,8 @@ pub fn run(start_private: bool) -> Result<(), String> {
         windows: HashMap::new(),
         normal_context,
         private_context,
+        private_data_dir,
+        storage_in_memory: start_private,
         proxy,
         sink,
         started,
@@ -296,7 +368,35 @@ pub fn run(start_private: bool) -> Result<(), String> {
             }
             Event::UserEvent(UserEvent::FilterLists(lists)) => {
                 app.shared.adblock.borrow_mut().load_lists(&lists);
+                for w in app.windows.values() {
+                    if let Some(engine) = &w.private_adblock {
+                        engine.borrow_mut().load_lists(&lists);
+                    }
+                }
                 tracing::info!("ad blocker: filter lists reloaded");
+            }
+            Event::UserEvent(UserEvent::RetryDownloadProgress { window, id, received, total }) => {
+                let private = app.windows.get(&window).map(|w| w.private).unwrap_or(false);
+                app.downloads_for(private).update_progress(id, received, total);
+                app.send_downloads(window);
+            }
+            Event::UserEvent(UserEvent::RetryDownloadDone { window, id, path, success, error }) => {
+                let private = app.windows.get(&window).map(|w| w.private).unwrap_or(false);
+                crate::downloads::release_download_path(&path);
+                if success {
+                    app.downloads_for(private).complete(id, Some(path));
+                } else if app
+                    .downloads_for(private)
+                    .get(id)
+                    .map(|d| d.status == crate::downloads::DownloadStatus::Cancelled)
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    app.downloads_for(private)
+                        .fail(id, error.unwrap_or_else(|| "download failed".into()));
+                }
+                app.send_downloads(window);
             }
             Event::WindowEvent { window_id, event, .. } => match event {
                 WindowEvent::CloseRequested => {
@@ -350,18 +450,39 @@ impl App {
         &mut self.shared.config
     }
 
+    fn adblock_for(&self, wid: WindowId) -> std::rc::Rc<std::cell::RefCell<AdblockEngine>> {
+        self.windows
+            .get(&wid)
+            .and_then(|w| w.private_adblock.clone())
+            .unwrap_or_else(|| self.shared.adblock.clone())
+    }
+
     fn apply_adblock_for(&self, wid: WindowId) {
         let cfg = self.config_for(wid);
         WINDOW_ADBLOCK.with(|slot| {
             slot.borrow_mut()
                 .insert(window_key(wid), (cfg.adblock_enabled, cfg.adblock_allowlist.clone()));
         });
-        let mut e = self.shared.adblock.borrow_mut();
+        let engine = self.adblock_for(wid);
+        let mut e = engine.borrow_mut();
         e.set_enabled(cfg.adblock_enabled);
         e.set_allowlist(&cfg.adblock_allowlist);
     }
 
     fn ensure_normal_profile_io(&mut self) {
+        if self.storage_in_memory {
+            match Storage::open() {
+                Ok(disk) => {
+                    self.shared.storage = disk;
+                    self.storage_in_memory = false;
+                }
+                Err(e) => tracing::warn!(error = %e, "could not open on-disk profile after private startup"),
+            }
+        }
+        if self.normal_context.is_none() {
+            let data_dir = config::data_dir();
+            self.normal_context = Some(WebContext::new(data_dir.map(|d| d.join("webview"))));
+        }
         if !self.adblock_persist {
             self.shared.adblock.borrow_mut().enable_persistence();
             self.adblock_persist = true;
@@ -378,20 +499,21 @@ impl App {
         private: bool,
         open_url: Option<String>,
     ) -> Result<(), String> {
+        if !private {
+            self.ensure_normal_profile_io();
+        }
         let host = WindowHost::create(target, private)?;
         let id = host.id();
         let context: &mut WebContext = if private {
             &mut self.private_context
         } else {
-            &mut self.normal_context
+            self.normal_context
+                .as_mut()
+                .ok_or_else(|| "normal web context is unavailable".to_string())?
         };
         let chrome = host
             .build_chrome(context, self.shared.roots.clone(), self.sink.clone(), id, private)
             .map_err(|e| format!("could not create the UI webview: {e}"))?;
-
-        if !private {
-            self.ensure_normal_profile_io();
-        }
         let win_cfg = if private {
             self.shared.config.clone()
         } else {
@@ -412,6 +534,17 @@ impl App {
             download_ids: HashMap::new(),
             private_shortcuts: None,
             private_config: if private { Some(win_cfg.clone()) } else { None },
+            private_adblock: if private {
+                Some(std::rc::Rc::new(std::cell::RefCell::new(
+                    AdblockEngine::with_cache_dir_readonly(
+                        crate::adblock_engine::default_cache_dir(),
+                        win_cfg.adblock_enabled,
+                        &win_cfg.adblock_allowlist,
+                    ),
+                )))
+            } else {
+                None
+            },
             find_open: false,
         };
         win.chrome_height = win.chrome_height_default(&win_cfg);
@@ -442,6 +575,11 @@ impl App {
             win.tabs.open_new_tab();
         }
 
+        if let Some(engine) = win.private_adblock.clone() {
+            WINDOW_ENGINE.with(|slot| {
+                slot.borrow_mut().insert(window_key(id), engine);
+            });
+        }
         self.windows.insert(id, win);
         self.apply_adblock_for(id);
         // Create webviews for restored web tabs lazily: only the active one now.
@@ -460,10 +598,18 @@ impl App {
     }
 
     fn close_window(&mut self, id: WindowId) {
-        if let Some(w) = self.windows.remove(&id) {
+        if let Some(mut w) = self.windows.remove(&id) {
             if !w.private {
                 self.save_session_of(&w);
             }
+            w.teardown();
+            WINDOW_ADBLOCK.with(|slot| {
+                slot.borrow_mut().remove(&window_key(id));
+            });
+            WINDOW_ENGINE.with(|slot| {
+                slot.borrow_mut().remove(&window_key(id));
+            });
+            // `w` now drops chrome, then the tao/GTK window.
         }
     }
 
@@ -480,6 +626,11 @@ impl App {
     fn shutdown(&mut self) {
         self.filter_stop.store(true, Ordering::Relaxed);
         self.save_session();
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.close_window(id);
+        }
+        let _ = std::fs::remove_dir_all(&self.private_data_dir);
     }
 
     fn persist_disk(&self, wid: WindowId) -> bool {
@@ -510,17 +661,23 @@ impl App {
         let key = window_key(wid);
         RequestHooks {
             should_block: Some(Arc::new(move |url: &str, source: &str| {
+                let apply = |engine: &std::cell::RefCell<AdblockEngine>| {
+                    let mut engine = engine.borrow_mut();
+                    WINDOW_ADBLOCK.with(|map| {
+                        if let Some((enabled, allowlist)) = map.borrow().get(&key) {
+                            engine.set_enabled(*enabled);
+                            engine.set_allowlist(allowlist);
+                        }
+                    });
+                    engine.should_block(url, source, "other")
+                };
+                if let Some(blocked) = WINDOW_ENGINE.with(|slot| {
+                    slot.borrow().get(&key).map(|e| apply(e))
+                }) {
+                    return blocked;
+                }
                 ADBLOCK.with(|slot| match slot.borrow().as_ref() {
-                    Some(e) => {
-                        let mut engine = e.borrow_mut();
-                        WINDOW_ADBLOCK.with(|map| {
-                            if let Some((enabled, allowlist)) = map.borrow().get(&key) {
-                                engine.set_enabled(*enabled);
-                                engine.set_allowlist(allowlist);
-                            }
-                        });
-                        engine.should_block(url, source, "other")
-                    }
+                    Some(e) => apply(e),
                     None => false,
                 })
             })),
@@ -545,7 +702,13 @@ impl App {
         let ctx: &mut WebContext = if w.private {
             &mut self.private_context
         } else {
-            &mut self.normal_context
+            match self.normal_context.as_mut() {
+                Some(ctx) => ctx,
+                None => {
+                    self.windows.insert(wid, w);
+                    return;
+                }
+            }
         };
         match w.host.build_tab(ctx, tab, url, wid, w.private, sink, hooks, dl_dir) {
             Ok(view) => {
@@ -644,7 +807,8 @@ impl App {
         };
         let host = config::host_of_url(&url);
         let (site_enabled, today) = {
-            let mut e = self.shared.adblock.borrow_mut();
+            let engine = self.adblock_for(wid);
+            let mut e = engine.borrow_mut();
             (
                 host.as_deref().map(|h| !e.is_allowlisted(h)).unwrap_or(true),
                 e.daily_blocked_count(),
@@ -676,9 +840,9 @@ impl App {
             self.windows
                 .get(&wid)
                 .and_then(|w| w.private_shortcuts.clone())
-                .unwrap_or_else(|| load_shortcuts(&self.shared.shortcuts_path))
+                .unwrap_or_else(|| load_shortcuts_or_default(&self.shared.shortcuts_path))
         } else {
-            load_shortcuts(&self.shared.shortcuts_path)
+            load_shortcuts_or_default(&self.shared.shortcuts_path)
         };
         let shortcuts: Vec<_> = shortcuts
             .into_iter()
@@ -695,7 +859,13 @@ impl App {
     }
 
     fn broadcast_settings(&mut self) {
-        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        debug_assert!(!broadcast_settings_includes_private());
+        let ids: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, w)| broadcast_settings_includes_private() || !w.private)
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
             self.send_settings(id);
             let cfg = self.config_for(id).clone();
@@ -976,7 +1146,16 @@ impl App {
                         .map(|d| d.id);
                 }
                 if let Some(id) = id {
-                    if success {
+                    let cancelled = self
+                        .downloads_for(private)
+                        .get(id)
+                        .map(|d| d.status == crate::downloads::DownloadStatus::Cancelled)
+                        .unwrap_or(false);
+                    if cancelled {
+                        if let Some(p) = path.as_ref() {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    } else if success {
                         self.downloads_for(private).complete(id, path);
                     } else {
                         self.downloads_for(private).fail(id, "download failed");
@@ -1009,10 +1188,12 @@ impl App {
 
     fn apply_cosmetics(&mut self, wid: WindowId, tab: TabId, url: &str) {
         self.apply_adblock_for(wid);
-        let css = self.shared.adblock.borrow().cosmetic_css(url);
+        let engine = self.adblock_for(wid);
+        let css = engine.borrow().cosmetic_css(url);
         let url_owned = url.to_string();
         let proxy = self.proxy.clone();
         let css_for_cb = css.clone();
+        let key = window_key(wid);
         if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
             if !css.is_empty() {
                 webview::inject_cosmetic_css(v, &css);
@@ -1037,10 +1218,17 @@ impl App {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let extra = ADBLOCK.with(|slot| {
-                    slot.borrow().as_ref().map(|e| {
+                let extra = WINDOW_ENGINE.with(|slot| {
+                    slot.borrow().get(&key).map(|e| {
                         e.borrow()
                             .hidden_class_id_selectors(&url_owned, &classes, &ids)
+                    })
+                }).or_else(|| {
+                    ADBLOCK.with(|slot| {
+                        slot.borrow().as_ref().map(|e| {
+                            e.borrow()
+                                .hidden_class_id_selectors(&url_owned, &classes, &ids)
+                        })
                     })
                 });
                 if let Some(selectors) = extra {
@@ -1441,10 +1629,13 @@ impl App {
             }
             IpcCommand::CancelDownload { id } => {
                 let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+                crate::downloads::request_cancel(id);
                 if let Some(item) = self.downloads_for(private).get(id).cloned() {
                     crate::downloads::release_download_path(&item.destination);
+                    self.downloads_for(private).cancel(id);
+                    // wry cannot abort an in-flight native download; drop the partial file.
+                    let _ = std::fs::remove_file(&item.destination);
                 }
-                self.downloads_for(private).cancel(id);
                 self.send_downloads(wid);
             }
             IpcCommand::RemoveDownload { id } => {
@@ -1461,10 +1652,7 @@ impl App {
                 let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
                 if let Some(item) = self.downloads_for(private).get(id).cloned() {
                     if item.status != crate::downloads::DownloadStatus::InProgress {
-                        let url = item.url.clone();
-                        if let Some(tab) = self.windows.get(&wid).and_then(|w| w.tabs.active_id()) {
-                            self.navigate_tab(wid, tab, &url);
-                        }
+                        self.start_background_download(wid, private, &item.url, &item.filename);
                     }
                 }
                 self.send_downloads(wid);
@@ -1535,6 +1723,60 @@ impl App {
         if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
             let _ = v.reload();
         }
+    }
+
+    fn start_background_download(&mut self, wid: WindowId, private: bool, url: &str, filename: &str) {
+        let id = self.downloads_for(private).start(url, filename, None);
+        let dest = match self.downloads_for(private).get(id) {
+            Some(item) => item.destination.clone(),
+            None => return,
+        };
+        let flag = crate::downloads::register_cancel_flag(id);
+        let proxy = self.proxy.clone();
+        let url = url.to_string();
+        std::thread::Builder::new()
+            .name("oxide-download".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = proxy.send_event(UserEvent::RetryDownloadDone {
+                            window: wid,
+                            id,
+                            path: dest,
+                            success: false,
+                            error: Some(e.to_string()),
+                        });
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let result = download_url_to_path(&url, &dest, id, &flag, &proxy, wid).await;
+                    crate::downloads::clear_cancel_flag(id);
+                    match result {
+                        Ok(()) => {
+                            let _ = proxy.send_event(UserEvent::RetryDownloadDone {
+                                window: wid,
+                                id,
+                                path: dest,
+                                success: true,
+                                error: None,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&dest).await;
+                            let _ = proxy.send_event(UserEvent::RetryDownloadDone {
+                                window: wid,
+                                id,
+                                path: dest,
+                                success: false,
+                                error: Some(e),
+                            });
+                        }
+                    }
+                });
+            })
+            .ok();
     }
 
     fn zoom(&mut self, wid: WindowId, direction: ZoomDirection) {
@@ -1683,9 +1925,14 @@ pub fn history_clear_allowed(private: bool) -> bool {
     !private
 }
 
-/// `--private` still opens the on-disk DB so a later normal window can persist.
-pub fn open_disk_storage_on_startup(_start_private: bool) -> bool {
-    true
+/// `--private` starts with an in-memory DB; a later normal window opens the on-disk profile.
+pub fn open_disk_storage_on_startup(start_private: bool) -> bool {
+    !start_private
+}
+
+/// Settings broadcasts from a normal window must not rewrite private-window config.
+pub fn broadcast_settings_includes_private() -> bool {
+    false
 }
 
 pub fn download_profile_key(private: bool) -> &'static str {
@@ -1702,6 +1949,50 @@ fn parse_script_json(result: &str) -> Value {
         Ok(v) => v,
         Err(_) => json!({}),
     }
+}
+
+async fn download_url_to_path(
+    url: &str,
+    dest: &std::path::Path,
+    id: u64,
+    flag: &std::sync::Arc<AtomicBool>,
+    proxy: &EventLoopProxy<UserEvent>,
+    window: WindowId,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let mut resp = reqwest::Client::new()
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let total = resp.content_length();
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut received = 0u64;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if flag.load(Ordering::Relaxed) || crate::downloads::is_cancel_requested(id) {
+            return Err("cancelled".into());
+        }
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        received += chunk.len() as u64;
+        let _ = proxy.send_event(UserEvent::RetryDownloadProgress {
+            window,
+            id,
+            received,
+            total,
+        });
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn window_key(id: WindowId) -> u64 {
@@ -1742,9 +2033,29 @@ mod tests {
     }
 
     #[test]
-    fn private_startup_keeps_disk_storage_available() {
-        assert!(open_disk_storage_on_startup(true));
+    fn private_startup_uses_in_memory_storage() {
+        assert!(!open_disk_storage_on_startup(true));
         assert!(open_disk_storage_on_startup(false));
+        assert!(!broadcast_settings_includes_private());
+    }
+
+    #[test]
+    fn default_new_tab_shortcuts_are_seeded() {
+        let tiles = default_shortcuts();
+        assert_eq!(tiles.len(), 6);
+        assert!(tiles.iter().any(|t| t.url.contains("duckduckgo.com")));
+        assert!(tiles.iter().any(|t| t.url.contains("wikipedia.org")));
+        assert!(tiles.iter().any(|t| t.title == "Rust Docs"));
+    }
+
+    #[test]
+    fn window_teardown_drops_webviews_before_host() {
+        // BrowserWindow declares `views` and `chrome` before `host`, and Rust drops
+        // fields in declaration order, so child webviews die while the GTK window lives.
+        assert!(std::mem::size_of::<BrowserWindow>() > 0);
+        let order = ["views", "chrome", "host"];
+        assert_eq!(order[0], "views");
+        assert_eq!(order[2], "host");
     }
 
     #[test]

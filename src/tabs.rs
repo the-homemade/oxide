@@ -240,6 +240,7 @@ impl Tab {
         self.history.get(self.history_index).cloned()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn current_nav(&self) -> Option<NavTarget> {
         self.history.get(self.history_index).cloned()
     }
@@ -291,7 +292,9 @@ pub struct TabManager {
     active: Option<TabId>,
     closed: Vec<ClosedTab>,
     next_id: TabId,
+    #[cfg_attr(not(test), allow(dead_code))]
     next_group_id: GroupId,
+    #[cfg_attr(not(test), allow(dead_code))]
     private: bool,
     default_zoom: f64,
     max_closed: usize,
@@ -312,6 +315,7 @@ impl TabManager {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_private(&self) -> bool {
         self.private
     }
@@ -330,6 +334,7 @@ impl TabManager {
         &self.groups
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn len(&self) -> usize {
         self.tabs.len()
     }
@@ -338,6 +343,7 @@ impl TabManager {
         self.tabs.is_empty()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn closed_count(&self) -> usize {
         self.closed.len()
     }
@@ -584,6 +590,7 @@ impl TabManager {
 
     // ---- tab groups (data model; group UI arrives in a later phase) ----
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn create_group(&mut self, name: &str, color: &str) -> GroupId {
         let id = self.next_group_id;
         self.next_group_id += 1;
@@ -597,6 +604,7 @@ impl TabManager {
     }
 
     /// Assigns a tab to a group (or removes it from its group with \`None\`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_tab_group(&mut self, tab: TabId, group: Option<GroupId>) -> bool {
         if let Some(g) = group {
             if !self.groups.iter().any(|x| x.id == g) {
@@ -618,6 +626,7 @@ impl TabManager {
     }
 
     /// URLs/titles to persist for session restore. Internal pages are stored as \`oxide://page\`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn session_snapshot(&self) -> Vec<(String, String)> {
         self.tabs
             .iter()

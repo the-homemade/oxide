@@ -445,10 +445,14 @@ pub struct RequestHooks {
 // ---------------------------------------------------------------------------------------------
 
 /// Per-window native container.
+///
+/// Field order matters: on Linux the `gtk::Fixed` (and any child webviews owned by
+/// the caller) must be dropped *before* the tao `Window`, otherwise GTK/X11 can
+/// raise `BadDrawable` when a secondary window closes.
 pub struct WindowHost {
-    pub window: Window,
     #[cfg(target_os = "linux")]
     fixed: gtk::Fixed,
+    pub window: Window,
 }
 
 impl WindowHost {
@@ -486,14 +490,24 @@ impl WindowHost {
         };
 
         Ok(Self {
-            window,
             #[cfg(target_os = "linux")]
             fixed,
+            window,
         })
     }
 
     pub fn id(&self) -> WindowId {
         self.window.id()
+    }
+
+    /// Hides the native window before child webviews are dropped.
+    pub fn prepare_close(&self) {
+        self.window.set_visible(false);
+        #[cfg(target_os = "linux")]
+        {
+            use gtk::prelude::*;
+            self.fixed.hide();
+        }
     }
 
     /// Inner size in logical pixels.
@@ -726,6 +740,10 @@ pub fn find_script(query: &str, forward: bool) -> String {
         r#"(function(){{
   var q={q};
   var forward={forward};
+  if (window.__oxideFindQuery !== q) {{
+    window.__oxideFindQuery = q;
+    window.__oxideFindIndex = 0;
+  }}
   function countMatches(text, query) {{
     if (!query) return 0;
     var hay = String(text || '').toLowerCase();
@@ -734,17 +752,45 @@ pub fn find_script(query: &str, forward: bool) -> String {
     while (needle && (i = hay.indexOf(needle, i)) !== -1) {{ n++; i += needle.length; }}
     return n;
   }}
-  var total = 0;
-  try {{
-    var walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, null);
-    var node;
-    while ((node = walker.nextNode())) {{
-      if (node.parentElement && /^(SCRIPT|STYLE|NOSCRIPT)$/.test(node.parentElement.tagName)) continue;
-      total += countMatches(node.nodeValue, q);
-    }}
-  }} catch (e) {{}}
-  var found = false;
-  try {{ found = !!window.find(q, false, !forward, true, false, true, false); }} catch (e) {{}}
+  function collectText(root) {{
+    var out = '';
+    try {{
+      var walker = (root.ownerDocument || document).createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+      var node;
+      while ((node = walker.nextNode())) {{
+        if (node.parentElement && /^(SCRIPT|STYLE|NOSCRIPT)$/.test(node.parentElement.tagName)) continue;
+        out += node.nodeValue || '';
+      }}
+    }} catch (e) {{}}
+    return out;
+  }}
+  function countInWindow(win) {{
+    var total = 0;
+    try {{
+      var doc = win.document;
+      if (!doc) return 0;
+      total += countMatches(collectText(doc.body || doc.documentElement), q);
+      var frames = win.frames || [];
+      for (var i = 0; i < frames.length; i++) {{
+        try {{ total += countInWindow(frames[i]); }} catch (e) {{}}
+      }}
+    }} catch (e) {{}}
+    return total;
+  }}
+  function findInWindow(win) {{
+    try {{
+      if (win.find(q, false, !forward, true, false, true, false)) return true;
+    }} catch (e) {{}}
+    try {{
+      var frames = win.frames || [];
+      for (var i = 0; i < frames.length; i++) {{
+        try {{ if (findInWindow(frames[i])) return true; }} catch (e) {{}}
+      }}
+    }} catch (e) {{}}
+    return false;
+  }}
+  var total = countInWindow(window);
+  var found = q ? findInWindow(window) : false;
   var active = 0;
   if (found && total > 0) {{
     active = window.__oxideFindIndex || 0;
@@ -1213,7 +1259,10 @@ mod tests {
         let js = find_script("leaf", true);
         assert!(js.contains("leaf"));
         assert!(js.contains("total"));
-        assert!(js.contains("window.find"));
+        assert!(js.contains(".find("));
+        assert!(js.contains("__oxideFindQuery"));
+        assert!(js.contains("frames"));
+        assert!(js.contains("collectText"));
     }
 }
 

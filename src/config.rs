@@ -165,6 +165,7 @@ impl SearchEngine {
     }
 
     /// Search URL template with a `{query}` placeholder.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn search_url_template(self) -> String {
         format!("{}{{query}}", self.search_url_prefix())
     }
@@ -399,6 +400,7 @@ impl Config {
     }
 
     /// Removes a site from the ad-block allowlist. Returns true if it was present.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn allowlist_remove(&mut self, site: &str) -> bool {
         let Some(n) = normalize_site(site) else {
             return false;

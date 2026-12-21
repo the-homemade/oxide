@@ -6,13 +6,14 @@ use url::Url;
 use crate::brand::SCHEME;
 use crate::config::SearchEngine;
 
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 /// Prefix of internal URLs, e.g. `oxide://`.
 pub fn internal_scheme_prefix() -> String {
     format!("{SCHEME}://")
 }
 
 /// URL of the internal New Tab page (`oxide://newtab`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const NEWTAB_URL: &str = "oxide://newtab";
 
 /// Built-in UI pages addressed as `oxide://<page>`.
@@ -73,6 +74,7 @@ pub struct ResolvedInput {
 }
 
 impl ResolvedInput {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_search(&self) -> bool {
         self.kind == InputKind::Search
     }
@@ -133,6 +135,7 @@ fn is_local_host(host: &str) -> bool {
 }
 
 /// True for localhost, `*.localhost`, loopback IPv4 (`127.0.0.0/8`) and `[::1]`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_local_hostname(host: &str) -> bool {
     is_local_host(host)
 }
@@ -289,6 +292,7 @@ pub fn upgrade_to_https(url: &str) -> String {
     parsed.to_string()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 /// Resolves address-bar text into a URL string.
 ///
 /// * `oxide://...` and allowlisted schemes (`http://`, `https://`, `file://`,
@@ -375,6 +379,7 @@ pub fn resolve_input_detailed(
 }
 
 /// True if `url` is HTTPS.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_https(url: &str) -> bool {
     Url::parse(url.trim())
         .map(|u| u.scheme() == "https")
@@ -397,6 +402,7 @@ pub fn security_state(url: &str) -> SecurityState {
 }
 
 /// Host shown in the address bar / shield popover (without `www.`), if any.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn display_host(url: &str) -> Option<String> {
     if is_internal_url(url) {
         return Some(format!("{SCHEME}://{}", parse_internal_page(url)?.name()));

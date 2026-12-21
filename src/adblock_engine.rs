@@ -207,7 +207,7 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 }
 
 impl AdblockEngine {
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Creates an engine backed by the default cache directory, loading cached lists
     /// if present, otherwise the built-in baseline. `allowlist` comes from settings.
     pub fn new(enabled: bool, allowlist: &[String]) -> AdblockEngine {
@@ -294,11 +294,13 @@ impl AdblockEngine {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn persistence_enabled(&self) -> bool {
         self.persist_stats
     }
 
     /// Engine with only the given filter list text (plus the built-in baseline), no disk I/O.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_rules(rules: &str, enabled: bool) -> AdblockEngine {
         AdblockEngine {
             engine: build_engine(&[rules.to_string()]),
@@ -321,13 +323,14 @@ impl AdblockEngine {
         };
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn list_source(&self) -> ListSource {
         self.source
     }
 
     // ------------------------------------------------------------ settings
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -336,7 +339,7 @@ impl AdblockEngine {
         self.enabled = enabled;
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn allowlist(&self) -> &[String] {
         &self.allowlist
     }
@@ -355,6 +358,7 @@ impl AdblockEngine {
     }
 
     /// Adds a site to the allowlist. Returns true if newly added.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn allow_site(&mut self, site: &str) -> bool {
         match normalize_site(site) {
             Some(n) if !self.allowlist.contains(&n) => {
@@ -366,6 +370,7 @@ impl AdblockEngine {
     }
 
     /// Removes a site from the allowlist. Returns true if it was present.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn disallow_site(&mut self, site: &str) -> bool {
         let Some(n) = normalize_site(site) else {
             return false;
@@ -511,6 +516,7 @@ impl AdblockEngine {
     }
 
     /// Resets today's blocked counter.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reset_daily_blocked_count(&mut self) {
         self.stats.day = today_local();
         self.stats.blocked = 0;
@@ -537,7 +543,7 @@ impl AdblockEngine {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Unix seconds of the last successful list download, if any.
     pub fn last_updated(&self) -> Option<i64> {
         self.meta().last_updated

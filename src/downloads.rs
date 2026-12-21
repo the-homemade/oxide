@@ -13,6 +13,12 @@
 //! otherwise items stay at `total_bytes = None` (indeterminate) until completion.
 //! [`DownloadManager::download_to_disk`] is an optional helper that fetches a URL
 //! itself with `reqwest` and reports byte progress.
+//!
+//! wry's download callbacks do not expose a cancel handle. Cancelling a native
+//! webview download therefore marks the item cancelled and deletes any partial
+//! file; the engine may still finish writing, and a late completion is ignored
+//! and the file removed. Retry uses an in-process `reqwest` download so it can
+//! be aborted between chunks and does not navigate the current tab.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -56,6 +62,7 @@ pub struct DownloadItem {
 impl DownloadItem {
     /// Progress in percent (0–100). `None` if the total size is unknown.
     /// Completed downloads report 100.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn progress_percent(&self) -> Option<f64> {
         if self.status == DownloadStatus::Completed {
             return Some(100.0);
@@ -175,6 +182,42 @@ fn percent_decode(s: &str) -> String {
 
 /// Process-wide destinations reserved by in-flight webview downloads.
 static RESERVED_PATHS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// Download ids whose retry/background transfer should abort.
+static CANCEL_FLAGS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Registers a cancel flag for a background download.
+pub fn register_cancel_flag(id: u64) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Ok(mut map) = CANCEL_FLAGS.lock() {
+        map.insert(id, flag.clone());
+    }
+    flag
+}
+
+/// Signals a background download to stop.
+pub fn request_cancel(id: u64) {
+    if let Ok(map) = CANCEL_FLAGS.lock() {
+        if let Some(flag) = map.get(&id) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn clear_cancel_flag(id: u64) {
+    if let Ok(mut map) = CANCEL_FLAGS.lock() {
+        map.remove(&id);
+    }
+}
+
+pub fn is_cancel_requested(id: u64) -> bool {
+    CANCEL_FLAGS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&id).map(|f| f.load(std::sync::atomic::Ordering::Relaxed)))
+        .unwrap_or(false)
+}
 
 /// Ensures `dir` exists and returns a unique destination, also avoiding paths already
 /// reserved by parallel downloads that have not yet created a file on disk.
@@ -220,7 +263,7 @@ pub fn unique_path(dir: &Path, filename: &str, reserved: &[PathBuf]) -> PathBuf 
     unreachable!()
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 /// Errors from the download helper.
 #[derive(Debug)]
 pub enum DownloadError {
@@ -286,7 +329,7 @@ impl DownloadManager {
         &self.dir
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_downloads_dir(&mut self, dir: impl Into<PathBuf>) {
         self.dir = dir.into();
     }
@@ -347,6 +390,7 @@ impl DownloadManager {
     }
 
     /// Finds the in-progress download whose destination matches `path`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn find_in_progress_by_destination(&self, path: &Path) -> Option<&DownloadItem> {
         self.items.iter().rev().find(|i| {
             i.destination == path && i.status == DownloadStatus::InProgress
@@ -434,6 +478,7 @@ impl DownloadManager {
     }
 
     /// All downloads, oldest first.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn list(&self) -> &[DownloadItem] {
         &self.items
     }
@@ -443,6 +488,7 @@ impl DownloadManager {
         self.items.iter().rev().cloned().collect()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn active(&self) -> Vec<&DownloadItem> {
         self.items
             .iter()
@@ -463,7 +509,7 @@ impl DownloadManager {
         before != self.items.len()
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Downloads `url` with `reqwest` into the downloads folder, updating progress as
     /// bytes arrive. Checks for cancellation between chunks. Returns the item id.
     pub async fn download_to_disk(
@@ -534,7 +580,6 @@ impl DownloadManager {
     }
 }
 
-#[allow(dead_code)]
 /// Opens a downloaded file with the platform handler.
 pub fn open_download_file(path: &Path) -> std::io::Result<()> {
     open_with_system(path)
@@ -584,6 +629,7 @@ fn open_with_system(path: &Path) -> std::io::Result<()> {
 }
 
 /// Convenience: map of id -> item.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn items_by_id(items: &[DownloadItem]) -> HashMap<u64, DownloadItem> {
     items.iter().map(|i| (i.id, i.clone())).collect()
 }
@@ -635,6 +681,17 @@ mod tests {
         let reserved = vec![dir.join("other.bin")];
         assert_eq!(unique_path(&dir, "other.bin", &reserved), dir.join("other (1).bin"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cancel_flag_round_trip() {
+        let flag = register_cancel_flag(42);
+        assert!(!is_cancel_requested(42));
+        request_cancel(42);
+        assert!(is_cancel_requested(42));
+        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+        clear_cancel_flag(42);
+        assert!(!is_cancel_requested(42));
     }
 
     #[test]

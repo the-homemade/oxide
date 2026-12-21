@@ -59,6 +59,14 @@
     { id: "copper-rose", name: "Copper rose", color: "#C86D51" },
   ];
   const TILE_COLORS = ["#EE8434", "#D4A24C", "#8FA84B", "#C94A38", "#C86D51", "#B07A4F", "#A3B86C", "#D98E5A"];
+  const DEFAULT_SHORTCUTS = [
+    { title: "DuckDuckGo", url: "https://duckduckgo.com/" },
+    { title: "Wikipedia", url: "https://www.wikipedia.org/" },
+    { title: "GitHub", url: "https://github.com/" },
+    { title: "Rust Docs", url: "https://doc.rust-lang.org/" },
+    { title: "MDN", url: "https://developer.mozilla.org/" },
+    { title: "crates.io", url: "https://crates.io/" },
+  ];
   const GROUP_COLORS = ["#EE8434", "#D4A24C", "#8FA84B", "#C94A38", "#C86D51", "#BFA98F"];
   const SEARCH_ENGINES = {
     duckduckgo: { name: "DuckDuckGo", url: "https://duckduckgo.com/?q=%s" },
@@ -950,6 +958,9 @@
       list = state.mostVisited.filter((m) => m && m.url && !isInternal(m.url)).slice(0, 7)
         .map((m, i) => ({ id: "mv-" + i, title: m.title || m.host || hostOf(m.url), url: m.url, color: colorFor(m.host || m.url), mostVisited: true }));
     }
+    if (!list.length && !state.shortcutsInitialized) {
+      list = DEFAULT_SHORTCUTS.map((s, i) => ({ id: "def-" + i, title: s.title, url: s.url, color: colorFor(s.title) }));
+    }
     let html = list.map((s, i) => {
       const color = s.color || colorFor(s.title || s.url);
       const fav = safeFavicon(s.favicon);
@@ -1278,7 +1289,7 @@
     const c = $("#find-count");
     c.textContent = ui.findTotal ? ui.findActive + "/" + ui.findTotal : "0/0";
     c.classList.toggle("none", !!ui.findQuery && !ui.findTotal);
-    const canStep = !!ui.findQuery;
+    const canStep = ui.findTotal > 0;
     $("#find-prev").disabled = !canStep;
     $("#find-next").disabled = !canStep;
   }
@@ -1302,6 +1313,8 @@
   }
   function findQueryChanged() {
     ui.findQuery = $("#find-input").value;
+    ui.findActive = 0;
+    ui.findTotal = 0;
     const t = activeTab();
     sendIpc("find.query", { tabId: t ? t.id : null, query: ui.findQuery });
     if (demoMode) {
@@ -1442,6 +1455,9 @@
     if (!state.shortcuts.length && !state.shortcutsInitialized && Array.isArray(state.mostVisited) && state.mostVisited.length) {
       state.shortcuts = state.mostVisited.filter((m) => m && m.url && !isInternal(m.url)).slice(0, 7)
         .map((m, i) => ({ id: "mv-" + i, title: m.title || m.host || hostOf(m.url), url: m.url, color: colorFor(m.host || m.url) }));
+    }
+    if (!state.shortcuts.length && !state.shortcutsInitialized) {
+      state.shortcuts = DEFAULT_SHORTCUTS.map((s, i) => ({ id: "def-" + i, title: s.title, url: s.url, color: colorFor(s.title) }));
     }
     state.shortcutsInitialized = true;
   }
