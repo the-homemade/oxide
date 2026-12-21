@@ -21,7 +21,7 @@
  *   {cmd:"NewPrivateWindow"}                 {cmd:"GetNewTabData"}
  *   {cmd:"SaveShortcuts", shortcuts:[{title,url}]}
  *   {cmd:"OpenInternalPage", page:"newtab"|"settings"|"history"|"bookmarks"|"downloads"}
- *   {cmd:"SetChromeOverlay", open, height?}  popover/menu/modal/palette/find bar open -> expand chrome
+ *   {cmd:"SetChromeOverlay", open, height?, full?}  popover/menu/modal/palette open; full hides the page, otherwise height insets it
  *   {cmd:"SetChromeLayout", top_height}      tab strip + toolbar (+ bookmarks bar), CSS px
  *   {cmd:"GetThemes"} {cmd:"ApplyTheme", id} {cmd:"SaveTheme", theme} {cmd:"DeleteTheme", id}
  *   {cmd:"DuplicateTheme", id} {cmd:"ExportTheme", id} {cmd:"ImportTheme", contents}
@@ -246,7 +246,15 @@
     switch (type) {
       case "chrome.ready": return sendCmd("UiReady");
       case "chrome.layout": return sendCmd("SetChromeLayout", { top_height: p.height, sidebar_width: p.sidebarWidth || 0 });
-      case "chrome.overlay": return sendCmd("SetChromeOverlay", { open: !!p.open });
+      case "chrome.overlay": {
+        const msg = { open: !!p.open };
+        if (p.open && p.full) msg.full = true;
+        else if (p.open) {
+          msg.full = false;
+          if (p.height) msg.height = p.height;
+        }
+        return sendCmd("SetChromeOverlay", msg);
+      }
       case "tab.new": return p.url ? sendCmd("NewTab", { url: p.url }) : sendCmd("NewTab");
       case "tab.close": return p.id != null ? sendCmd("CloseTab", { id: p.id }) : sendCmd("CloseTab");
       case "tab.reopen": return sendCmd("ReopenClosedTab");
@@ -1304,13 +1312,50 @@
     else if (page === "passwords") sendCmd("GetVaultState");
   }
 
-  // Tell Rust when a popover / menu / modal / find bar is open so the chrome webview can
-  // expand over the page area and draw it (SetChromeOverlay).
-  let lastOverlay = null;
+  // Tell Rust when a popover / menu / modal is open so native layout can keep the overlay
+  // visible. Toolbar popovers send their bottom edge so the live page can stay visible
+  // underneath; Command Palette, Theme Editor, and modals request a full overlay.
+  let lastOverlayKey = null;
+  function popoverOpen() {
+    return ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].some((s) => {
+      const el = $(s);
+      return !!(el && !el.hidden);
+    });
+  }
+  function overlayPayload() {
+    const full = modalOpen() || ui.paletteOpen || ui.themeEditorOpen;
+    const pop = popoverOpen();
+    const open = full || pop;
+    let height = 0;
+    if (pop && !full) {
+      ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].forEach((s) => {
+        const el = $(s);
+        if (!el || el.hidden) return;
+        const r = el.getBoundingClientRect();
+        height = Math.max(height, Math.ceil(r.bottom + 12));
+      });
+      height = Math.max(height, Math.ceil(chromeHeight() + 8));
+    }
+    return { open, full, height };
+  }
   function syncOverlay() {
-    const open = !$("#shield-pop").hidden || !$("#menu-pop").hidden || !$("#ctx-menu").hidden || !$("#password-pop").hidden || modalOpen() || ui.paletteOpen || ui.themeEditorOpen;
-    document.documentElement.classList.toggle("overlay-open", open);
-    if (open !== lastOverlay) { lastOverlay = open; sendIpc("chrome.overlay", { open }); }
+    const payload = overlayPayload();
+    document.documentElement.classList.toggle("overlay-open", payload.open);
+    const key = payload.open + ":" + payload.full + ":" + payload.height;
+    if (key !== lastOverlayKey) {
+      lastOverlayKey = key;
+      sendIpc("chrome.overlay", payload);
+    }
+    if (payload.open && !payload.full) {
+      requestAnimationFrame(() => {
+        const again = overlayPayload();
+        const next = again.open + ":" + again.full + ":" + again.height;
+        if (next !== lastOverlayKey) {
+          lastOverlayKey = next;
+          sendIpc("chrome.overlay", again);
+        }
+      });
+    }
   }
 
   function downloadText(name, text) {
@@ -3302,6 +3347,15 @@
     syncOverlay();
   }
   function closeChromeOverlays(notify) {
+    ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
+    const shieldBtn = $("#shield-btn"); if (shieldBtn) shieldBtn.classList.remove("open");
+    const menuBtn = $("#menu-btn"); if (menuBtn) menuBtn.classList.remove("open");
+    const pwBtn = $("#password-btn"); if (pwBtn) pwBtn.classList.remove("open");
+    openPop = null;
+    if (modalOpen()) {
+      $("#modal-backdrop").hidden = true;
+      modalOnClose = null;
+    }
     if (ui.paletteOpen) {
       ui.paletteOpen = false;
       const backdrop = $("#palette-backdrop");
@@ -3315,7 +3369,7 @@
       applyAppearance();
     }
     if (notify !== false) syncOverlay();
-    else lastOverlay = false;
+    else lastOverlayKey = "false:false:0";
   }
   function renderPaletteResults() {
     const list = $("#palette-list");

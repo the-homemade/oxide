@@ -10,7 +10,10 @@
 //!   cannot call the browser's IPC. The chrome webview fills the whole window underneath;
 //!   the active tab's webview is placed on top of the content area.
 //! * When the active tab shows a built-in page (New Tab, Settings, ...) or the chrome opens a
-//!   popover, all content webviews are hidden and the chrome is visible in full.
+//!   full-window overlay (Command Palette, Theme Editor, modal), content webviews are hidden
+//!   and the chrome is visible in full. Toolbar popovers (Ad Blocker, `...` menu, password
+//!   popover, context menus) keep the live page visible and inset the tab webview below the
+//!   popover so chrome can paint it.
 //!
 //! Platform notes:
 //! * Windows: child webviews are attached with \`build_as_child\`.
@@ -487,7 +490,8 @@ impl WindowHost {
         let mut builder = WindowBuilder::new()
             .with_title(title)
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
-            .with_min_inner_size(LogicalSize::new(480.0, 320.0));
+            .with_min_inner_size(LogicalSize::new(480.0, 320.0))
+            .with_background_color(crate::themes::DEFAULT_BG_RGBA);
         if let Some(pos) = centered_window_position(target, 1280.0, 820.0) {
             builder = builder.with_position(pos);
         }
@@ -550,6 +554,11 @@ impl WindowHost {
         }
     }
 
+    /// Applies the theme background to the native window so uncovered regions never flash white.
+    pub fn set_background_color(&self, color: (u8, u8, u8, u8)) {
+        self.window.set_background_color(Some(color));
+    }
+
     /// Creates the chrome (browser UI) webview. This is the only webview with an IPC handler.
     pub fn build_chrome(
         &self,
@@ -558,6 +567,7 @@ impl WindowHost {
         sink: Arc<EventSink>,
         window_id: WindowId,
         private: bool,
+        background: (u8, u8, u8, u8),
     ) -> wry::Result<WebView> {
         let roots = Arc::new(roots);
         let builder = WebViewBuilder::new_with_web_context(context)
@@ -578,7 +588,7 @@ impl WindowHost {
             })
             // The chrome itself is part of the private session too, so nothing it caches is kept.
             .with_incognito(private)
-            .with_background_color((0x1E, 0x15, 0x10, 0xFF))
+            .with_background_color(background)
             .with_hotkeys_zoom(false)
             .with_devtools(cfg!(debug_assertions))
             .with_clipboard(true)
@@ -603,6 +613,7 @@ impl WindowHost {
         sink: Arc<EventSink>,
         hooks: RequestHooks,
         download_dir: PathBuf,
+        background: (u8, u8, u8, u8),
     ) -> wry::Result<WebView> {
         let s1 = sink.clone();
         let s2 = sink.clone();
@@ -612,7 +623,7 @@ impl WindowHost {
         let builder = WebViewBuilder::new_with_web_context(context)
             .with_url(if url.is_empty() { "about:blank" } else { url })
             .with_incognito(private)
-            .with_background_color((0x1E, 0x15, 0x10, 0xFF))
+            .with_background_color(background)
             .with_hotkeys_zoom(true)
             .with_clipboard(true)
             .with_devtools(cfg!(debug_assertions))
@@ -696,7 +707,8 @@ impl WindowHost {
     ///
     /// * \`show_content\`: the active tab shows a web page (otherwise the chrome shows a
     ///   built-in page and fills the window).
-    /// * \`overlay\`: the chrome has a popover/menu open and must be drawn over the page.
+    /// * \`overlay\`: a chrome overlay is open. Full overlays hide tab webviews; toolbar
+    ///   popovers inset them so the live page stays visible.
     #[allow(dead_code)]
     pub fn layout(
         &self,
@@ -716,6 +728,7 @@ impl WindowHost {
                 window_height: h,
                 show_content,
                 overlay,
+                overlay_full: overlay,
                 bookmarks_bar: false,
                 find_open: false,
                 ..LayoutInput::default()
@@ -743,38 +756,19 @@ impl WindowHost {
         input.window_width = w;
         input.window_height = h;
         input.reader_bar = reader_active;
-        if chrome_height > 0.0 {
-            // Honour the chrome-reported top height, but keep computed pane x/width.
-        }
         let mut computed = layout::compute_layout(input);
         if chrome_height > 0.0 && (chrome_height - computed.top_height).abs() > 0.5 {
             computed.top_height = chrome_height;
-            computed.content.y = chrome_height;
-            computed.content.height = (h - chrome_height).max(1.0);
-            computed.primary.y = chrome_height;
-            computed.primary.height = computed.content.height;
-            if let Some(sec) = computed.secondary.as_mut() {
-                sec.y = chrome_height;
-                sec.height = computed.content.height;
-            }
-            if let Some(div) = computed.divider.as_mut() {
-                div.y = chrome_height;
-                div.height = computed.content.height;
-            }
-            if !computed.chrome_full_window {
-                computed.chrome.height = chrome_height.max(1.0);
-            }
         }
-        // Hide a pane's native webview only when that pane is not showing a live page.
+        layout::apply_content_origin(&mut computed, &input, h);
+        // Hide a pane's native webview only for built-in pages or a full-window overlay.
+        // Toolbar popovers keep the live page visible and inset it below the popover.
         // Reader View is per-pane: the other split pane must stay visible.
-        let content_visible = input.show_content && !input.overlay;
+        let content_visible = input.show_content && !layout::hides_tab_webviews(&input);
         let _ = reader_active;
-        let chrome_rect = if content_visible && !computed.chrome_full_window {
-            Self::rect_from_layout(computed.chrome)
-        } else {
-            self.full_rect()
-        };
-        if let Err(e) = chrome.set_bounds(chrome_rect) {
+        // Chrome stays full-window on every layout so WebView2 never has to grow the
+        // chrome HWND when a popover opens (that resize flashes white and clips menus).
+        if let Err(e) = chrome.set_bounds(self.full_rect()) {
             tracing::debug!(error = %e, "chrome set_bounds failed");
         }
         for (id, view) in tabs {
@@ -783,10 +777,12 @@ impl WindowHost {
             if is_primary {
                 let _ = view.set_bounds(Self::rect_from_layout(computed.primary));
                 let _ = view.set_visible(true);
+                platform::raise_view(view);
             } else if is_secondary {
                 if let Some(sec) = computed.secondary {
                     let _ = view.set_bounds(Self::rect_from_layout(sec));
                     let _ = view.set_visible(true);
+                    platform::raise_view(view);
                 } else {
                     let _ = view.set_visible(false);
                 }
@@ -988,6 +984,13 @@ mod platform {
     use gtk::prelude::*;
     use wry::WebViewExtUnix;
 
+    pub fn raise_view(view: &WebView) {
+        let widget = view.webview();
+        if let Some(gdk_window) = widget.window() {
+            gdk_window.raise();
+        }
+    }
+
     pub fn attach_chrome_shortcuts(view: &WebView, window: WindowId) {
         attach(view, window, true);
     }
@@ -1062,6 +1065,10 @@ mod platform {
     thread_local! {
         static ENV: std::cell::RefCell<Option<ICoreWebView2Environment>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    pub fn raise_view(_view: &WebView) {
+        // wry SetWindowPos uses SWP_NOZORDER; creation order keeps tabs above chrome.
     }
 
     pub fn attach_chrome_shortcuts(view: &WebView, window: WindowId) {
@@ -1225,6 +1232,8 @@ mod platform {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod platform {
     use super::*;
+
+    pub fn raise_view(_view: &WebView) {}
 
     pub fn attach_chrome_shortcuts(_view: &WebView, _window: WindowId) {}
 
