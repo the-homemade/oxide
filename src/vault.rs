@@ -8,10 +8,12 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::rngs::OsRng;
+use rand::seq::SliceRandom;
+use rand::Rng;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -36,6 +38,19 @@ pub const MIN_MASTER_LEN: usize = 8;
 pub const DEFAULT_AUTO_LOCK_MINUTES: u32 = 15;
 /// Verification plaintext sealed at setup.
 const VERIFIER_PLAINTEXT: &[u8] = b"oxide-vault-check-v1";
+/// Format tag bound into verifier AAD.
+const VAULT_FORMAT: &[u8] = b"oxide-vault-v1";
+/// Maximum CSV import rows.
+pub const MAX_CSV_ROWS: usize = 5_000;
+/// Argon2id memory cost bounds (KiB). Lower bound allows cheap unit-test params.
+pub const MIN_M_COST: u32 = 8;
+/// Argon2id memory cost upper bound (256 MiB) to stop tampered DBs from OOMing.
+pub const MAX_M_COST: u32 = 256 * 1024;
+pub const MIN_T_COST: u32 = 1;
+pub const MAX_T_COST: u32 = 10;
+pub const MIN_P_COST: u32 = 1;
+pub const MAX_P_COST: u32 = 4;
+const UNLOCK_BACKOFF_CAP_SECS: u64 = 30;
 
 /// Vault lock state reported to the chrome UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +172,7 @@ pub enum VaultError {
     NotFound,
     InvalidInput(String),
     Crypto,
+    RateLimited,
     Sqlite(rusqlite::Error),
 }
 
@@ -174,6 +190,7 @@ impl fmt::Display for VaultError {
             VaultError::NotFound => write!(f, "login not found"),
             VaultError::InvalidInput(e) => write!(f, "{e}"),
             VaultError::Crypto => write!(f, "vault cryptography failed"),
+            VaultError::RateLimited => write!(f, "too many failed unlock attempts; try again shortly"),
             VaultError::Sqlite(e) => write!(f, "vault database error: {e}"),
         }
     }
@@ -228,6 +245,8 @@ pub struct Vault {
     key: Option<Zeroizing<[u8; KEY_LEN]>>,
     last_activity: Option<Instant>,
     auto_lock: Duration,
+    failed_unlocks: u32,
+    unlock_not_before: Option<Instant>,
 }
 
 impl Default for Vault {
@@ -250,6 +269,8 @@ impl Vault {
             key: None,
             last_activity: None,
             auto_lock: minutes_to_duration(auto_lock_minutes),
+            failed_unlocks: 0,
+            unlock_not_before: None,
         }
     }
 
@@ -326,10 +347,12 @@ impl Vault {
             return Err(VaultError::AlreadyInitialized);
         }
         check_master(master_password)?;
+        validate_kdf(params)?;
         let mut salt = [0u8; SALT_LEN];
         OsRng.fill_bytes(&mut salt);
         let key = derive_key(master_password, &salt, params)?;
-        let (nonce, ct) = seal(&key, VERIFIER_PLAINTEXT)?;
+        let aad = verifier_aad(&salt, params);
+        let (nonce, ct) = seal(&key, VERIFIER_PLAINTEXT, &aad)?;
         conn.execute(
             "INSERT INTO vault_meta (id, salt, kdf_m_cost, kdf_t_cost, kdf_p_cost, verifier_nonce, verifier_ct, created_at)
              VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -352,17 +375,32 @@ impl Vault {
     /// Unlocks the vault. An incorrect master password is rejected without changing state.
     pub fn unlock(&mut self, conn: &Connection, master_password: &str) -> Result<()> {
         ensure_schema(conn)?;
+        if let Some(until) = self.unlock_not_before {
+            if Instant::now() < until {
+                return Err(VaultError::RateLimited);
+            }
+        }
         let meta = load_meta(conn)?.ok_or(VaultError::Uninitialized)?;
+        validate_kdf(meta.kdf)?;
         let key = derive_key(master_password, &meta.salt, meta.kdf)?;
-        let opened = open(&key, &meta.verifier_nonce, &meta.verifier_ct);
+        let aad = verifier_aad(&meta.salt, meta.kdf);
+        let opened = open(&key, &meta.verifier_nonce, &meta.verifier_ct, &aad);
         match opened {
             Ok(plain) if plain.as_slice() == VERIFIER_PLAINTEXT => {
                 self.key = Some(key);
                 self.status = VaultStatus::Unlocked;
+                self.failed_unlocks = 0;
+                self.unlock_not_before = None;
                 self.touch();
                 Ok(())
             }
-            _ => Err(VaultError::WrongPassword),
+            _ => {
+                self.failed_unlocks = self.failed_unlocks.saturating_add(1);
+                let shift = self.failed_unlocks.saturating_sub(1).min(5);
+                let delay = (1u64 << shift).min(UNLOCK_BACKOFF_CAP_SECS);
+                self.unlock_not_before = Some(Instant::now() + Duration::from_secs(delay));
+                Err(VaultError::WrongPassword)
+            }
         }
     }
 
@@ -386,8 +424,10 @@ impl Vault {
         check_master(new_password)?;
         // Re-check the current password against the stored verifier.
         let meta = load_meta(conn)?.ok_or(VaultError::Uninitialized)?;
+        validate_kdf(meta.kdf)?;
         let current_key = derive_key(current, &meta.salt, meta.kdf)?;
-        match open(&current_key, &meta.verifier_nonce, &meta.verifier_ct) {
+        let old_verifier_aad = verifier_aad(&meta.salt, meta.kdf);
+        match open(&current_key, &meta.verifier_nonce, &meta.verifier_ct, &old_verifier_aad) {
             Ok(plain) if plain.as_slice() == VERIFIER_PLAINTEXT => {}
             _ => return Err(VaultError::WrongPassword),
         }
@@ -396,19 +436,24 @@ impl Vault {
         let rows = load_raw_entries(conn)?;
         let mut decrypted = Vec::with_capacity(rows.len());
         for row in &rows {
-            let password = open_string(old_key, &row.password_nonce, &row.password_ct)?;
+            let pw_aad = entry_aad("password", &row.origin, &row.username);
+            let password = open_string(old_key, &row.password_nonce, &row.password_ct, &pw_aad)?;
             let notes = match (&row.notes_nonce, &row.notes_ct) {
-                (Some(n), Some(c)) => open_string(old_key, n, c)?,
+                (Some(n), Some(c)) => {
+                    let notes_aad = entry_aad("notes", &row.origin, &row.username);
+                    open_string(old_key, n, c, &notes_aad)?
+                }
                 _ => Zeroizing::new(String::new()),
             };
-            decrypted.push((row.id, password, notes));
+            decrypted.push((row.id, row.origin.clone(), row.username.clone(), password, notes));
         }
 
         let mut salt = [0u8; SALT_LEN];
         OsRng.fill_bytes(&mut salt);
         let new_params = meta.kdf;
         let new_key = derive_key(new_password, &salt, new_params)?;
-        let (verifier_nonce, verifier_ct) = seal(&new_key, VERIFIER_PLAINTEXT)?;
+        let new_verifier_aad = verifier_aad(&salt, new_params);
+        let (verifier_nonce, verifier_ct) = seal(&new_key, VERIFIER_PLAINTEXT, &new_verifier_aad)?;
 
         let tx = conn.unchecked_transaction()?;
         tx.execute(
@@ -423,12 +468,14 @@ impl Vault {
                 verifier_ct
             ],
         )?;
-        for (id, password, notes) in &decrypted {
-            let (pn, pc) = seal(&new_key, password.as_bytes())?;
+        for (id, origin, username, password, notes) in &decrypted {
+            let pw_aad = entry_aad("password", origin, username);
+            let (pn, pc) = seal(&new_key, password.as_bytes(), &pw_aad)?;
             let notes_pair = if notes.is_empty() {
                 None
             } else {
-                Some(seal(&new_key, notes.as_bytes())?)
+                let notes_aad = entry_aad("notes", origin, username);
+                Some(seal(&new_key, notes.as_bytes(), &notes_aad)?)
             };
             tx.execute(
                 "UPDATE vault_entries SET password_nonce = ?1, password_ct = ?2, notes_nonce = ?3, notes_ct = ?4 WHERE id = ?5",
@@ -485,9 +532,13 @@ impl Vault {
         self.touch();
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         let row = load_raw_entry(conn, id)?.ok_or(VaultError::NotFound)?;
-        let password = open_string(key, &row.password_nonce, &row.password_ct)?;
+        let pw_aad = entry_aad("password", &row.origin, &row.username);
+        let password = open_string(key, &row.password_nonce, &row.password_ct, &pw_aad)?;
         let notes = match (&row.notes_nonce, &row.notes_ct) {
-            (Some(n), Some(c)) => open_string(key, n, c)?,
+            (Some(n), Some(c)) => {
+                let notes_aad = entry_aad("notes", &row.origin, &row.username);
+                open_string(key, n, c, &notes_aad)?
+            }
             _ => Zeroizing::new(String::new()),
         };
         Ok(RevealedEntry {
@@ -519,11 +570,13 @@ impl Vault {
             return Err(VaultError::InvalidInput("password is empty".into()));
         }
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
-        let (pn, pc) = seal(key, password.as_bytes())?;
+        let pw_aad = entry_aad("password", &origin, username);
+        let (pn, pc) = seal(key, password.as_bytes(), &pw_aad)?;
         let notes_pair = if notes.is_empty() {
             None
         } else {
-            Some(seal(key, notes.as_bytes())?)
+            let notes_aad = entry_aad("notes", &origin, username);
+            Some(seal(key, notes.as_bytes(), &notes_aad)?)
         };
         let now = crate::storage::now_unix();
         let display_name = if name.trim().is_empty() {
@@ -567,19 +620,21 @@ impl Vault {
         let origin = origin_of_url(url).ok_or(VaultError::InvalidOrigin)?;
         let existing = self.reveal_entry(conn, id)?;
         let new_password = match password {
-            Some(p) if !p.is_empty() => p.to_string(),
-            _ => existing.password.clone(),
+            Some(p) if !p.is_empty() => Zeroizing::new(p.to_string()),
+            _ => Zeroizing::new(existing.password.clone()),
         };
         let new_notes = match notes {
-            Some(n) => n.to_string(),
-            None => existing.notes.clone(),
+            Some(n) => Zeroizing::new(n.to_string()),
+            None => Zeroizing::new(existing.notes.clone()),
         };
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
-        let (pn, pc) = seal(key, new_password.as_bytes())?;
+        let pw_aad = entry_aad("password", &origin, username);
+        let (pn, pc) = seal(key, new_password.as_bytes(), &pw_aad)?;
         let notes_pair = if new_notes.is_empty() {
             None
         } else {
-            Some(seal(key, new_notes.as_bytes())?)
+            let notes_aad = entry_aad("notes", &origin, username);
+            Some(seal(key, new_notes.as_bytes(), &notes_aad)?)
         };
         let display_name = if name.trim().is_empty() {
             origin_host(&origin).unwrap_or_else(|| origin.clone())
@@ -646,15 +701,15 @@ impl Vault {
         let mut out = String::from("name,url,username,password,note\n");
         for summary in list {
             let revealed = self.reveal_entry(conn, summary.id)?;
-            out.push_str(&csv_escape(&revealed.name));
+            out.push_str(&csv_escape(&csv_formula_safe(&revealed.name)));
             out.push(',');
             out.push_str(&csv_escape(&revealed.url));
             out.push(',');
-            out.push_str(&csv_escape(&revealed.username));
+            out.push_str(&csv_escape(&csv_formula_safe(&revealed.username)));
             out.push(',');
             out.push_str(&csv_escape(&revealed.password));
             out.push(',');
-            out.push_str(&csv_escape(&revealed.notes));
+            out.push_str(&csv_escape(&csv_formula_safe(&revealed.notes)));
             out.push('\n');
         }
         Ok(out)
@@ -665,6 +720,12 @@ impl Vault {
         self.require_unlocked()?;
         self.touch();
         let rows = parse_csv(csv)?;
+        if rows.len() > MAX_CSV_ROWS {
+            return Err(VaultError::InvalidInput(format!(
+                "CSV import is limited to {MAX_CSV_ROWS} rows"
+            )));
+        }
+        let tx = conn.unchecked_transaction()?;
         let mut added = 0usize;
         for row in rows {
             if row.url.trim().is_empty() || row.password.is_empty() {
@@ -673,9 +734,10 @@ impl Vault {
             if origin_of_url(&row.url).is_none() {
                 continue;
             }
-            self.add_entry(conn, &row.name, &row.url, &row.username, &row.password, &row.note)?;
+            self.add_entry(&tx, &row.name, &row.url, &row.username, &row.password, &row.note)?;
             added += 1;
         }
+        tx.commit()?;
         Ok(added)
     }
 
@@ -699,7 +761,10 @@ pub fn origin_of_url(input: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let parsed = if trimmed.contains("://") {
+    let parsed = if let Some(scheme) = explicit_scheme(trimmed) {
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
         Url::parse(trimmed).ok()?
     } else {
         Url::parse(&format!("https://{trimmed}")).ok()?
@@ -727,12 +792,57 @@ fn origin_host(origin: &str) -> Option<String> {
     Url::parse(origin).ok()?.host_str().map(|h| h.to_string())
 }
 
+fn explicit_scheme(input: &str) -> Option<String> {
+    let idx = input.find(':')?;
+    let scheme = &input[..idx];
+    if scheme.is_empty()
+        || !scheme.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let rest = &input[idx + 1..];
+    if rest.starts_with("//") {
+        return Some(scheme.to_ascii_lowercase());
+    }
+    let scheme = scheme.to_ascii_lowercase();
+    if matches!(
+        scheme.as_str(),
+        "javascript" | "data" | "about" | "blob" | "mailto" | "file" | "view-source" | "oxide"
+    ) {
+        return Some(scheme);
+    }
+    None
+}
+
+fn js_string(value: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "\"\"".into())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 /// Builds a JSON-escaped script that fills visible username/email and password fields.
-pub fn autofill_script(username: &str, password: &str) -> String {
-    let user = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".into());
-    let pass = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
+/// The page aborts if `window.location` origin does not match `expected_origin`.
+pub fn autofill_script(username: &str, password: &str, expected_origin: &str) -> String {
+    let user = js_string(username);
+    let pass = js_string(password);
+    let origin = js_string(expected_origin);
     format!(
-        "(function(u,p){{\
+        "(function(u,p,expected){{\
+            function normOrigin(){{\
+                try{{\
+                    var loc=window.location;\
+                    var scheme=(loc.protocol||'').replace(':','');\
+                    if(scheme!=='http'&&scheme!=='https')return '';\
+                    var host=(loc.hostname||'').toLowerCase();\
+                    var port=loc.port|| (scheme==='https'?'443':'80');\
+                    return scheme+'://'+host+':'+port;\
+                }}catch(e){{return '';}}\
+            }}\
+            if(normOrigin()!==expected)return;\
             function vis(el){{\
                 if(!el||el.disabled||el.readOnly)return false;\
                 var s=window.getComputedStyle(el);\
@@ -742,30 +852,75 @@ pub fn autofill_script(username: &str, password: &str) -> String {
             }}\
             function setv(el,v){{\
                 try{{el.focus();}}catch(e){{}}\
-                el.value=v;\
+                var desc=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');\
+                if(desc&&desc.set)desc.set.call(el,v); else el.value=v;\
                 el.dispatchEvent(new Event('input',{{bubbles:true}}));\
                 el.dispatchEvent(new Event('change',{{bubbles:true}}));\
             }}\
+            function usableUser(el,pw){{\
+                if(!vis(el)||el===pw)return false;\
+                var t=(el.type||'text').toLowerCase();\
+                if(t==='hidden'||t==='password'||t==='checkbox'||t==='radio'||t==='submit'||t==='button'||t==='search')return false;\
+                var hint=((el.name||'')+' '+(el.id||'')+' '+(el.autocomplete||'')+' '+(el.placeholder||'')).toLowerCase();\
+                if((el.id||'')==='site-search'||/search/.test(hint))return false;\
+                return t==='email'||t==='text'||t==='tel'||/user|email|login|account/.test(hint);\
+            }}\
             var inputs=Array.prototype.slice.call(document.querySelectorAll('input'));\
-            var pw=null,user=null;\
+            var pw=null;\
             for(var i=0;i<inputs.length;i++){{\
                 var el=inputs[i];\
                 if(!vis(el))continue;\
-                var t=(el.type||'text').toLowerCase();\
-                if(!pw&&t==='password')pw=el;\
+                if((el.type||'').toLowerCase()==='password'){{pw=el;break;}}\
             }}\
-            for(var j=0;j<inputs.length;j++){{\
-                var el2=inputs[j];\
-                if(!vis(el2)||el2===pw)continue;\
-                var t2=(el2.type||'text').toLowerCase();\
-                if(t2==='hidden'||t2==='password'||t2==='checkbox'||t2==='radio'||t2==='submit'||t2==='button')continue;\
-                var hint=((el2.name||'')+' '+(el2.id||'')+' '+(el2.autocomplete||'')+' '+(el2.placeholder||'')).toLowerCase();\
-                if(t2==='email'||t2==='text'||t2==='tel'||/user|email|login|account/.test(hint)){{user=el2;break;}}\
+            if(!pw)return;\
+            var user=null;\
+            if(pw.form){{\
+                var formInputs=Array.prototype.slice.call(pw.form.querySelectorAll('input'));\
+                var pwIdx=formInputs.indexOf(pw);\
+                for(var j=0;j<pwIdx;j++){{\
+                    if(usableUser(formInputs[j],pw))user=formInputs[j];\
+                }}\
+                if(!user){{\
+                    for(var k=0;k<formInputs.length;k++){{\
+                        if(usableUser(formInputs[k],pw)){{user=formInputs[k];break;}}\
+                    }}\
+                }}\
+            }}else{{\
+                var idx=inputs.indexOf(pw);\
+                for(var n=idx-1;n>=0;n--){{\
+                    if(usableUser(inputs[n],pw)){{user=inputs[n];break;}}\
+                }}\
             }}\
             if(user&&u)setv(user,u);\
-            if(pw&&p)setv(pw,p);\
-        }})({user},{pass});"
+            if(p)setv(pw,p);\
+        }})({user},{pass},{origin});"
     )
+}
+
+/// Writes a CSV export to a collision-free path with owner-only permissions.
+pub fn write_csv_export(csv: &str, downloads_dir: &std::path::Path) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(downloads_dir).map_err(|e| VaultError::InvalidInput(e.to_string()))?;
+    let dest = crate::downloads::unique_path(downloads_dir, "oxide-passwords.csv", &[]);
+    let tmp = dest.with_extension("csv.tmp");
+    std::fs::write(&tmp, csv.as_bytes()).map_err(|e| VaultError::InvalidInput(e.to_string()))?;
+    set_owner_only_file(&tmp)?;
+    if std::fs::rename(&tmp, &dest).is_err() {
+        std::fs::remove_file(&dest).ok();
+        std::fs::rename(&tmp, &dest).map_err(|e| VaultError::InvalidInput(e.to_string()))?;
+    }
+    set_owner_only_file(&dest)?;
+    Ok(dest)
+}
+
+fn set_owner_only_file(path: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| VaultError::InvalidInput(e.to_string()))?;
+    }
+    let _ = path;
+    Ok(())
 }
 
 /// Generates a password with the OS CSPRNG.
@@ -849,28 +1004,15 @@ fn filter_ambiguous(src: &str, avoid: bool) -> Vec<char> {
 }
 
 fn random_char(set: &[char]) -> char {
-    let mut buf = [0u8; 8];
-    loop {
-        OsRng.fill_bytes(&mut buf);
-        let n = u64::from_le_bytes(buf);
-        let idx = (n as usize) % set.len();
-        // Rejection sampling to avoid modulo bias when set.len() does not divide 2^64.
-        let limit = u64::MAX - (u64::MAX % set.len() as u64);
-        if n < limit {
-            return set[idx];
-        }
-    }
+    let idx = OsRng.gen_range(0..set.len());
+    set[idx]
 }
 
 fn shuffle_chars(s: &mut String) {
     let mut chars: Vec<char> = s.chars().collect();
-    for i in (1..chars.len()).rev() {
-        let mut buf = [0u8; 8];
-        OsRng.fill_bytes(&mut buf);
-        let j = (u64::from_le_bytes(buf) as usize) % (i + 1);
-        chars.swap(i, j);
-    }
-    *s = chars.into_iter().collect();
+    chars.shuffle(&mut OsRng);
+    *s = chars.iter().collect();
+    chars.zeroize();
 }
 
 fn strength_label(bits: f64) -> &'static str {
@@ -894,6 +1036,14 @@ pub fn csv_escape(field: &str) -> String {
     }
 }
 
+fn csv_formula_safe(field: &str) -> String {
+    if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{field}")
+    } else {
+        field.to_string()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsvLogin {
     pub name: String,
@@ -903,38 +1053,101 @@ pub struct CsvLogin {
     pub note: String,
 }
 
-/// Parses a password CSV. The header row is optional.
+/// Parses a password CSV. The header row is optional and may use common aliases.
 pub fn parse_csv(input: &str) -> Result<Vec<CsvLogin>> {
+    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let rows = parse_csv_rows(input)?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let mut start = 0;
-    if rows[0]
-        .first()
-        .map(|h| h.eq_ignore_ascii_case("name") || h.eq_ignore_ascii_case("url"))
-        .unwrap_or(false)
-        || rows[0]
-            .get(1)
-            .map(|h| h.eq_ignore_ascii_case("url"))
-            .unwrap_or(false)
-    {
-        start = 1;
-    }
+    let header_map = csv_header_map(&rows[0]);
+    let start = if header_map.is_some() { 1 } else { 0 };
     let mut out = Vec::new();
     for row in rows.into_iter().skip(start) {
         if row.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
-        out.push(CsvLogin {
-            name: row.first().cloned().unwrap_or_default(),
-            url: row.get(1).cloned().unwrap_or_default(),
-            username: row.get(2).cloned().unwrap_or_default(),
-            password: row.get(3).cloned().unwrap_or_default(),
-            note: row.get(4).cloned().unwrap_or_default(),
-        });
+        let get = |idx: Option<usize>, fallback: usize| -> String {
+            idx.and_then(|i| row.get(i).cloned())
+                .or_else(|| {
+                    if header_map.is_none() {
+                        row.get(fallback).cloned()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default()
+        };
+        if let Some(map) = header_map {
+            out.push(CsvLogin {
+                name: get(map.name, 0),
+                url: get(map.url, 1),
+                username: get(map.username, 2),
+                password: get(map.password, 3),
+                note: get(map.note, 4),
+            });
+        } else {
+            out.push(CsvLogin {
+                name: row.first().cloned().unwrap_or_default(),
+                url: row.get(1).cloned().unwrap_or_default(),
+                username: row.get(2).cloned().unwrap_or_default(),
+                password: row.get(3).cloned().unwrap_or_default(),
+                note: row.get(4).cloned().unwrap_or_default(),
+            });
+        }
     }
     Ok(out)
+}
+
+#[derive(Clone, Copy)]
+struct CsvHeaderMap {
+    name: Option<usize>,
+    url: Option<usize>,
+    username: Option<usize>,
+    password: Option<usize>,
+    note: Option<usize>,
+}
+
+fn csv_header_map(row: &[String]) -> Option<CsvHeaderMap> {
+    let mut map = CsvHeaderMap {
+        name: None,
+        url: None,
+        username: None,
+        password: None,
+        note: None,
+    };
+    let mut hits = 0usize;
+    for (i, raw) in row.iter().enumerate() {
+        let h = raw.trim().to_ascii_lowercase();
+        match h.as_str() {
+            "name" | "title" => {
+                map.name = Some(i);
+                hits += 1;
+            }
+            "url" | "origin" | "login_uri" | "href" | "website" => {
+                map.url = Some(i);
+                hits += 1;
+            }
+            "username" | "login_username" | "user" | "login" => {
+                map.username = Some(i);
+                hits += 1;
+            }
+            "password" | "login_password" => {
+                map.password = Some(i);
+                hits += 1;
+            }
+            "note" | "notes" | "comment" => {
+                map.note = Some(i);
+                hits += 1;
+            }
+            _ => {}
+        }
+    }
+    if hits >= 2 && map.url.is_some() && map.password.is_some() {
+        Some(map)
+    } else {
+        None
+    }
 }
 
 fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>> {
@@ -955,7 +1168,7 @@ fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>> {
             } else {
                 field.push(c);
             }
-        } else if c == '"' {
+        } else if c == '"' && field.is_empty() {
             in_quotes = true;
         } else if c == ',' {
             row.push(std::mem::take(&mut field));
@@ -994,7 +1207,39 @@ fn check_master(password: &str) -> Result<()> {
     }
 }
 
+fn validate_kdf(kdf: KdfParams) -> Result<()> {
+    if !(MIN_M_COST..=MAX_M_COST).contains(&kdf.m_cost)
+        || !(MIN_T_COST..=MAX_T_COST).contains(&kdf.t_cost)
+        || !(MIN_P_COST..=MAX_P_COST).contains(&kdf.p_cost)
+    {
+        Err(VaultError::InvalidInput("vault KDF parameters are out of range".into()))
+    } else {
+        Ok(())
+    }
+}
+
+fn verifier_aad(salt: &[u8], kdf: KdfParams) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(VAULT_FORMAT.len() + salt.len() + 12);
+    aad.extend_from_slice(VAULT_FORMAT);
+    aad.extend_from_slice(salt);
+    aad.extend_from_slice(&kdf.m_cost.to_le_bytes());
+    aad.extend_from_slice(&kdf.t_cost.to_le_bytes());
+    aad.extend_from_slice(&kdf.p_cost.to_le_bytes());
+    aad
+}
+
+fn entry_aad(domain: &str, origin: &str, username: &str) -> Vec<u8> {
+    let mut aad = Vec::new();
+    aad.extend_from_slice(domain.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(origin.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(username.as_bytes());
+    aad
+}
+
 fn derive_key(password: &str, salt: &[u8], kdf: KdfParams) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    validate_kdf(kdf)?;
     let params = Params::new(kdf.m_cost, kdf.t_cost, kdf.p_cost, Some(KEY_LEN))
         .map_err(|_| VaultError::Crypto)?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -1005,32 +1250,44 @@ fn derive_key(password: &str, salt: &[u8], kdf: KdfParams) -> Result<Zeroizing<[
     Ok(key)
 }
 
-fn seal(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<([u8; NONCE_LEN], Vec<u8>)> {
+fn seal(key: &[u8; KEY_LEN], plaintext: &[u8], aad: &[u8]) -> Result<([u8; NONCE_LEN], Vec<u8>)> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| VaultError::Crypto)?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ct = cipher
-        .encrypt(nonce, plaintext)
+        .encrypt(nonce, Payload { msg: plaintext, aad })
         .map_err(|_| VaultError::Crypto)?;
     Ok((nonce_bytes, ct))
 }
 
-fn open(key: &[u8; KEY_LEN], nonce: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+fn open(key: &[u8; KEY_LEN], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     if nonce.len() != NONCE_LEN {
         return Err(VaultError::Crypto);
     }
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| VaultError::Crypto)?;
     let plain = cipher
-        .decrypt(Nonce::from_slice(nonce), ciphertext)
+        .decrypt(Nonce::from_slice(nonce), Payload { msg: ciphertext, aad })
         .map_err(|_| VaultError::Crypto)?;
     Ok(Zeroizing::new(plain))
 }
 
-fn open_string(key: &[u8; KEY_LEN], nonce: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<String>> {
-    let bytes = open(key, nonce, ciphertext)?;
-    let s = String::from_utf8(bytes.to_vec()).map_err(|_| VaultError::Crypto)?;
-    Ok(Zeroizing::new(s))
+fn open_string(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<String>> {
+    let mut bytes = open(key, nonce, ciphertext, aad)?;
+    let vec = std::mem::take(&mut *bytes);
+    match String::from_utf8(vec) {
+        Ok(s) => Ok(Zeroizing::new(s)),
+        Err(e) => {
+            let mut bad = e.into_bytes();
+            bad.zeroize();
+            Err(VaultError::Crypto)
+        }
+    }
 }
 
 struct MetaRow {
@@ -1059,24 +1316,37 @@ fn meta_exists(conn: &Connection) -> Result<bool> {
 }
 
 fn load_meta(conn: &Connection) -> Result<Option<MetaRow>> {
-    Ok(conn
+    let row = conn
         .query_row(
             "SELECT salt, kdf_m_cost, kdf_t_cost, kdf_p_cost, verifier_nonce, verifier_ct FROM vault_meta WHERE id = 1",
             [],
             |r| {
-                Ok(MetaRow {
-                    salt: r.get(0)?,
-                    kdf: KdfParams {
-                        m_cost: r.get::<_, i64>(1)? as u32,
-                        t_cost: r.get::<_, i64>(2)? as u32,
-                        p_cost: r.get::<_, i64>(3)? as u32,
-                    },
-                    verifier_nonce: r.get(4)?,
-                    verifier_ct: r.get(5)?,
-                })
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, Vec<u8>>(5)?,
+                ))
             },
         )
-        .optional()?)
+        .optional()?;
+    let Some((salt, m, t, p, verifier_nonce, verifier_ct)) = row else {
+        return Ok(None);
+    };
+    let kdf = KdfParams {
+        m_cost: u32::try_from(m).map_err(|_| VaultError::InvalidInput("vault KDF parameters are out of range".into()))?,
+        t_cost: u32::try_from(t).map_err(|_| VaultError::InvalidInput("vault KDF parameters are out of range".into()))?,
+        p_cost: u32::try_from(p).map_err(|_| VaultError::InvalidInput("vault KDF parameters are out of range".into()))?,
+    };
+    validate_kdf(kdf)?;
+    Ok(Some(MetaRow {
+        salt,
+        kdf,
+        verifier_nonce,
+        verifier_ct,
+    }))
 }
 
 fn load_raw_entries(conn: &Connection) -> Result<Vec<RawEntry>> {
@@ -1175,6 +1445,7 @@ mod tests {
         let err = vault.unlock(storage.connection(), "wrong password").unwrap_err();
         assert!(matches!(err, VaultError::WrongPassword));
         assert_eq!(vault.status(), VaultStatus::Locked);
+        vault.unlock_not_before = None;
         vault.unlock(storage.connection(), "correct horse").unwrap();
         assert_eq!(vault.status(), VaultStatus::Unlocked);
     }
@@ -1198,6 +1469,7 @@ mod tests {
         assert_ne!(old_ct, new_ct);
         vault.lock();
         assert!(vault.unlock(conn, "correct horse").is_err());
+        vault.unlock_not_before = None;
         vault.unlock(conn, "new master pw").unwrap();
         let revealed = vault.reveal_entry(conn, id).unwrap();
         assert_eq!(revealed.password, "old-secret");
@@ -1249,7 +1521,12 @@ mod tests {
         assert!(origin_of_url("about:blank").is_none());
         assert!(origin_of_url("file:///tmp/a.html").is_none());
         assert!(origin_of_url("javascript:alert(1)").is_none());
+        assert!(origin_of_url("javascript:80").is_none());
         assert!(origin_of_url("data:text/html,hi").is_none());
+        assert_eq!(
+            origin_of_url("localhost:3000").as_deref(),
+            Some("https://localhost:3000")
+        );
         assert!(origins_match("https://example.com/a", "https://example.com:443"));
         assert!(!origins_match("https://example.com/", "http://example.com:80"));
         assert!(!origins_match("https://www.example.com/", "https://example.com:443"));
@@ -1388,10 +1665,77 @@ mod tests {
 
     #[test]
     fn autofill_script_json_escapes_secrets() {
-        let script = autofill_script("a\"b\\c", "p</script>\u{2028}");
+        let script = autofill_script("a\"b\\c", "p</script>\u{2028}", "https://example.com:443");
         assert!(script.contains(&serde_json::to_string("a\"b\\c").unwrap()));
-        assert!(script.contains(&serde_json::to_string("p</script>\u{2028}").unwrap()));
+        assert!(script.contains("\\u2028"));
+        assert!(!script.contains('\u{2028}'));
         assert!(!script.contains("a\"b\\c"));
+        assert!(script.contains("https://example.com:443"));
+        assert!(script.contains("normOrigin()!==expected"));
+        assert!(script.contains("pw.form"));
+        assert!(script.contains("HTMLInputElement.prototype"));
+        assert!(script.contains("site-search"));
+    }
+
+    #[test]
+    fn aad_tamper_and_kdf_bounds_are_rejected() {
+        let (storage, mut vault) = setup_vault();
+        let conn = storage.connection();
+        let id = vault
+            .add_entry(conn, "Ex", "https://example.com/", "ada", "secret", "n")
+            .unwrap();
+        conn.execute(
+            "UPDATE vault_entries SET origin = ?1 WHERE id = ?2",
+            params!["https://evil.example:443", id],
+        )
+        .unwrap();
+        assert!(vault.reveal_entry(conn, id).is_err());
+
+        conn.execute("UPDATE vault_meta SET kdf_m_cost = 99999999 WHERE id = 1", [])
+            .unwrap();
+        vault.lock();
+        let err = vault.unlock(conn, "correct horse").unwrap_err();
+        assert!(matches!(err, VaultError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn csv_import_maps_headers_bom_quotes_and_export_is_owner_only() {
+        let firefox = "\u{FEFF}url,username,password\nhttps://ff.example/,ada,pw\n";
+        let parsed = parse_csv(firefox).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].url, "https://ff.example/");
+        assert_eq!(parsed[0].username, "ada");
+
+        let mid = "name,url,username,password,note\nAcme,https://acme.example/,bob,p\"w,ok\n";
+        let parsed = parse_csv(mid).unwrap();
+        assert_eq!(parsed[0].password, "p\"w");
+
+        let chrome = "name,url,username,password,note\n=1+1,https://ch.example/,user,secret,@cmd\n";
+        let (storage, mut vault) = setup_vault();
+        vault.import_csv(storage.connection(), chrome).unwrap();
+        let exported = vault.export_csv(storage.connection()).unwrap();
+        assert!(exported.contains("'=1+1") || exported.contains("\"'=1+1\""));
+        assert!(exported.contains("secret"));
+        assert!(!exported.lines().any(|l| l.starts_with("=1+1")));
+
+        let dir = std::env::temp_dir().join(format!("oxide-csv-export-{}", uuid::Uuid::new_v4()));
+        let path = write_csv_export(&exported, &dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_unlock_is_rate_limited() {
+        let (storage, mut vault) = setup_vault();
+        vault.lock();
+        assert!(vault.unlock(storage.connection(), "nope nope").is_err());
+        let err = vault.unlock(storage.connection(), "correct horse").unwrap_err();
+        assert!(matches!(err, VaultError::RateLimited));
     }
 
     #[test]

@@ -704,15 +704,30 @@
         state.vault.private = !!ev.private;
         state.vault.available = ev.available !== false && !ev.private;
         if (ev.auto_lock_minutes != null) state.vault.autoLockMinutes = Number(ev.auto_lock_minutes);
-        if (state.vault.state !== "unlocked") { state.vault.entries = []; state.vault.revealed = {}; }
+        if (state.vault.state !== "unlocked") { state.vault.entries = []; state.vault.revealed = {}; state.vault.generated = null; }
         else if (!demoMode) sendCmd("ListVaultEntries");
         break;
-      case "VaultEntries": state.vault.entries = Array.isArray(ev.entries) ? ev.entries : []; break;
+      case "VaultEntries":
+        state.vault.entries = Array.isArray(ev.entries) ? ev.entries : [];
+        if (internalPageOf((activeTab() || {}).url) === "passwords" && $("#pw-list")) {
+          renderPasswordList();
+          return;
+        }
+        break;
       case "VaultEntryRevealed":
-        if (ev.id != null) state.vault.revealed[String(ev.id)] = { password: ev.password || "", notes: ev.notes || "", username: ev.username || "" };
         if (ui.pwCopyAfterReveal && String(ui.pwCopyAfterReveal) === String(ev.id)) {
-          copyText(ev.password || "", "Password");
+          copyPasswordSecret(ev.password || "");
           ui.pwCopyAfterReveal = null;
+          return;
+        }
+        if (ev.id != null) state.vault.revealed[String(ev.id)] = { password: ev.password || "", notes: ev.notes || "", username: ev.username || "" };
+        if (ui.pwEditPending && String(ui.pwEditPending) === String(ev.id)) {
+          const pw = $("#pw-form-password");
+          const notes = $("#pw-form-notes");
+          if (pw) { pw.value = ev.password || ""; pw.placeholder = ""; pw.disabled = false; }
+          if (notes) { notes.value = ev.notes || ""; notes.disabled = false; }
+          ui.pwEditPending = null;
+          ui.pwEditReady = true;
         }
         break;
       case "VaultOriginMatches":
@@ -730,7 +745,7 @@
           ui.pwFillGenerated = false;
         }
         break;
-      case "VaultCsv": downloadText("oxide-passwords.csv", ev.csv || ""); break;
+      case "VaultExported": toast("Exported passwords to " + (ev.path || "Downloads")); return;
       case "VaultFilled": break;
       case "Toast": toast(ev.message || ""); return;
       case "Error": toast(ev.message || "Something went wrong"); return;
@@ -1265,6 +1280,14 @@
       navigator.clipboard.writeText(text).then(() => toast(label + " copied")).catch(() => toast("Could not copy"));
     } else toast("Could not copy");
   }
+  function copyPasswordSecret(value) {
+    copyText(value, "Password");
+    clearTimeout(ui.pwClipTimer);
+    ui.pwClipTimer = setTimeout(() => {
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText("").catch(() => {});
+    }, 30000);
+  }
+  function masterLen(pw) { return Array.from(String(pw || "")).length; }
 
   function masterStrength(pw) {
     const s = String(pw || "");
@@ -1300,17 +1323,41 @@
         '<button class="btn primary" id="pw-unlock-go">Unlock</button></div></div>';
       return;
     }
-    const q = (ui.pwSearch || "").toLowerCase();
-    const items = (state.vault.entries || []).filter((e) => !q || [e.name, e.origin, e.url, e.username].join(" ").toLowerCase().includes(q));
+    const search = $("#pw-search");
+    if (search && $("#pw-list") && document.activeElement === search) {
+      renderPasswordList();
+      return;
+    }
     const gen = state.vault.generated || {};
     let html = '<div class="page-head"><h2><svg class="icon"><use href="#i-key"/></svg>Passwords</h2>' +
       '<div class="page-search"><svg class="icon"><use href="#i-search"/></svg><input id="pw-search" type="text" placeholder="Search site or username" value="' + esc(ui.pwSearch || "") + '"></div>' +
       '<button class="btn" id="pw-lock">Lock</button><button class="btn primary" id="pw-add">Add login</button></div>';
     html += '<div class="pw-toolbar"><button class="btn small" id="pw-import">Import CSV</button><button class="btn small" id="pw-export">Export CSV</button>' +
       '<button class="btn small" id="pw-change">Change master password</button><input id="pw-import-file" type="file" accept=".csv,text/csv" hidden></div>';
-    html += '<div class="pw-grid"><div class="list" id="pw-list">';
-    if (!items.length) html += '<div class="empty"><svg class="icon"><use href="#i-key"/></svg><div>' + ((state.vault.entries || []).length ? "No logins match your search." : "No saved logins yet.") + "</div></div>";
-    else html += items.map((e) => {
+    html += '<div class="pw-grid"><div class="list" id="pw-list"></div><div class="card"><h3>Password generator</h3><p class="card-desc">Generated locally with a CSPRNG in Rust.</p><div class="pw-stack">' +
+      '<label>Length <input class="text-field" id="pw-gen-length" type="number" min="8" max="64" value="' + esc(ui.pwGenLength || 20) + '"></label>' +
+      '<label class="pw-check"><input type="checkbox" id="pw-gen-upper"' + (ui.pwGenUpper !== false ? " checked" : "") + "> Uppercase</label>" +
+      '<label class="pw-check"><input type="checkbox" id="pw-gen-lower"' + (ui.pwGenLower !== false ? " checked" : "") + "> Lowercase</label>" +
+      '<label class="pw-check"><input type="checkbox" id="pw-gen-digits"' + (ui.pwGenDigits !== false ? " checked" : "") + "> Digits</label>" +
+      '<label class="pw-check"><input type="checkbox" id="pw-gen-symbols"' + (ui.pwGenSymbols !== false ? " checked" : "") + "> Symbols</label>" +
+      '<label class="pw-check"><input type="checkbox" id="pw-gen-ambig"' + (ui.pwGenAmbig !== false ? " checked" : "") + "> Avoid ambiguous</label>" +
+      '<button class="btn primary" id="pw-gen-go">Generate</button>' +
+      (gen.password ? '<div class="text-field pw-secret" id="pw-gen-out">' + esc(gen.password) + '</div><div class="setting-desc">' + esc(Math.round(gen.entropy_bits || 0)) + " bits · " + esc(gen.strength || "") + '</div><button class="btn small" id="pw-gen-copy">Copy password</button>' : "") +
+      "</div></div></div>";
+    root.innerHTML = html;
+    renderPasswordList();
+  }
+
+  function renderPasswordList() {
+    const list = $("#pw-list");
+    if (!list) return;
+    const q = (ui.pwSearch || "").toLowerCase();
+    const items = (state.vault.entries || []).filter((e) => !q || [e.name, e.origin, e.url, e.username].join(" ").toLowerCase().includes(q));
+    if (!items.length) {
+      list.innerHTML = '<div class="empty"><svg class="icon"><use href="#i-key"/></svg><div>' + ((state.vault.entries || []).length ? "No logins match your search." : "No saved logins yet.") + "</div></div>";
+      return;
+    }
+    list.innerHTML = items.map((e) => {
       const rev = state.vault.revealed[String(e.id)];
       const secret = rev ? rev.password : "••••••••";
       return '<div class="list-row" data-id="' + esc(e.id) + '"><div class="row-main"><div class="row-title">' + esc(e.name || e.origin) + '</div><div class="row-sub">' + esc(e.username || "(no username)") + " · " + esc(e.origin) + '</div><div class="row-sub pw-secret">' + esc(secret) + "</div></div>" +
@@ -1322,17 +1369,6 @@
         '<button class="icon-btn danger" data-act="delete" title="Delete"><svg class="icon"><use href="#i-trash"/></svg></button>' +
         "</div></div>";
     }).join("");
-    html += '</div><div class="card"><h3>Password generator</h3><p class="card-desc">Generated locally with a CSPRNG in Rust.</p><div class="pw-stack">' +
-      '<label>Length <input class="text-field" id="pw-gen-length" type="number" min="8" max="64" value="' + esc(ui.pwGenLength || 20) + '"></label>' +
-      '<label class="pw-check"><input type="checkbox" id="pw-gen-upper"' + (ui.pwGenUpper !== false ? " checked" : "") + "> Uppercase</label>" +
-      '<label class="pw-check"><input type="checkbox" id="pw-gen-lower"' + (ui.pwGenLower !== false ? " checked" : "") + "> Lowercase</label>" +
-      '<label class="pw-check"><input type="checkbox" id="pw-gen-digits"' + (ui.pwGenDigits !== false ? " checked" : "") + "> Digits</label>" +
-      '<label class="pw-check"><input type="checkbox" id="pw-gen-symbols"' + (ui.pwGenSymbols !== false ? " checked" : "") + "> Symbols</label>" +
-      '<label class="pw-check"><input type="checkbox" id="pw-gen-ambig"' + (ui.pwGenAmbig !== false ? " checked" : "") + "> Avoid ambiguous</label>" +
-      '<button class="btn primary" id="pw-gen-go">Generate</button>' +
-      (gen.password ? '<div class="text-field pw-secret" id="pw-gen-out">' + esc(gen.password) + '</div><div class="setting-desc">' + esc(Math.round(gen.entropy_bits || 0)) + " bits · " + esc(gen.strength || "") + '</div><button class="btn small" id="pw-gen-copy">Copy password</button>' : "") +
-      "</div></div></div>";
-    root.innerHTML = html;
   }
 
   function passwordForm(existing) {
@@ -1343,11 +1379,12 @@
         '<label>Name<input class="text-field" id="pw-form-name" value="' + esc(e.name || "") + '"></label>' +
         '<label>Origin / URL<input class="text-field" id="pw-form-url" value="' + esc(e.url || "") + '" placeholder="https://example.com/"></label>' +
         '<label>Username<input class="text-field" id="pw-form-user" value="' + esc(e.username || "") + '"></label>' +
-        '<label>Password<div class="row"><input class="text-field" id="pw-form-password" type="text" value="' + esc((existing && state.vault.revealed[String(existing.id)] && state.vault.revealed[String(existing.id)].password) || "") + '"><button class="btn small" type="button" id="pw-form-gen">Generate</button></div></label>' +
-        '<label>Notes<textarea class="text-field" id="pw-form-notes" rows="3">' + esc((existing && state.vault.revealed[String(existing.id)] && state.vault.revealed[String(existing.id)].notes) || e.notes || "") + "</textarea></label></div>",
+        '<label>Password<div class="row"><input class="text-field" id="pw-form-password" type="password" value="' + esc((existing && state.vault.revealed[String(existing.id)] && state.vault.revealed[String(existing.id)].password) || "") + '" placeholder="' + (existing ? "Loading…" : "") + '"' + (existing && !state.vault.revealed[String(existing.id)] ? " disabled" : "") + '><button class="btn small" type="button" id="pw-form-gen">Generate</button></div></label>' +
+        '<label>Notes<textarea class="text-field" id="pw-form-notes" rows="3"' + (existing && !state.vault.revealed[String(existing.id)] ? " disabled" : "") + ">" + esc((existing && state.vault.revealed[String(existing.id)] && state.vault.revealed[String(existing.id)].notes) || "") + "</textarea></label></div>",
       actions: [
         { label: "Cancel" },
         { label: "Save", kind: "primary", onClick: () => {
+          if (existing && ui.pwEditPending) { toast("Still loading login"); return false; }
           const payload = {
             name: $("#pw-form-name").value.trim(),
             url: $("#pw-form-url").value.trim(),
@@ -1355,14 +1392,21 @@
             password: $("#pw-form-password").value,
             notes: $("#pw-form-notes").value,
           };
-          if (!payload.url || !payload.password) { toast("URL and password are required"); return false; }
-          if (existing) sendIpc("vault.update", Object.assign({ id: existing.id }, payload));
+          if (!payload.url) { toast("URL is required"); return false; }
+          if (!existing && !payload.password) { toast("URL and password are required"); return false; }
+          if (existing) sendIpc("vault.update", { id: existing.id, url: payload.url, username: payload.username, password: payload.password || null, name: payload.name, notes: payload.notes });
           else sendIpc("vault.add", payload);
+          const pwField = $("#pw-form-password"); if (pwField) pwField.value = "";
           if (demoMode) demoVaultSave(existing, payload);
           return true;
         } },
       ],
     });
+    if (existing && !state.vault.revealed[String(existing.id)]) {
+      ui.pwEditPending = existing.id;
+      ui.pwEditReady = false;
+      sendIpc("vault.reveal", { id: existing.id });
+    }
     const genBtn = $("#pw-form-gen");
     if (genBtn) genBtn.addEventListener("click", () => { ui.pwFillGenerated = true; requestGeneratedPassword(); });
   }
@@ -1417,7 +1461,9 @@
       return;
     }
     const matches = state.vault.matches || [];
-    let html = matches.map((e) => '<div class="pw-pop-item" data-id="' + esc(e.id) + '"><div class="row-main"><div class="row-title">' + esc(e.username || e.name) + '</div><div class="row-sub">' + esc(e.origin) + '</div></div><button class="btn small primary" data-fill="' + esc(e.id) + '">Fill</button></div>').join("");
+    let html = "";
+    if (t && /^http:/i.test(t.url || "")) html += '<p class="pop-note">Insecure HTTP site. Only fill if you trust this connection.</p>';
+    html += matches.map((e) => '<div class="pw-pop-item" data-id="' + esc(e.id) + '"><div class="row-main"><div class="row-title">' + esc(e.username || e.name) + '</div><div class="row-sub">' + esc(e.origin) + '</div></div><button class="btn small primary" data-fill="' + esc(e.id) + '">Fill</button></div>').join("");
     if (!matches.length) html += '<p class="pop-note">No saved logins for this exact origin.</p>';
     html += '<div class="pw-stack" style="margin-top:8px"><input class="text-field" id="pw-pop-user" placeholder="Username"><input class="text-field" id="pw-pop-pass" type="password" placeholder="Password"><button class="btn" id="pw-pop-save">Save login for this site</button></div>';
     body.innerHTML = html;
@@ -1436,21 +1482,22 @@
         }
         if (e.target.id === "pw-search") {
           ui.pwSearch = e.target.value;
-          if (!demoMode) sendIpc("vault.list", { query: ui.pwSearch });
-          else renderPasswords();
+          renderPasswordList();
         }
       });
       root.addEventListener("click", (e) => {
         if (e.target.id === "pw-setup-go") {
           const a = $("#pw-setup-pass").value, b = $("#pw-setup-confirm").value;
-          if (a.length < 8) { toast("Master password must be at least 8 characters"); return; }
+          if (masterLen(a) < 8) { toast("Master password must be at least 8 characters"); return; }
           if (a !== b) { toast("Master passwords do not match"); return; }
           sendIpc("vault.setup", { password: a });
+          $("#pw-setup-pass").value = ""; $("#pw-setup-confirm").value = "";
           if (demoMode) { state.vault.state = "unlocked"; renderAll(); }
           return;
         }
         if (e.target.id === "pw-unlock-go") {
           sendIpc("vault.unlock", { password: $("#pw-unlock-pass").value });
+          $("#pw-unlock-pass").value = "";
           if (demoMode) { state.vault.state = "unlocked"; renderAll(); }
           return;
         }
@@ -1480,7 +1527,7 @@
           requestGeneratedPassword();
           return;
         }
-        if (e.target.id === "pw-gen-copy" && state.vault.generated) { copyText(state.vault.generated.password, "Password"); return; }
+        if (e.target.id === "pw-gen-copy" && state.vault.generated) { copyPasswordSecret(state.vault.generated.password); return; }
         const row = e.target.closest(".list-row");
         const act = e.target.closest("[data-act]");
         if (!row || !act) return;
@@ -1492,10 +1539,9 @@
         } else if (act.dataset.act === "copy-user") copyText(entry.username, "Username");
         else if (act.dataset.act === "copy-pass") {
           const rev = state.vault.revealed[String(entry.id)];
-          if (rev) copyText(rev.password, "Password");
+          if (rev) copyPasswordSecret(rev.password);
           else { ui.pwCopyAfterReveal = String(entry.id); sendIpc("vault.reveal", { id: entry.id }); }
         } else if (act.dataset.act === "edit") {
-          if (!state.vault.revealed[String(entry.id)]) sendIpc("vault.reveal", { id: entry.id });
           passwordForm(entry);
         } else if (act.dataset.act === "delete") {
           sendIpc("vault.delete", { id: entry.id });
@@ -1509,6 +1555,11 @@
           reader.readAsText(e.target.files[0]);
         }
       });
+      root.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        if (e.target.id === "pw-setup-pass" || e.target.id === "pw-setup-confirm") { e.preventDefault(); const b = $("#pw-setup-go"); if (b) b.click(); }
+        if (e.target.id === "pw-unlock-pass") { e.preventDefault(); const b = $("#pw-unlock-go"); if (b) b.click(); }
+      });
     }
     const pwBtn = $("#password-btn");
     if (pwBtn) pwBtn.addEventListener("click", (e) => {
@@ -1518,9 +1569,12 @@
       togglePopover($("#password-pop"), pwBtn);
     });
     const pop = $("#password-pop");
+    if (pop) pop.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.id === "pw-pop-unlock") { e.preventDefault(); const b = $("#pw-pop-unlock-go"); if (b) b.click(); }
+    });
     if (pop) pop.addEventListener("click", (e) => {
       if (e.target.id === "pw-pop-open") { closePopovers(); openUrl("oxide://passwords", "current"); return; }
-      if (e.target.id === "pw-pop-unlock-go") { sendIpc("vault.unlock", { password: $("#pw-pop-unlock").value }); return; }
+      if (e.target.id === "pw-pop-unlock-go") { sendIpc("vault.unlock", { password: $("#pw-pop-unlock").value }); $("#pw-pop-unlock").value = ""; return; }
       const fill = e.target.closest("[data-fill]");
       if (fill) { sendIpc("vault.fill", { id: fill.dataset.fill }); closePopovers(); return; }
       if (e.target.id === "pw-pop-save") {
@@ -1633,12 +1687,14 @@
         row("Ad blocker", "Block ads and unwanted pop-ups.", switchHtml("adblockEnabled", s.adblockEnabled)) +
         row("HTTPS-only mode", "Upgrade connections to HTTPS when possible.", switchHtml("httpsOnly", s.httpsOnly)) +
         "</div>";
-      html += '<div class="card"><h3>Passwords</h3><p class="card-desc">The local vault locks after idle time. 0 disables auto-lock.</p>' +
-        row("Auto-lock timeout", "Minutes of inactivity before the password vault locks.",
-          '<select class="select-field" data-setting-select="vaultAutoLockMinutes">' +
-          [0, 1, 5, 15, 30, 60].map((m) => '<option value="' + m + '"' + (Number(s.vaultAutoLockMinutes) === m ? " selected" : "") + ">" + (m === 0 ? "Never" : m + " min") + "</option>").join("") +
-          "</select>") +
-        "</div>";
+      if (!state.private) {
+        html += '<div class="card"><h3>Passwords</h3><p class="card-desc">The local vault locks after idle time. 0 disables auto-lock.</p>' +
+          row("Auto-lock timeout", "Minutes of inactivity before the password vault locks.",
+            '<select class="select-field" data-setting-select="vaultAutoLockMinutes">' +
+            [0, 1, 5, 15, 30, 60].map((m) => '<option value="' + m + '"' + (Number(s.vaultAutoLockMinutes) === m ? " selected" : "") + ">" + (m === 0 ? "Never" : m + " min") + "</option>").join("") +
+            "</select>") +
+          "</div>";
+      }
       const histN = state.historyCount || state.history.length;
       html += '<div class="card"><h3>Browsing data</h3>' +
         row("Browsing history", histN + " entries", '<button class="btn danger small" data-action="clear-history">Clear history</button>') +

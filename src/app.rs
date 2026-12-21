@@ -23,6 +23,7 @@ use crate::reader::{self, ReaderArticle, ReaderPrefs};
 use crate::storage::{SessionTab, Storage};
 use crate::tabs::{CloseOutcome, InternalPage, NavTarget, SplitPane, TabId, TabManager, ZoomDirection};
 use crate::vault::{self, GeneratorOptions, Vault, VaultStatus};
+use zeroize::Zeroize;
 use crate::webview::{self, AssetRoots, EventSink, HostEvent, RequestHooks, Shortcut, WindowHost};
 
 /// Events delivered to the tao event loop from other threads / callbacks.
@@ -2055,19 +2056,27 @@ impl App {
                 self.sync_tabs(wid);
             }
             IpcCommand::GetVaultState => self.send_vault_state(wid),
-            IpcCommand::VaultSetup { password } => self.vault_setup(wid, &password),
-            IpcCommand::VaultUnlock { password } => self.vault_unlock(wid, &password),
+            IpcCommand::VaultSetup { password } => self.vault_setup(wid, password.as_str()),
+            IpcCommand::VaultUnlock { password } => self.vault_unlock(wid, password.as_str()),
             IpcCommand::VaultLock => self.vault_lock(wid),
             IpcCommand::VaultChangePassword { current, new_password } => {
-                self.vault_change_password(wid, &current, &new_password)
+                self.vault_change_password(wid, current.as_str(), new_password.as_str())
             }
             IpcCommand::ListVaultEntries { query } => self.vault_list(wid, query.as_deref()),
             IpcCommand::RevealVaultEntry { id } => self.vault_reveal(wid, id),
             IpcCommand::AddVaultEntry { url, username, password, name, notes } => {
-                self.vault_add(wid, &name, &url, &username, &password, &notes)
+                self.vault_add(wid, &name, &url, &username, password.as_str(), &notes)
             }
             IpcCommand::UpdateVaultEntry { id, url, username, password, name, notes } => {
-                self.vault_update(wid, id, &name, &url, &username, password.as_deref(), notes.as_deref())
+                self.vault_update(
+                    wid,
+                    id,
+                    &name,
+                    &url,
+                    &username,
+                    password.as_ref().map(|p| p.as_str()),
+                    notes.as_deref(),
+                )
             }
             IpcCommand::DeleteVaultEntry { id } => self.vault_delete(wid, id),
             IpcCommand::LookupVaultOrigin => self.send_origin_matches(wid),
@@ -2079,11 +2088,11 @@ impl App {
                 symbols,
                 avoid_ambiguous,
             } => self.vault_generate(wid, length, uppercase, lowercase, digits, symbols, avoid_ambiguous),
-            IpcCommand::ImportVaultCsv { csv } => self.vault_import(wid, &csv),
+            IpcCommand::ImportVaultCsv { csv } => self.vault_import(wid, csv.as_str()),
             IpcCommand::ExportVaultCsv => self.vault_export(wid),
             IpcCommand::FillVaultEntry { id } => self.vault_fill(wid, id),
             IpcCommand::SaveVaultLogin { url, username, password } => {
-                self.vault_add(wid, "", &url, &username, &password, "")
+                self.vault_add(wid, "", &url, &username, password.as_str(), "")
             }
         }
     }
@@ -2527,6 +2536,23 @@ impl App {
         }
     }
 
+    fn broadcast_vault(&mut self) {
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.send_vault_state(id);
+            self.send_origin_matches(id);
+            let on_page = self
+                .windows
+                .get(&id)
+                .and_then(|w| w.tabs.active())
+                .and_then(|t| t.internal)
+                == Some(InternalPage::Passwords);
+            if on_page && !self.window_is_private(id) && self.shared.vault.status() == VaultStatus::Unlocked {
+                self.vault_list(id, None);
+            }
+        }
+    }
+
     fn send_origin_matches(&mut self, wid: WindowId) {
         let private = self.window_is_private(wid);
         let available = vault_access_allowed(private);
@@ -2594,10 +2620,7 @@ impl App {
             return;
         }
         match self.shared.vault.setup(self.shared.storage.connection(), password) {
-            Ok(()) => {
-                self.send_vault_page(wid);
-                self.send_origin_matches(wid);
-            }
+            Ok(()) => self.broadcast_vault(),
             Err(e) => self.vault_error(wid, e),
         }
     }
@@ -2607,10 +2630,7 @@ impl App {
             return;
         }
         match self.shared.vault.unlock(self.shared.storage.connection(), password) {
-            Ok(()) => {
-                self.send_vault_page(wid);
-                self.send_origin_matches(wid);
-            }
+            Ok(()) => self.broadcast_vault(),
             Err(e) => self.vault_error(wid, e),
         }
     }
@@ -2670,8 +2690,8 @@ impl App {
                     w.emit(ChromeEvent::VaultEntryRevealed {
                         id: entry.id,
                         username: entry.username.clone(),
-                        password: entry.password.clone(),
-                        notes: entry.notes.clone(),
+                        password: ipc::SecretString::from(entry.password.clone()),
+                        notes: ipc::SecretString::from(entry.notes.clone()),
                         url: entry.url.clone(),
                         origin: entry.origin.clone(),
                         name: entry.name.clone(),
@@ -2691,10 +2711,7 @@ impl App {
             .vault
             .add_entry(self.shared.storage.connection(), name, url, username, password, notes)
         {
-            Ok(_) => {
-                self.vault_list(wid, None);
-                self.send_origin_matches(wid);
-            }
+            Ok(_) => self.broadcast_vault(),
             Err(e) => self.vault_error(wid, e),
         }
     }
@@ -2722,10 +2739,7 @@ impl App {
             password,
             notes,
         ) {
-            Ok(()) => {
-                self.vault_list(wid, None);
-                self.send_origin_matches(wid);
-            }
+            Ok(()) => self.broadcast_vault(),
             Err(e) => self.vault_error(wid, e),
         }
     }
@@ -2735,10 +2749,7 @@ impl App {
             return;
         }
         match self.shared.vault.delete_entry(self.shared.storage.connection(), id) {
-            Ok(_) => {
-                self.vault_list(wid, None);
-                self.send_origin_matches(wid);
-            }
+            Ok(_) => self.broadcast_vault(),
             Err(e) => self.vault_error(wid, e),
         }
     }
@@ -2769,7 +2780,7 @@ impl App {
             Ok(generated) => {
                 if let Some(w) = self.windows.get_mut(&wid) {
                     w.emit(ChromeEvent::GeneratedPassword {
-                        password: generated.password.clone(),
+                        password: ipc::SecretString::from(generated.password.clone()),
                         entropy_bits: generated.entropy_bits,
                         strength: generated.strength.clone(),
                     });
@@ -2788,7 +2799,7 @@ impl App {
                 if let Some(w) = self.windows.get_mut(&wid) {
                     w.emit(ChromeEvent::Toast { message: format!("Imported {n} logins") });
                 }
-                self.vault_list(wid, None);
+                self.broadcast_vault();
             }
             Err(e) => self.vault_error(wid, e),
         }
@@ -2800,8 +2811,20 @@ impl App {
         }
         match self.shared.vault.export_csv(self.shared.storage.connection()) {
             Ok(csv) => {
-                if let Some(w) = self.windows.get_mut(&wid) {
-                    w.emit(ChromeEvent::VaultCsv { csv });
+                let mut csv = zeroize::Zeroizing::new(csv);
+                match vault::write_csv_export(&csv, &crate::config::downloads_dir()) {
+                    Ok(path) => {
+                        csv.zeroize();
+                        if let Some(w) = self.windows.get_mut(&wid) {
+                            w.emit(ChromeEvent::VaultExported {
+                                path: path.display().to_string(),
+                            });
+                            w.emit(ChromeEvent::Toast {
+                                message: format!("Exported passwords to {}", path.display()),
+                            });
+                        }
+                    }
+                    Err(e) => self.vault_error(wid, e),
                 }
             }
             Err(e) => self.vault_error(wid, e),
@@ -2838,7 +2861,7 @@ impl App {
             }
             return;
         }
-        let script = vault::autofill_script(&revealed.username, &revealed.password);
+        let script = vault::autofill_script(&revealed.username, &revealed.password, &revealed.origin);
         let filled = self
             .windows
             .get(&wid)

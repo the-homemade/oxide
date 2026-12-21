@@ -29,8 +29,38 @@ pub const MAX_INPUT_LEN: usize = 8 * 1024;
 pub const MAX_FIND_LEN: usize = 1024;
 /// Longest master password / login password accepted over IPC.
 pub const MAX_PASSWORD_LEN: usize = 1024;
-/// Longest CSV import payload accepted.
-pub const MAX_CSV_LEN: usize = 200 * 1024;
+/// Longest CSV import payload accepted. Kept well below [`MAX_IPC_BYTES`] so JSON
+/// escaping cannot push a valid import over the IPC size cap.
+pub const MAX_CSV_LEN: usize = 96 * 1024;
+
+/// A secret string that redacts itself in `Debug` and zeroizes on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct SecretString(pub String);
+
+impl SecretString {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl AsRef<str> for SecretString {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
 /// Longest vault notes field.
 pub const MAX_NOTES_LEN: usize = 8 * 1024;
 
@@ -226,15 +256,15 @@ pub enum IpcCommand {
     // ---- password vault (chrome only; private windows are rejected in app.rs) ----
     GetVaultState,
     VaultSetup {
-        password: String,
+        password: SecretString,
     },
     VaultUnlock {
-        password: String,
+        password: SecretString,
     },
     VaultLock,
     VaultChangePassword {
-        current: String,
-        new_password: String,
+        current: SecretString,
+        new_password: SecretString,
     },
     ListVaultEntries {
         #[serde(default)]
@@ -246,7 +276,7 @@ pub enum IpcCommand {
     AddVaultEntry {
         url: String,
         username: String,
-        password: String,
+        password: SecretString,
         #[serde(default)]
         name: String,
         #[serde(default)]
@@ -257,7 +287,7 @@ pub enum IpcCommand {
         url: String,
         username: String,
         #[serde(default)]
-        password: Option<String>,
+        password: Option<SecretString>,
         #[serde(default)]
         name: String,
         #[serde(default)]
@@ -282,7 +312,7 @@ pub enum IpcCommand {
         avoid_ambiguous: bool,
     },
     ImportVaultCsv {
-        csv: String,
+        csv: SecretString,
     },
     ExportVaultCsv,
     FillVaultEntry {
@@ -291,7 +321,7 @@ pub enum IpcCommand {
     SaveVaultLogin {
         url: String,
         username: String,
-        password: String,
+        password: SecretString,
     },
 }
 
@@ -374,7 +404,8 @@ pub fn redact_ipc_preview(raw: &str) -> String {
         let s = value.to_string();
         return s.chars().take(200).collect();
     }
-    if raw.to_ascii_lowercase().contains("password") || raw.contains("Vault") {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("password") || lower.contains("vault") {
         return "[redacted]".into();
     }
     raw.chars().take(200).collect()
@@ -552,11 +583,11 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
             }
         }
         IpcCommand::VaultSetup { password } | IpcCommand::VaultUnlock { password } => {
-            check_secret("password", password)
+            check_secret("password", password.as_str())
         }
         IpcCommand::VaultChangePassword { current, new_password } => {
-            check_secret("current", current)?;
-            check_secret("new_password", new_password)
+            check_secret("current", current.as_str())?;
+            check_secret("new_password", new_password.as_str())
         }
         IpcCommand::ListVaultEntries { query: Some(q) } => check_len("query", q, MAX_INPUT_LEN),
         IpcCommand::RevealVaultEntry { id }
@@ -571,7 +602,7 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
         IpcCommand::AddVaultEntry { url, username, password, name, notes } => {
             check_len("url", url, MAX_INPUT_LEN)?;
             check_len("username", username, 512)?;
-            check_secret("password", password)?;
+            check_secret("password", password.as_str())?;
             check_len("name", name, 256)?;
             check_len("notes", notes, MAX_NOTES_LEN)?;
             if crate::vault::origin_of_url(url).is_none() {
@@ -587,7 +618,9 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
             check_len("url", url, MAX_INPUT_LEN)?;
             check_len("username", username, 512)?;
             if let Some(p) = password {
-                check_secret("password", p)?;
+                if !p.as_str().is_empty() {
+                    check_secret("password", p.as_str())?;
+                }
             }
             check_len("name", name, 256)?;
             if let Some(n) = notes {
@@ -608,11 +641,11 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
                 Ok(())
             }
         }
-        IpcCommand::ImportVaultCsv { csv } => check_len("csv", csv, MAX_CSV_LEN),
+        IpcCommand::ImportVaultCsv { csv } => check_len("csv", csv.as_str(), MAX_CSV_LEN),
         IpcCommand::SaveVaultLogin { url, username, password } => {
             check_len("url", url, MAX_INPUT_LEN)?;
             check_len("username", username, 512)?;
-            check_secret("password", password)?;
+            check_secret("password", password.as_str())?;
             if crate::vault::origin_of_url(url).is_none() {
                 Err(IpcError::Validation("login url must be http(s)".into()))
             } else {
@@ -773,8 +806,8 @@ pub enum ChromeEvent {
     VaultEntryRevealed {
         id: i64,
         username: String,
-        password: String,
-        notes: String,
+        password: SecretString,
+        notes: SecretString,
         url: String,
         origin: String,
         name: String,
@@ -787,12 +820,12 @@ pub enum ChromeEvent {
         page_url: String,
     },
     GeneratedPassword {
-        password: String,
+        password: SecretString,
         entropy_bits: f64,
         strength: String,
     },
-    VaultCsv {
-        csv: String,
+    VaultExported {
+        path: String,
     },
     VaultFilled {
         ok: bool,
@@ -1097,5 +1130,12 @@ mod tests {
         let redacted = redact_ipc_preview(r#"{"cmd":"VaultUnlock","password":"super-secret"}"#);
         assert!(!redacted.contains("super-secret"));
         assert!(redacted.contains("[redacted]"));
+        let redacted = redact_ipc_preview("not-json vaultunlock password=super-secret");
+        assert_eq!(redacted, "[redacted]");
+        const { assert!(MAX_CSV_LEN * 2 < MAX_IPC_BYTES) };
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"UpdateVaultEntry","id":1,"url":"https://example.com/","username":"ada","password":""}"#),
+            Ok(IpcCommand::UpdateVaultEntry { .. })
+        ));
     }
 }
