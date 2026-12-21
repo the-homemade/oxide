@@ -412,6 +412,7 @@
     themePreview: null,
     themeSavePending: false,
     themeEditorCreatingNew: false,
+    accentExplicit: false,
   };
 
   function activeTab() { return state.tabs.find((t) => t.id === state.activeTabId) || state.tabs[0] || null; }
@@ -1659,9 +1660,9 @@
   function applyAppearance() {
     const theme = ui.themePreview || currentTheme();
     applyThemeTokens(theme);
-    const custom = !!(theme && theme.builtin === false);
     const preset = ACCENTS.find((x) => x.id === state.settings.accent);
-    if (!ui.themePreview && !custom && preset) {
+    const nonDefault = !!(preset && preset.id !== "burnt-orange");
+    if (!ui.themePreview && preset && (ui.accentExplicit || nonDefault)) {
       document.documentElement.setAttribute("data-accent", preset.id);
       document.documentElement.style.setProperty("--accent", preset.color);
     } else {
@@ -2597,6 +2598,7 @@
       if (seg) { const key = seg.parentElement.dataset.settingSeg; if (key !== "theme") setSetting(key, seg.dataset.value); return; }
       const acc = e.target.closest("[data-accent-pick]");
       if (acc) {
+        ui.accentExplicit = true;
         setSetting("accent", acc.dataset.accentPick);
         applyAppearance();
         return;
@@ -2988,7 +2990,7 @@
     }).join("");
     html += "</div></div>";
     html += '<div class="card"><h3>Accent color</h3><p class="card-desc">Optional accent override on top of the active theme.</p>' +
-      '<div class="swatches">' + ACCENTS.map((a) => '<button class="swatch' + (state.settings.accent === a.id ? " active" : "") + '" data-accent-pick="' + a.id + '" style="--sw:' + a.color + '" title="' + a.name + '" aria-label="' + a.name + '"></button>').join("") + "</div></div>";
+      '<div class="swatches">' + ACCENTS.map((a) => '<button class="swatch' + ((ui.accentExplicit || state.settings.accent !== "burnt-orange") && state.settings.accent === a.id ? " active" : "") + '" data-accent-pick="' + a.id + '" style="--sw:' + a.color + '" title="' + a.name + '" aria-label="' + a.name + '"></button>').join("") + "</div></div>";
     return html;
   }
   function handleThemeSettingsClick(e) {
@@ -3009,6 +3011,8 @@
   }
   function applyThemeId(id) {
     ui.themePreview = null;
+    ui.accentExplicit = false;
+    if (state.settings.accent !== "burnt-orange") setSetting("accent", "burnt-orange");
     state.settings.activeTheme = id;
     sendIpc("themes.apply", { id });
     if (demoMode) applyThemeCatalog({ themes: state.themes.length ? state.themes : BUILTIN_THEMES, active: id, private: !!state.private, can_edit: canEditThemes() });
@@ -3311,6 +3315,7 @@
       applyAppearance();
     }
     if (notify !== false) syncOverlay();
+    else lastOverlay = false;
   }
   function renderPaletteResults() {
     const list = $("#palette-list");

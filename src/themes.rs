@@ -670,6 +670,10 @@ impl ThemeStore {
             return Err(ThemeError::PrivateBlocked);
         }
         self.ensure_dir()?;
+        let existing = self.custom.iter().any(|t| t.theme.id == theme.id);
+        if !existing && self.custom.len() >= MAX_CUSTOM_THEMES {
+            return Err(ThemeError::Invalid("too many custom themes".into()));
+        }
         let path = self
             .custom
             .iter()
@@ -677,13 +681,10 @@ impl ThemeStore {
             .map(|t| t.path.clone())
             .unwrap_or_else(|| self.path_for(&theme.id));
         write_tob_atomic(&path, &theme, true)?;
-        if let Some(existing) = self.custom.iter_mut().find(|t| t.theme.id == theme.id) {
-            existing.theme = theme.clone();
-            existing.path = path;
+        if let Some(slot) = self.custom.iter_mut().find(|t| t.theme.id == theme.id) {
+            slot.theme = theme.clone();
+            slot.path = path;
         } else {
-            if self.custom.len() >= MAX_CUSTOM_THEMES {
-                return Err(ThemeError::Invalid("too many custom themes".into()));
-            }
             self.custom.push(LoadedCustom { theme: theme.clone(), path });
             self.custom.sort_by_key(|a| a.theme.name.to_lowercase());
         }
@@ -1060,6 +1061,24 @@ mod tests {
         let file_mode = fs::metadata(dir.join("copper-night.tob")).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_custom_checks_cap_before_writing() {
+        let dir = temp_dir("cap-write");
+        let mut store = ThemeStore::load(dir.clone());
+        for i in 0..MAX_CUSTOM_THEMES {
+            let mut theme = sample_custom();
+            theme.id = format!("theme-{i}");
+            theme.name = format!("Theme {i}");
+            store.save_custom(theme).unwrap();
+        }
+        let mut extra = sample_custom();
+        extra.id = "overflow-theme".into();
+        extra.name = "Overflow".into();
+        assert!(store.save_custom(extra).is_err());
+        assert!(!dir.join("overflow-theme.tob").exists());
         fs::remove_dir_all(&dir).ok();
     }
 
