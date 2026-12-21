@@ -610,6 +610,7 @@
         state.activePane = ev.active_pane || "primary";
         ensureActive();
         ui.addressEditing = false;
+        ui.lastChromeHeight = -1;
         break;
       }
       case "ActiveTabChanged": {
@@ -831,11 +832,27 @@
     return frag;
   }
   function renderTabs() {
+    const strip = $("#tabstrip");
+    if (strip && !verticalTabs()) {
+      strip.hidden = false;
+      strip.style.display = "";
+      strip.style.height = "";
+      strip.style.visibility = "visible";
+    }
     $("#tabs").replaceChildren(buildTabNodes());
     const vtabs = $("#vtab-tabs");
     if (vtabs) vtabs.replaceChildren(buildTabNodes());
     const collapse = $("#vtab-collapse use");
     if (collapse) collapse.setAttribute("href", state.settings.verticalSidebarCollapsed ? "#i-expand" : "#i-collapse");
+  }
+  function repaintChrome() {
+    renderTabs();
+    updateLayout(true);
+    const strip = $("#tabstrip");
+    if (strip && !verticalTabs()) {
+      strip.hidden = false;
+      void strip.offsetHeight;
+    }
   }
 
   // ======================================================================
@@ -1932,7 +1949,12 @@
     const splitSwap = $("#split-swap");
     if (splitSwap) splitSwap.addEventListener("click", () => sendIpc("split.swap"));
     const splitClose = $("#split-close");
-    if (splitClose) splitClose.addEventListener("click", () => sendIpc("split.close"));
+    if (splitClose) splitClose.addEventListener("click", () => {
+      sendIpc("split.close");
+      state.split = false;
+      renderAll();
+      requestAnimationFrame(() => repaintChrome());
+    });
     $("#back-btn").addEventListener("click", () => navAction("back"));
     $("#forward-btn").addEventListener("click", () => navAction("forward"));
     $("#reload-btn").addEventListener("click", () => navAction("reload"));
@@ -2287,6 +2309,7 @@
     dispatch,
     getState: () => clone(Object.assign({}, state, { ui: { findOpen: ui.findOpen, chromeHeight: chromeHeight() } })),
     getChromeHeight: chromeHeight,
+    repaintChrome,
     isInternalPage: () => { const t = activeTab(); return !t || isInternal(t.url); },
     sendIpc,
     sendCmd,
@@ -2350,7 +2373,15 @@
       e.preventDefault();
       const href = a.getAttribute("href") || "";
       if (!href) return;
+      const bodyEl = e.currentTarget;
+      let tabId = state.activeTabId;
+      if (bodyEl && bodyEl.id === "reader-body-b" && state.split) {
+        tabId = state.activePane === "secondary" ? state.splitPrimary : state.splitSecondary;
+        const pane = String(tabId) === String(state.splitSecondary) ? "secondary" : "primary";
+        sendCmd("FocusSplitPane", { pane });
+      }
       if (e.button === 1 || e.ctrlKey || e.metaKey) sendCmd("NewTab", { url: href });
+      else if (tabId != null) sendCmd("Navigate", { input: href, tab_id: Number(tabId) });
       else sendCmd("Navigate", { input: href });
     };
     const body = $("#reader-body");

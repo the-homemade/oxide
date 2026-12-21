@@ -1108,6 +1108,9 @@ impl App {
         match outcome {
             CloseOutcome::Closed { .. } => {
                 self.ensure_active_view(wid);
+                // Closing a split tab exits split view; reset chrome height immediately
+                // so the native webview cannot cover the toolbar or tab strip.
+                self.refresh_chrome_layout(wid);
                 self.sync_tabs(wid);
             }
             CloseOutcome::WindowShouldClose { .. } => {
@@ -1944,10 +1947,8 @@ impl App {
             IpcCommand::CloseSplitView => {
                 if let Some(w) = self.windows.get_mut(&wid) {
                     w.tabs.exit_split();
-                    let cfg = w.config(&self.shared.config).clone();
-                    w.chrome_height = w.chrome_height_default(&cfg);
-                    w.relayout(&cfg);
                 }
+                self.refresh_chrome_layout(wid);
                 self.sync_tabs(wid);
             }
             IpcCommand::SetSplitRatio { ratio } => {
@@ -2242,6 +2243,22 @@ impl App {
                 });
             })
             .ok();
+    }
+
+    /// Recomputes chrome height from current split/reader/layout state and relayouts
+    /// native webviews immediately, then asks the chrome UI to repaint the tab strip.
+    fn refresh_chrome_layout(&mut self, wid: WindowId) {
+        if let Some(w) = self.windows.get_mut(&wid) {
+            let cfg = w.config(&self.shared.config).clone();
+            w.chrome_height = w.chrome_height_default(&cfg);
+            // Expand then shrink so WebKitGTK invalidates the horizontal tab strip
+            // after leaving full-window split chrome.
+            let _ = w.chrome.set_bounds(w.host.full_rect());
+            w.relayout(&cfg);
+            let _ = w.chrome.evaluate_script(
+                "(function(){try{if(window.__oxide&&typeof window.__oxide.repaintChrome==='function'){window.__oxide.repaintChrome();}}catch(e){}})();",
+            );
+        }
     }
 
     fn reload_active(&mut self, wid: WindowId) {

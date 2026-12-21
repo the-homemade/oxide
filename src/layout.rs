@@ -404,6 +404,15 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_chrome_keeps_tab_strip_after_split_closes() {
+        let open = chrome_top_height(TabLayout::Horizontal, true, false, true, false);
+        let closed = chrome_top_height(TabLayout::Horizontal, true, false, false, false);
+        assert_eq!(open - closed, SPLIT_BAR_HEIGHT + SPLIT_INDICATOR_HEIGHT);
+        assert_eq!(closed, TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + BOOKMARKS_BAR_HEIGHT);
+        assert!(closed >= TAB_STRIP_HEIGHT);
+    }
+
+    #[test]
     fn find_bar_increases_top_height() {
         let closed = chrome_top_height(TabLayout::Horizontal, true, false, false, false);
         let open = chrome_top_height(TabLayout::Horizontal, true, true, false, false);
