@@ -7,6 +7,7 @@
  *   "cmd" field (deny_unknown_fields on the Rust side, so no extra keys are sent):
  *   {cmd:"UiReady"}                          sent once on load; Rust replies with Init + state
  *   {cmd:"NewTab", url?}                     {cmd:"CloseTab", id?}      {cmd:"ReopenClosedTab"}
+ *   {cmd:"CloseTabsDirection", id, direction:"before"|"after"}
  *   {cmd:"SelectTab", id}                    {cmd:"ReorderTab", id, to_index}
  *   {cmd:"Navigate", input, tab_id?}         address bar / new-tab search / opening links
  *   {cmd:"Back"} {cmd:"Forward"} {cmd:"Reload"} {cmd:"Stop"}
@@ -257,6 +258,7 @@
       }
       case "tab.new": return p.url ? sendCmd("NewTab", { url: p.url }) : sendCmd("NewTab");
       case "tab.close": return p.id != null ? sendCmd("CloseTab", { id: p.id }) : sendCmd("CloseTab");
+      case "tab.closeDirection": return sendCmd("CloseTabsDirection", { id: Number(p.id), direction: p.direction });
       case "tab.reopen": return sendCmd("ReopenClosedTab");
       case "tab.activate": return sendCmd("SelectTab", { id: p.id });
       case "tab.reorder": return sendCmd("ReorderTab", { id: p.id, to_index: p.to });
@@ -1317,7 +1319,7 @@
   // underneath; Command Palette, Theme Editor, and modals request a full overlay.
   let lastOverlayKey = null;
   function popoverOpen() {
-    return ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].some((s) => {
+    return ["#shield-pop", "#menu-pop", "#ctx-menu", "#ctx-submenu", "#password-pop"].some((s) => {
       const el = $(s);
       return !!(el && !el.hidden);
     });
@@ -1328,7 +1330,7 @@
     const open = full || pop;
     let height = 0;
     if (pop && !full) {
-      ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].forEach((s) => {
+      ["#shield-pop", "#menu-pop", "#ctx-menu", "#ctx-submenu", "#password-pop"].forEach((s) => {
         const el = $(s);
         if (!el || el.hidden) return;
         const r = el.getBoundingClientRect();
@@ -1967,6 +1969,32 @@
     }
     renderAll();
   }
+  function closeTabsDirection(id, direction) {
+    const t = tabById(id); if (!t) return;
+    const idx = state.tabs.findIndex((x) => String(x.id) === String(t.id));
+    if (idx < 0) return;
+    const closing = direction === "before" ? state.tabs.slice(0, idx) : state.tabs.slice(idx + 1);
+    if (!closing.length) return;
+    sendIpc("tab.closeDirection", { id: t.id, direction: direction === "after" ? "after" : "before" });
+    if (demoMode) {
+      const closedIds = {};
+      closing.forEach((c) => { closedIds[String(c.id)] = true; closedTabs.push(clone(c)); });
+      const activeClosed = !!closedIds[String(state.activeTabId)];
+      state.tabs = state.tabs.filter((x) => !closedIds[String(x.id)]);
+      if (state.split) {
+        const primaryGone = state.splitPrimary != null && !tabById(state.splitPrimary);
+        const secondaryGone = state.splitSecondary != null && !tabById(state.splitSecondary);
+        if (primaryGone || secondaryGone) {
+          state.split = false;
+          state.splitPrimary = null;
+          state.splitSecondary = null;
+        }
+      }
+      if (activeClosed || !tabById(state.activeTabId)) state.activeTabId = t.id;
+      pruneGroups();
+    }
+    renderAll();
+  }
   function reopenClosedTab() {
     sendIpc("tab.reopen", {});
     if (demoMode) { const c = closedTabs.pop(); if (c) { state.tabs.push(normalizeTab(c)); state.activeTabId = c.id; } }
@@ -2117,7 +2145,29 @@
   // Popovers / menus
   // ======================================================================
   let openPop = null;
+  let ctxSubmenuHideTimer = null;
+  function hideCtxSubmenu() {
+    clearTimeout(ctxSubmenuHideTimer);
+    ctxSubmenuHideTimer = null;
+    const sub = $("#ctx-submenu");
+    if (sub) { sub.hidden = true; sub.innerHTML = ""; sub.classList.remove("flip-left"); }
+    if (sub) delete sub.dataset.tabId;
+    const parent = $("#ctx-menu .menu-item.has-submenu");
+    if (parent) {
+      parent.classList.remove("open");
+      parent.setAttribute("aria-expanded", "false");
+    }
+  }
+  function scheduleHideCtxSubmenu() {
+    clearTimeout(ctxSubmenuHideTimer);
+    ctxSubmenuHideTimer = setTimeout(() => { hideCtxSubmenu(); syncOverlay(); }, 180);
+  }
+  function cancelHideCtxSubmenu() {
+    clearTimeout(ctxSubmenuHideTimer);
+    ctxSubmenuHideTimer = null;
+  }
   function closePopovers() {
+    hideCtxSubmenu();
     ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
     $("#shield-btn").classList.remove("open");
     $("#menu-btn").classList.remove("open");
@@ -2154,6 +2204,60 @@
     m.style.left = Math.max(8, Math.min(x, window.innerWidth - pw - 8)) + "px";
     m.style.top = Math.max(8, Math.min(y, window.innerHeight - ph - 8)) + "px";
     openPop = m;
+    syncOverlay();
+  }
+  function tabIndexById(id) {
+    return state.tabs.findIndex((t) => String(t.id) === String(id));
+  }
+  function deleteMultipleTabsLabels() {
+    return verticalTabs()
+      ? { before: "Close tabs above you", after: "Close tabs below you" }
+      : { before: "Close tabs to the left", after: "Close tabs to the right" };
+  }
+  function placeCtxSubmenu(anchor) {
+    const sub = $("#ctx-submenu");
+    if (!sub || !anchor) return;
+    sub.hidden = false;
+    const r = anchor.getBoundingClientRect();
+    const sw = sub.offsetWidth, sh = sub.offsetHeight;
+    let left = r.right - 4;
+    let flipLeft = false;
+    if (left + sw > window.innerWidth - 8) {
+      left = r.left - sw + 4;
+      flipLeft = true;
+    }
+    left = Math.max(8, Math.min(window.innerWidth - sw - 8, left));
+    let top = r.top;
+    if (top + sh > window.innerHeight - 8) top = Math.max(8, window.innerHeight - sh - 8);
+    if (top < 8) top = 8;
+    sub.classList.toggle("flip-left", flipLeft);
+    sub.style.left = left + "px";
+    sub.style.top = top + "px";
+  }
+  function showDeleteMultipleSubmenu(anchor) {
+    if (!anchor) return;
+    cancelHideCtxSubmenu();
+    const id = anchor.dataset.id;
+    const idx = tabIndexById(id);
+    if (idx < 0) return;
+    const labels = deleteMultipleTabsLabels();
+    const beforeDisabled = idx <= 0;
+    const afterDisabled = idx >= state.tabs.length - 1;
+    const sub = $("#ctx-submenu");
+    if (!sub) return;
+    if (!sub.hidden && String(sub.dataset.tabId) === String(id)) {
+      placeCtxSubmenu(anchor);
+      $$("#ctx-menu .menu-item.has-submenu").forEach((el) => el.classList.toggle("open", el === anchor));
+      syncOverlay();
+      return;
+    }
+    sub.dataset.tabId = String(id);
+    sub.innerHTML =
+      '<button class="menu-item' + (beforeDisabled ? " disabled" : "") + '" role="menuitem" data-ctx="tab-close-before" data-id="' + esc(id) + '"' + (beforeDisabled ? " disabled" : "") + '><span>' + esc(labels.before) + "</span></button>" +
+      '<button class="menu-item' + (afterDisabled ? " disabled" : "") + '" role="menuitem" data-ctx="tab-close-after" data-id="' + esc(id) + '"' + (afterDisabled ? " disabled" : "") + '><span>' + esc(labels.after) + "</span></button>";
+    $$("#ctx-menu .menu-item.has-submenu").forEach((el) => el.classList.toggle("open", el === anchor));
+    placeCtxSubmenu(anchor);
+    openPop = $("#ctx-menu");
     syncOverlay();
   }
 
@@ -2377,6 +2481,7 @@
             : '<button class="menu-item" data-ctx="tab-group" data-id="' + esc(t.id) + '"><svg class="icon"><use href="#i-leaf"/></svg><span>Add to new group</span></button>') +
           state.groups.filter((g) => String(g.id) !== String(t.groupId)).map((g) => '<button class="menu-item" data-ctx="tab-to-group" data-id="' + esc(t.id) + '" data-group="' + esc(g.id) + '"><span class="color-dot" style="--sw:' + esc(g.color) + ';width:12px;height:12px"></span><span>Move to “' + esc(g.name || "Group") + '”</span></button>').join("") +
           '<div class="menu-sep"></div>' +
+          '<button class="menu-item has-submenu" data-ctx="tab-delete-multiple" data-id="' + esc(t.id) + '" aria-haspopup="true" aria-expanded="false"><svg class="icon"><use href="#i-trash"/></svg><span>Delete Multiple Tabs</span><svg class="icon menu-chevron"><use href="#i-expand"/></svg></button>' +
           '<button class="menu-item danger" data-ctx="tab-close" data-id="' + esc(t.id) + '"><svg class="icon"><use href="#i-close"/></svg><span>Close tab</span></button>');
       }
     });
@@ -2385,6 +2490,11 @@
       const b = e.target.closest("[data-ctx]"); if (!b) return;
       const act = b.dataset.ctx, id = b.dataset.id, gid = b.dataset.group;
       const t = id != null ? tabById(id) : null;
+      if (act === "tab-delete-multiple") {
+        showDeleteMultipleSubmenu(b);
+        b.setAttribute("aria-expanded", "true");
+        return;
+      }
       closePopovers();
       switch (act) {
         case "tab-new": newTab(); break;
@@ -2770,7 +2880,7 @@
 
   function wireGlobal() {
     document.addEventListener("pointerdown", (e) => {
-      if (openPop && !e.target.closest(".popover") && !e.target.closest("#shield-btn") && !e.target.closest("#menu-btn") && !e.target.closest("#password-btn")) closePopovers();
+      if (openPop && !e.target.closest(".popover") && !e.target.closest("#ctx-submenu") && !e.target.closest("#shield-btn") && !e.target.closest("#menu-btn") && !e.target.closest("#password-btn")) closePopovers();
     }, true);
     $("#modal-backdrop").addEventListener("pointerdown", (e) => { if (e.target === $("#modal-backdrop")) closeModal(); });
     $("#modal-body").addEventListener("keydown", (e) => {
@@ -2778,6 +2888,61 @@
     });
     window.addEventListener("resize", () => { closePopovers(); renderSplitChrome(); });
     window.addEventListener("blur", () => {});
+
+    const ctxMenu = $("#ctx-menu");
+    const ctxSub = $("#ctx-submenu");
+    if (ctxMenu) {
+      ctxMenu.addEventListener("mouseover", (e) => {
+        const parent = e.target.closest("[data-ctx='tab-delete-multiple']");
+        if (parent) { showDeleteMultipleSubmenu(parent); parent.setAttribute("aria-expanded", "true"); return; }
+        if (e.target.closest(".menu-item") || e.target.closest(".menu-sep") || e.target.closest(".menu-label")) scheduleHideCtxSubmenu();
+      });
+      ctxMenu.addEventListener("focusin", (e) => {
+        const parent = e.target.closest("[data-ctx='tab-delete-multiple']");
+        if (parent) { showDeleteMultipleSubmenu(parent); parent.setAttribute("aria-expanded", "true"); return; }
+        hideCtxSubmenu();
+        syncOverlay();
+      });
+      ctxMenu.addEventListener("mouseleave", (e) => {
+        if (ctxSub && e.relatedTarget && ctxSub.contains(e.relatedTarget)) return;
+        scheduleHideCtxSubmenu();
+      });
+      ctxMenu.addEventListener("keydown", (e) => {
+        const parent = e.target.closest("[data-ctx='tab-delete-multiple']");
+        if (!parent) return;
+        if (e.key === "ArrowRight" || e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          showDeleteMultipleSubmenu(parent);
+          parent.setAttribute("aria-expanded", "true");
+          const first = ctxSub && ctxSub.querySelector(".menu-item:not(:disabled)");
+          if (first) first.focus();
+        }
+      });
+    }
+    if (ctxSub) {
+      ctxSub.addEventListener("mouseenter", cancelHideCtxSubmenu);
+      ctxSub.addEventListener("mouseleave", (e) => {
+        if (ctxMenu && e.relatedTarget && ctxMenu.contains(e.relatedTarget)) return;
+        scheduleHideCtxSubmenu();
+      });
+      ctxSub.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-ctx]"); if (!b || b.disabled) return;
+        const act = b.dataset.ctx, id = b.dataset.id;
+        closePopovers();
+        if (act === "tab-close-before") closeTabsDirection(id, "before");
+        else if (act === "tab-close-after") closeTabsDirection(id, "after");
+      });
+      ctxSub.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowLeft" || e.key === "Escape") {
+          e.preventDefault();
+          const parent = $("#ctx-menu [data-ctx='tab-delete-multiple']");
+          hideCtxSubmenu();
+          syncOverlay();
+          if (parent) { parent.setAttribute("aria-expanded", "false"); parent.focus(); }
+          if (e.key === "Escape") closePopovers();
+        }
+      });
+    }
 
     document.addEventListener("keydown", (e) => {
       const mod = e.ctrlKey || e.metaKey;
@@ -3347,6 +3512,7 @@
     syncOverlay();
   }
   function closeChromeOverlays(notify) {
+    hideCtxSubmenu();
     ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
     const shieldBtn = $("#shield-btn"); if (shieldBtn) shieldBtn.classList.remove("open");
     const menuBtn = $("#menu-btn"); if (menuBtn) menuBtn.classList.remove("open");

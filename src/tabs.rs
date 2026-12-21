@@ -288,6 +288,28 @@ pub enum CloseOutcome {
     NotFound,
 }
 
+/// Direction for bulk-closing tabs relative to a target tab.
+///
+/// `Before` is left in horizontal tabs and above in vertical tabs.
+/// `After` is right in horizontal tabs and below in vertical tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloseTabsDirection {
+    Before,
+    After,
+}
+
+/// Result of closing every tab strictly before or after a target tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseManyOutcome {
+    /// One or more tabs were closed. `active` is the tab that is now focused.
+    Closed { closed: Vec<TabId>, active: TabId },
+    /// The target tab exists, but there were no tabs in that direction.
+    Unchanged,
+    /// The target tab id is unknown.
+    NotFound,
+}
+
 /// Which split pane currently owns the toolbar / address bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -673,6 +695,80 @@ impl TabManager {
         CloseOutcome::Closed {
             closed: id,
             active: self.active.unwrap_or(self.tabs[0].id),
+        }
+    }
+
+    /// Closes every tab strictly before or after `id`, keeping `id` open.
+    ///
+    /// If the previously active tab was closed, focus moves to `id`. Split view
+    /// exits when either pane's tab is among the closed tabs. Empty groups are
+    /// dropped, matching single-tab close. The window is never closed because
+    /// the target tab always remains.
+    pub fn close_tabs_direction(
+        &mut self,
+        id: TabId,
+        direction: CloseTabsDirection,
+    ) -> CloseManyOutcome {
+        let Some(index) = self.index_of(id) else {
+            return CloseManyOutcome::NotFound;
+        };
+        let to_close: Vec<TabId> = match direction {
+            CloseTabsDirection::Before => self.tabs[..index].iter().map(|t| t.id).collect(),
+            CloseTabsDirection::After => self.tabs[index + 1..].iter().map(|t| t.id).collect(),
+        };
+        if to_close.is_empty() {
+            return CloseManyOutcome::Unchanged;
+        }
+
+        let active_before = self.active;
+        for closed_id in &to_close {
+            let Some(closed_index) = self.index_of(*closed_id) else {
+                continue;
+            };
+            let tab = self.tabs.remove(closed_index);
+            self.closed.push(ClosedTab {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                favicon: tab.favicon.clone(),
+                internal: tab.internal,
+                group: tab.group,
+                zoom: tab.zoom,
+                index: closed_index,
+                history: tab.history.clone(),
+                history_index: tab.history_index,
+            });
+            if self.closed.len() > self.max_closed {
+                self.closed.remove(0);
+            }
+        }
+        self.drop_empty_groups();
+
+        let split_invalid = match (self.split_primary_tab, self.split_secondary_tab) {
+            (Some(primary), Some(secondary)) => {
+                self.get(primary).is_none()
+                    || self.get(secondary).is_none()
+                    || primary == secondary
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        if split_invalid {
+            self.exit_split();
+        }
+
+        let active_closed = active_before
+            .map(|active| self.get(active).is_none())
+            .unwrap_or(true);
+        if active_closed {
+            self.active = Some(id);
+        }
+        if self.active.and_then(|active| self.get(active)).is_none() {
+            self.active = Some(id);
+        }
+
+        CloseManyOutcome::Closed {
+            closed: to_close,
+            active: self.active.unwrap_or(id),
         }
     }
 
@@ -1252,5 +1348,147 @@ mod tests {
         assert!(m.remove_group(g));
         assert!(m.groups().is_empty());
         assert!(m.get(ids[0]).unwrap().group.is_none());
+    }
+
+    #[test]
+    fn close_tabs_before_and_after_middle_tab() {
+        let (mut m, ids) = mgr_with(5);
+        m.select(ids[2]);
+        assert_eq!(
+            m.close_tabs_direction(ids[2], CloseTabsDirection::Before),
+            CloseManyOutcome::Closed {
+                closed: vec![ids[0], ids[1]],
+                active: ids[2]
+            }
+        );
+        let order: Vec<_> = m.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![ids[2], ids[3], ids[4]]);
+        assert_eq!(m.active_id(), Some(ids[2]));
+        assert!(m.get(ids[2]).is_some());
+
+        let (mut m, ids) = mgr_with(5);
+        m.select(ids[2]);
+        assert_eq!(
+            m.close_tabs_direction(ids[2], CloseTabsDirection::After),
+            CloseManyOutcome::Closed {
+                closed: vec![ids[3], ids[4]],
+                active: ids[2]
+            }
+        );
+        let order: Vec<_> = m.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![ids[0], ids[1], ids[2]]);
+        assert_eq!(m.active_id(), Some(ids[2]));
+        assert!(m.get(ids[2]).is_some());
+    }
+
+    #[test]
+    fn close_tabs_direction_first_and_last_are_noops() {
+        let (mut m, ids) = mgr_with(3);
+        m.select(ids[1]);
+        assert_eq!(
+            m.close_tabs_direction(ids[0], CloseTabsDirection::Before),
+            CloseManyOutcome::Unchanged
+        );
+        assert_eq!(m.len(), 3);
+        assert_eq!(m.active_id(), Some(ids[1]));
+        assert_eq!(
+            m.close_tabs_direction(ids[2], CloseTabsDirection::After),
+            CloseManyOutcome::Unchanged
+        );
+        assert_eq!(m.len(), 3);
+        assert_eq!(
+            m.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            ids
+        );
+    }
+
+    #[test]
+    fn close_tabs_direction_activates_target_when_active_closed() {
+        let (mut m, ids) = mgr_with(4);
+        m.select(ids[0]);
+        assert_eq!(
+            m.close_tabs_direction(ids[2], CloseTabsDirection::Before),
+            CloseManyOutcome::Closed {
+                closed: vec![ids[0], ids[1]],
+                active: ids[2]
+            }
+        );
+        assert_eq!(m.active_id(), Some(ids[2]));
+        assert!(m.get(ids[0]).is_none());
+        assert!(m.get(ids[1]).is_none());
+        assert!(m.get(ids[3]).is_some());
+    }
+
+    #[test]
+    fn close_tabs_direction_keeps_active_when_it_survives() {
+        let (mut m, ids) = mgr_with(4);
+        m.select(ids[3]);
+        m.close_tabs_direction(ids[1], CloseTabsDirection::Before);
+        assert_eq!(m.active_id(), Some(ids[3]));
+        assert_eq!(
+            m.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![ids[1], ids[2], ids[3]]
+        );
+    }
+
+    #[test]
+    fn close_tabs_direction_exits_split_when_partner_closed() {
+        let (mut m, ids) = mgr_with(4);
+        m.select(ids[0]);
+        m.enter_split();
+        assert!(m.is_split());
+        assert_eq!(m.split_primary_tab(), Some(ids[0]));
+        assert_eq!(m.split_secondary_tab(), Some(ids[1]));
+        assert_eq!(
+            m.close_tabs_direction(ids[2], CloseTabsDirection::Before),
+            CloseManyOutcome::Closed {
+                closed: vec![ids[0], ids[1]],
+                active: ids[2]
+            }
+        );
+        assert!(!m.is_split());
+        assert_eq!(m.split_primary_tab(), None);
+        assert_eq!(m.split_secondary_tab(), None);
+        assert_eq!(m.active_id(), Some(ids[2]));
+        assert!(m.get(ids[2]).is_some());
+        assert!(m.get(ids[3]).is_some());
+    }
+
+    #[test]
+    fn close_tabs_direction_unknown_id_is_noop() {
+        let (mut m, ids) = mgr_with(3);
+        m.select(ids[1]);
+        assert_eq!(
+            m.close_tabs_direction(999, CloseTabsDirection::Before),
+            CloseManyOutcome::NotFound
+        );
+        assert_eq!(
+            m.close_tabs_direction(999, CloseTabsDirection::After),
+            CloseManyOutcome::NotFound
+        );
+        assert_eq!(m.len(), 3);
+        assert_eq!(m.active_id(), Some(ids[1]));
+        assert_eq!(
+            m.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            ids
+        );
+    }
+
+    #[test]
+    fn close_tabs_direction_drops_empty_groups_and_works_when_private() {
+        let mut m = TabManager::new(true);
+        let ids: Vec<_> = (0..4)
+            .map(|i| m.open_url(&format!("https://example.com/{i}"), true))
+            .collect();
+        let g = m.create_group("Work", "#D4A24C");
+        assert!(m.set_tab_group(ids[0], Some(g)));
+        assert!(m.set_tab_group(ids[1], Some(g)));
+        assert_eq!(m.groups().len(), 1);
+        m.close_tabs_direction(ids[2], CloseTabsDirection::Before);
+        assert!(m.groups().is_empty());
+        assert!(m.is_private());
+        assert_eq!(m.active_id(), Some(ids[3]));
+        assert!(m.get(ids[2]).is_some());
+        assert!(m.get(ids[3]).is_some());
     }
 }

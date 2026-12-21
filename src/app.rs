@@ -21,7 +21,10 @@ use crate::ipc::{self, ActiveTabState, BrandInfo, ChromeEvent, IpcCommand, Short
 use crate::layout::{self, LayoutInput};
 use crate::reader::{self, ReaderArticle, ReaderPrefs};
 use crate::storage::{SessionTab, Storage};
-use crate::tabs::{CloseOutcome, InternalPage, NavTarget, SplitPane, TabId, TabManager, ZoomDirection};
+use crate::tabs::{
+    CloseManyOutcome, CloseOutcome, CloseTabsDirection, InternalPage, NavTarget, SplitPane, TabId,
+    TabManager, ZoomDirection,
+};
 use crate::themes::{self, ThemeDraft, ThemeStore};
 use crate::vault::{self, GeneratorOptions, Vault, VaultStatus};
 use zeroize::Zeroize;
@@ -1384,6 +1387,34 @@ impl App {
         }
     }
 
+    fn close_tabs_direction(&mut self, wid: WindowId, tab: TabId, direction: CloseTabsDirection) {
+        let outcome = {
+            let Some(w) = self.windows.get_mut(&wid) else { return };
+            let outcome = w.tabs.close_tabs_direction(tab, direction);
+            if let CloseManyOutcome::Closed { closed, .. } = &outcome {
+                for id in closed {
+                    w.views.remove(id);
+                    w.readers.remove(id);
+                    w.reader_pending.remove(id);
+                }
+            }
+            outcome
+        };
+        match outcome {
+            CloseManyOutcome::Closed { .. } => {
+                self.ensure_active_view(wid);
+                // Closing a split partner exits split view; reset chrome height immediately
+                // so the native webview cannot cover the toolbar or tab strip.
+                self.refresh_chrome_layout(wid);
+                self.sync_tabs(wid);
+            }
+            CloseManyOutcome::Unchanged => {}
+            CloseManyOutcome::NotFound => {
+                tracing::warn!(tab, "CloseTabsDirection for unknown tab");
+            }
+        }
+    }
+
     /// Makes sure the active tab has a webview if it is a web page (e.g. restored lazily).
     fn ensure_active_view(&mut self, wid: WindowId) {
         self.ensure_pane_view(wid, self.windows.get(&wid).and_then(|w| w.tabs.primary_id()));
@@ -1760,6 +1791,9 @@ impl App {
                 }
             }
             IpcCommand::CloseTab { id } => self.close_tab(target, wid, id),
+            IpcCommand::CloseTabsDirection { id, direction } => {
+                self.close_tabs_direction(wid, id, direction)
+            }
             IpcCommand::ReopenClosedTab => {
                 let reopened = self.windows.get_mut(&wid).and_then(|w| w.tabs.reopen_closed());
                 if reopened.is_some() {

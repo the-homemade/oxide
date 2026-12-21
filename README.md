@@ -141,7 +141,7 @@ The chrome webview is the only view with an IPC handler. It loads the UI through
 ## Manual test checklist
 
 - [ ] **Navigation:** `example.com` loads `https://example.com/`. `rust lang` searches with the selected engine. `localhost:3000` works. With HTTPS-only on, `http://example.com` becomes `https://`. The lock icon shows for HTTPS, and `oxide://settings` shows as internal.
-- [ ] **Tabs & private window:** open, close, reorder and switch tabs. Reopen a closed tab. A private window does not write history or session data.
+- [ ] **Tabs & private window:** open, close, reorder and switch tabs. Reopen a closed tab. Right-click a tab → Delete Multiple Tabs closes tabs to the left/right (or above/below in Vertical Tabs) while keeping the right-clicked tab. A private window does not write history or session data.
 - [ ] **Bookmarks & bar:** star a page and unstar it. The bookmark appears on the bookmarks bar. Toggle the bar in Settings. Delete a bookmark from the Bookmarks page.
 - [ ] **History & top sites:** visited pages show up in History. Search and clear history both work. New Tab tiles show the most visited sites and never list `oxide://` pages.
 - [ ] **Session restore:** with startup set to "continue", quit with several tabs open and relaunch. The same tabs come back. With "new tab", a fresh New Tab opens.
