@@ -218,7 +218,7 @@ impl Storage {
         Ok(Storage { conn })
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Raw connection access for advanced callers.
     pub fn connection(&self) -> &Connection {
         &self.conn
@@ -248,6 +248,7 @@ impl Storage {
         Ok(self.conn.last_insert_rowid())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get_bookmark(&self, id: i64) -> Result<Option<Bookmark>> {
         Ok(self
             .conn
@@ -284,6 +285,7 @@ impl Storage {
     }
 
     /// Bookmarks flagged for the bookmarks bar, ordered by position.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn list_bookmarks_bar(&self) -> Result<Vec<Bookmark>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {BOOKMARK_COLS} FROM bookmarks WHERE in_bar = 1 ORDER BY position ASC, id ASC"
@@ -293,6 +295,7 @@ impl Storage {
     }
 
     /// Case-insensitive search over bookmark titles and URLs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn search_bookmarks(&self, query: &str) -> Result<Vec<Bookmark>> {
         let pat = like_pattern(query.trim());
         let mut stmt = self.conn.prepare(&format!(
@@ -314,6 +317,7 @@ impl Storage {
     }
 
     /// Changes only the bookmarks-bar flag. Returns true if a row was changed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_bookmark_in_bar(&self, id: i64, in_bar: bool) -> Result<bool> {
         let n = self.conn.execute(
             "UPDATE bookmarks SET in_bar = ?1 WHERE id = ?2",
@@ -322,7 +326,7 @@ impl Storage {
         Ok(n > 0)
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Sets a bookmark's sort position.
     pub fn set_bookmark_position(&self, id: i64, position: i64) -> Result<bool> {
         let n = self.conn.execute(
@@ -384,6 +388,14 @@ impl Storage {
         )? > 0)
     }
 
+    /// Number of stored history entries.
+    pub fn history_count(&self) -> Result<u64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
     /// Most recently visited entries first.
     pub fn list_recent_history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
         let mut stmt = self.conn.prepare(&format!(
@@ -417,7 +429,7 @@ impl Storage {
             > 0)
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn delete_history_url(&self, url: &str) -> Result<bool> {
         Ok(self
             .conn
@@ -522,6 +534,7 @@ impl Storage {
     }
 
     /// Removes the saved session.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_session(&self) -> Result<()> {
         self.conn.execute("DELETE FROM session_tabs", [])?;
         Ok(())
@@ -587,6 +600,7 @@ mod tests {
         assert_eq!(found[0].title, "Example Domain");
         assert_eq!(s.search_history("RUST-LANG", 10).unwrap().len(), 1);
         assert_eq!(s.search_history("", 10).unwrap().len(), 2);
+        assert_eq!(s.history_count().unwrap(), 2);
         assert_eq!(s.search_history("%", 10).unwrap().len(), 0);
 
         assert!(s.delete_history_entry(found[0].id).unwrap());

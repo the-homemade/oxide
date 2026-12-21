@@ -22,15 +22,24 @@ Flat objects tagged with `"cmd"`. Rust uses `deny_unknown_fields`, so the UI nev
 | `ToggleBookmark` | – | star button, Ctrl+D |
 | `GetBookmarks` | – | Bookmarks page shown |
 | `DeleteBookmark` | `id` | delete on Bookmarks page / bar context menu |
+| `AddBookmark` | `url`, `title?`, `in_bar?` | Add bookmark on the Bookmarks page |
+| `UpdateBookmark` | `id`, `url`, `title?`, `in_bar?` | Edit bookmark |
 | `GetHistory` | – | History page shown, search cleared |
 | `SearchHistory` | `query` | History search box |
-| `ClearBrowsingData` | `history:true, cookies:false, cache:false` | Clear history |
+| `DeleteHistoryEntry` | `id` | Remove one history entry |
+| `ClearBrowsingData` | `history`, `cookies`, `cache` | Clear history / cookies / cache |
 | `GetSettings` | – | startup, Settings shown |
 | `UpdateSettings` | `settings` (partial Config: `accent_preset`, `show_bookmarks_bar`, `search_engine`, `startup_behavior`, `adblock_enabled`, `https_only`) | settings controls, Ctrl+Shift+B |
 | `ToggleAdblockMaster` | `enabled` | shield popover master switch |
 | `ToggleAdblockSite` | `host`, `enabled` | shield popover per-site switch |
 | `GetAdblockStats` | – | startup |
 | `GetDownloads` | – | Downloads page shown |
+| `OpenDownload` | `id` | Open a completed download |
+| `ShowDownloadInFolder` | `id` | Reveal a download in the file manager |
+| `CancelDownload` | `id` | Cancel an in-progress download |
+| `RemoveDownload` | `id` | Remove a finished download from the list |
+| `ClearDownloads` | – | Clear finished downloads from the list |
+| `RetryDownload` | `id` | Retry a failed or cancelled download |
 | `GetNewTabData` | – | New Tab shown |
 | `SaveShortcuts` | `shortcuts:[{title,url}]` | tile add / edit / remove / reorder (full list) |
 | `OpenInternalPage` | `page` (`newtab`/`settings`/`bookmarks`/`history`/`downloads`) | menu items, Ctrl+, / Ctrl+H / Ctrl+J / Ctrl+Shift+O |
@@ -48,8 +57,5 @@ Helpers: `window.__oxide.getState()`, `getChromeHeight()`, `isInternalPage()`, `
 ## UI features with no Rust command yet (local-only in native mode)
 
 - Tab groups: collapse/expand, rename, recolor, ungroup, close group, add tab to group. `TabsChanged` carries groups, but there is no command to change them.
-- Bookmark add/edit (only toggle + delete exist).
-- Delete a single history entry (only clear-all exists).
-- Download actions: open, show in folder, cancel, retry, clear list.
 - Shortcut tile colors are not persisted (`ShortcutTile` is `{title,url}`).
-- `FindResult` has no match counts, so the find counter stays `0/0` unless Rust adds `active`/`total`.
+- Tab groups still have no IPC commands.

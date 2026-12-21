@@ -73,6 +73,23 @@ pub enum IpcCommand {
     ToggleBookmark,
     GetBookmarks,
     DeleteBookmark { id: i64 },
+    /// Add a bookmark from the Bookmarks page.
+    AddBookmark {
+        url: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        in_bar: Option<bool>,
+    },
+    /// Edit an existing bookmark.
+    UpdateBookmark {
+        id: i64,
+        url: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        in_bar: Option<bool>,
+    },
     GetHistory {
         #[serde(default)]
         limit: Option<u32>,
@@ -82,6 +99,8 @@ pub enum IpcCommand {
     SearchHistory {
         query: String,
     },
+    /// Delete a single history entry.
+    DeleteHistoryEntry { id: i64 },
     ClearBrowsingData {
         #[serde(default)]
         history: bool,
@@ -106,6 +125,12 @@ pub enum IpcCommand {
     },
     GetAdblockStats,
     GetDownloads,
+    OpenDownload { id: u64 },
+    ShowDownloadInFolder { id: u64 },
+    CancelDownload { id: u64 },
+    RemoveDownload { id: u64 },
+    ClearDownloads,
+    RetryDownload { id: u64 },
     NewPrivateWindow,
     GetNewTabData,
     /// Replace the New Tab shortcut tiles.
@@ -228,12 +253,30 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
                 Ok(())
             }
         }
-        IpcCommand::DeleteBookmark { id } => {
+        IpcCommand::DeleteBookmark { id } | IpcCommand::DeleteHistoryEntry { id } => {
             if *id < 0 {
-                Err(IpcError::Validation("negative bookmark id".into()))
+                Err(IpcError::Validation("negative id".into()))
             } else {
                 Ok(())
             }
+        }
+        IpcCommand::AddBookmark { url, title, .. } | IpcCommand::UpdateBookmark { url, title, .. } => {
+            check_len("url", url, MAX_INPUT_LEN)?;
+            check_len("title", title, 512)?;
+            if url.trim().is_empty() {
+                return Err(IpcError::Validation("bookmark url is empty".into()));
+            }
+            if !crate::url::is_storable_user_url(url) {
+                return Err(IpcError::Validation(
+                    "bookmark url must be http(s), file, about, or oxide".into(),
+                ));
+            }
+            if let IpcCommand::UpdateBookmark { id, .. } = cmd {
+                if *id < 0 {
+                    return Err(IpcError::Validation("negative bookmark id".into()));
+                }
+            }
+            Ok(())
         }
         IpcCommand::ToggleAdblockSite { host: Some(h), .. } => {
             check_len("host", h, 255)?;
@@ -347,6 +390,9 @@ pub enum ChromeEvent {
     },
     Settings {
         settings: Value,
+        /// Total history entries so Settings can show a count before History is visited.
+        #[serde(default)]
+        history_count: u64,
     },
     Bookmarks {
         bookmarks: Value,
@@ -379,6 +425,10 @@ pub enum ChromeEvent {
     },
     FindResult {
         query: String,
+        #[serde(default)]
+        active: u32,
+        #[serde(default)]
+        total: u32,
     },
     Toast {
         message: String,
@@ -435,6 +485,30 @@ mod tests {
             (r#"{"cmd":"ToggleBookmark"}"#, IpcCommand::ToggleBookmark),
             (r#"{"cmd":"GetBookmarks"}"#, IpcCommand::GetBookmarks),
             (r#"{"cmd":"DeleteBookmark","id":7}"#, IpcCommand::DeleteBookmark { id: 7 }),
+            (
+                r#"{"cmd":"AddBookmark","url":"https://example.com/","title":"Example"}"#,
+                IpcCommand::AddBookmark {
+                    url: "https://example.com/".into(),
+                    title: "Example".into(),
+                    in_bar: None,
+                },
+            ),
+            (
+                r#"{"cmd":"UpdateBookmark","id":3,"url":"https://example.com/","title":"Ex"}"#,
+                IpcCommand::UpdateBookmark {
+                    id: 3,
+                    url: "https://example.com/".into(),
+                    title: "Ex".into(),
+                    in_bar: None,
+                },
+            ),
+            (r#"{"cmd":"DeleteHistoryEntry","id":9}"#, IpcCommand::DeleteHistoryEntry { id: 9 }),
+            (r#"{"cmd":"OpenDownload","id":1}"#, IpcCommand::OpenDownload { id: 1 }),
+            (r#"{"cmd":"ShowDownloadInFolder","id":1}"#, IpcCommand::ShowDownloadInFolder { id: 1 }),
+            (r#"{"cmd":"CancelDownload","id":1}"#, IpcCommand::CancelDownload { id: 1 }),
+            (r#"{"cmd":"RemoveDownload","id":1}"#, IpcCommand::RemoveDownload { id: 1 }),
+            (r#"{"cmd":"ClearDownloads"}"#, IpcCommand::ClearDownloads),
+            (r#"{"cmd":"RetryDownload","id":2}"#, IpcCommand::RetryDownload { id: 2 }),
             (
                 r#"{"cmd":"GetHistory"}"#,
                 IpcCommand::GetHistory { limit: None, offset: None },

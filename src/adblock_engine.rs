@@ -175,6 +175,8 @@ pub struct AdblockEngine {
     dir: Option<PathBuf>,
     source: ListSource,
     stats: Stats,
+    /// When false, `stats.json` is not written (private-only startup, list updater).
+    persist_stats: bool,
 }
 
 fn today_local() -> String {
@@ -205,7 +207,7 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 }
 
 impl AdblockEngine {
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Creates an engine backed by the default cache directory, loading cached lists
     /// if present, otherwise the built-in baseline. `allowlist` comes from settings.
     pub fn new(enabled: bool, allowlist: &[String]) -> AdblockEngine {
@@ -218,6 +220,26 @@ impl AdblockEngine {
         enabled: bool,
         allowlist: &[String],
     ) -> AdblockEngine {
+        Self::with_cache_dir_mode(dir, enabled, allowlist, true)
+    }
+
+    /// Loads cached lists from `dir` without writing `stats.json` or creating the cache
+    /// directory. Used for `--private` startup and the background list updater.
+    pub fn with_cache_dir_readonly(
+        dir: Option<PathBuf>,
+        enabled: bool,
+        allowlist: &[String],
+    ) -> AdblockEngine {
+        Self::with_cache_dir_mode(dir, enabled, allowlist, false)
+    }
+
+    fn with_cache_dir_mode(
+        dir: Option<PathBuf>,
+        enabled: bool,
+        allowlist: &[String],
+        persist_stats: bool,
+    ) -> AdblockEngine {
+        let persist_stats = persist_stats && dir.is_some();
         let mut lists = Vec::new();
         if let Some(d) = &dir {
             for name in [EASYLIST_FILE, EASYPRIVACY_FILE] {
@@ -233,11 +255,14 @@ impl AdblockEngine {
         } else {
             ListSource::Downloaded
         };
-        let stats = dir
-            .as_ref()
-            .and_then(|d| fs::read_to_string(d.join(STATS_FILE)).ok())
-            .and_then(|t| serde_json::from_str::<Stats>(&t).ok())
-            .unwrap_or_default();
+        let stats = if persist_stats {
+            dir.as_ref()
+                .and_then(|d| fs::read_to_string(d.join(STATS_FILE)).ok())
+                .and_then(|t| serde_json::from_str::<Stats>(&t).ok())
+                .unwrap_or_default()
+        } else {
+            Stats::default()
+        };
         let mut e = AdblockEngine {
             engine: build_engine(&lists),
             enabled,
@@ -245,13 +270,37 @@ impl AdblockEngine {
             dir,
             source,
             stats,
+            persist_stats,
         };
         e.set_allowlist(allowlist);
-        e.roll_day();
+        if persist_stats {
+            e.roll_day();
+        }
         e
     }
 
+    /// Enables writing stats/cache. Used when a normal window opens after `--private`.
+    pub fn enable_persistence(&mut self) {
+        if self.dir.is_some() {
+            self.persist_stats = true;
+            if let Some(d) = &self.dir {
+                if let Ok(text) = fs::read_to_string(d.join(STATS_FILE)) {
+                    if let Ok(stats) = serde_json::from_str::<Stats>(&text) {
+                        self.stats = stats;
+                    }
+                }
+            }
+            self.roll_day();
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn persistence_enabled(&self) -> bool {
+        self.persist_stats
+    }
+
     /// Engine with only the given filter list text (plus the built-in baseline), no disk I/O.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_rules(rules: &str, enabled: bool) -> AdblockEngine {
         AdblockEngine {
             engine: build_engine(&[rules.to_string()]),
@@ -260,6 +309,7 @@ impl AdblockEngine {
             dir: None,
             source: ListSource::Downloaded,
             stats: Stats::default(),
+            persist_stats: false,
         }
     }
 
@@ -273,13 +323,14 @@ impl AdblockEngine {
         };
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn list_source(&self) -> ListSource {
         self.source
     }
 
     // ------------------------------------------------------------ settings
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -288,7 +339,7 @@ impl AdblockEngine {
         self.enabled = enabled;
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn allowlist(&self) -> &[String] {
         &self.allowlist
     }
@@ -307,6 +358,7 @@ impl AdblockEngine {
     }
 
     /// Adds a site to the allowlist. Returns true if newly added.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn allow_site(&mut self, site: &str) -> bool {
         match normalize_site(site) {
             Some(n) if !self.allowlist.contains(&n) => {
@@ -318,6 +370,7 @@ impl AdblockEngine {
     }
 
     /// Removes a site from the allowlist. Returns true if it was present.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn disallow_site(&mut self, site: &str) -> bool {
         let Some(n) = normalize_site(site) else {
             return false;
@@ -444,6 +497,9 @@ impl AdblockEngine {
     }
 
     fn save_stats(&self) {
+        if !self.persist_stats {
+            return;
+        }
         if let Some(d) = &self.dir {
             if fs::create_dir_all(d).is_ok() {
                 if let Ok(json) = serde_json::to_string(&self.stats) {
@@ -460,6 +516,7 @@ impl AdblockEngine {
     }
 
     /// Resets today's blocked counter.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reset_daily_blocked_count(&mut self) {
         self.stats.day = today_local();
         self.stats.blocked = 0;
@@ -486,7 +543,7 @@ impl AdblockEngine {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Unix seconds of the last successful list download, if any.
     pub fn last_updated(&self) -> Option<i64> {
         self.meta().last_updated
@@ -675,5 +732,19 @@ mod tests {
 
         let builtin = AdblockEngine::with_cache_dir(None, true, &[]);
         assert_eq!(builtin.list_source(), ListSource::Builtin);
+    }
+
+    #[test]
+    fn readonly_engine_does_not_write_stats() {
+        let dir = std::env::temp_dir().join(format!("oxide-adblock-ro-{}", uuid::Uuid::new_v4()));
+        write_cache(&dir, "! [Adblock Plus 2.0]\n||cached-ads.test^\n", "").unwrap();
+        let stats_path = dir.join(STATS_FILE);
+        assert!(!stats_path.exists());
+        let mut e = AdblockEngine::with_cache_dir_readonly(Some(dir.clone()), true, &[]);
+        assert!(!e.persistence_enabled());
+        assert!(e.should_block("https://cached-ads.test/a", PAGE, "script"));
+        assert_eq!(e.daily_blocked_count(), 1);
+        assert!(!stats_path.exists(), "readonly engine must not write stats.json");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

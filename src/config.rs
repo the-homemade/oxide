@@ -165,6 +165,7 @@ impl SearchEngine {
     }
 
     /// Search URL template with a `{query}` placeholder.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn search_url_template(self) -> String {
         format!("{}{{query}}", self.search_url_prefix())
     }
@@ -399,12 +400,30 @@ impl Config {
     }
 
     /// Removes a site from the ad-block allowlist. Returns true if it was present.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn allowlist_remove(&mut self, site: &str) -> bool {
         let Some(n) = normalize_site(site) else {
             return false;
         };
         let before = self.adblock_allowlist.len();
         self.adblock_allowlist.retain(|s| *s != n);
+        before != self.adblock_allowlist.len()
+    }
+
+    /// Re-enables blocking for `site` by removing the matching allowlist entry and any
+    /// parent-domain entry that currently covers it (e.g. `example.com` when toggling
+    /// `sub.example.com`). Returns true if the allowlist changed.
+    pub fn allowlist_remove_covering(&mut self, site: &str) -> bool {
+        let Some(host) = normalize_site(site) else {
+            return false;
+        };
+        let before = self.adblock_allowlist.len();
+        self.adblock_allowlist.retain(|entry| {
+            let Some(n) = normalize_site(entry) else {
+                return false;
+            };
+            n != host && !host_matches_site(&host, &n)
+        });
         before != self.adblock_allowlist.len()
     }
 
@@ -535,6 +554,17 @@ mod tests {
         assert!(!c.is_allowlisted("notexample.com"));
         assert!(c.allowlist_remove("EXAMPLE.com"));
         assert!(!c.is_allowlisted("example.com"));
+    }
+
+    #[test]
+    fn allowlist_remove_covering_clears_parent_domain() {
+        let mut c = Config::default();
+        assert!(c.allowlist_add("example.com"));
+        assert!(c.is_allowlisted("sub.example.com"));
+        assert!(c.allowlist_remove_covering("sub.example.com"));
+        assert!(!c.is_allowlisted("sub.example.com"));
+        assert!(!c.is_allowlisted("example.com"));
+        assert!(!c.allowlist_remove_covering("sub.example.com"));
     }
 
     #[test]
