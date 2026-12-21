@@ -18,7 +18,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tabs::{InternalPage, Tab, TabGroup, TabId, ZoomDirection};
+use crate::reader::{ReaderArticle, ReaderPrefs};
+use crate::tabs::{InternalPage, SplitPane, Tab, TabGroup, TabId, ZoomDirection};
 
 /// Largest IPC message accepted from the chrome UI (256 KiB).
 pub const MAX_IPC_BYTES: usize = 256 * 1024;
@@ -150,6 +151,35 @@ pub enum IpcCommand {
     SetChromeLayout {
         /// Height of tab strip + toolbar (+ bookmarks bar) in CSS pixels.
         top_height: f64,
+        /// Left sidebar width when vertical tabs are on (0 in horizontal layout).
+        #[serde(default)]
+        sidebar_width: Option<f64>,
+    },
+    ToggleTabLayout,
+    SetTabLayout {
+        layout: String,
+    },
+    ToggleVerticalSidebar,
+    ToggleSplitView,
+    SwapSplitPanes,
+    CloseSplitView,
+    SetSplitRatio {
+        ratio: f64,
+    },
+    FocusSplitPane {
+        pane: SplitPane,
+    },
+    ToggleReaderView,
+    ExitReaderView,
+    SetReaderPrefs {
+        #[serde(default)]
+        font: Option<String>,
+        #[serde(default)]
+        font_size: Option<u8>,
+        #[serde(default)]
+        width: Option<String>,
+        #[serde(default)]
+        delta: Option<i8>,
     },
     /// Sent by the chrome once its scripts are ready; Rust replies with \`Init\` and state.
     UiReady,
@@ -307,9 +337,43 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
             }
             Ok(())
         }
-        IpcCommand::SetChromeLayout { top_height } => {
+        IpcCommand::SetChromeLayout { top_height, sidebar_width } => {
             if !top_height.is_finite() || *top_height < 0.0 || *top_height > 2000.0 {
                 Err(IpcError::Validation("invalid top_height".into()))
+            } else if sidebar_width
+                .map(|w| !w.is_finite() || w < 0.0 || w > 800.0)
+                .unwrap_or(false)
+            {
+                Err(IpcError::Validation("invalid sidebar_width".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::SetTabLayout { layout } => {
+            if crate::config::TabLayout::parse(layout).is_none() {
+                Err(IpcError::Validation("unknown tab layout".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::SetSplitRatio { ratio } => {
+            if !ratio.is_finite() {
+                Err(IpcError::Validation("invalid split ratio".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::SetReaderPrefs { font, width, font_size, .. } => {
+            if font.as_deref().map(|f| crate::reader::ReaderFont::parse(f).is_none()).unwrap_or(false) {
+                Err(IpcError::Validation("unknown reader font".into()))
+            } else if width
+                .as_deref()
+                .map(|w| crate::reader::ReaderWidth::parse(w).is_none())
+                .unwrap_or(false)
+            {
+                Err(IpcError::Validation("unknown reader width".into()))
+            } else if font_size.map(|s| !(14..=28).contains(&s)).unwrap_or(false) {
+                Err(IpcError::Validation("reader font size out of range".into()))
             } else {
                 Ok(())
             }
@@ -369,6 +433,8 @@ pub struct ActiveTabState {
     pub bookmarked: bool,
     pub internal: Option<InternalPage>,
     pub blocked_count: u32,
+    pub reader_available: bool,
+    pub reader_active: bool,
 }
 
 /// Events sent from Rust to the browser chrome.
@@ -384,6 +450,22 @@ pub enum ChromeEvent {
         tabs: Vec<Tab>,
         groups: Vec<TabGroup>,
         active: Option<TabId>,
+        #[serde(default)]
+        split_primary: Option<TabId>,
+        #[serde(default)]
+        split_secondary: Option<TabId>,
+        #[serde(default)]
+        split_ratio: f64,
+        #[serde(default)]
+        active_pane: SplitPane,
+        #[serde(default)]
+        split: bool,
+    },
+    ReaderChanged {
+        tab: TabId,
+        active: bool,
+        article: Option<ReaderArticle>,
+        prefs: ReaderPrefs,
     },
     ActiveTabChanged {
         state: ActiveTabState,
@@ -538,6 +620,25 @@ mod tests {
                 r#"{"cmd":"OpenInternalPage","page":"settings"}"#,
                 IpcCommand::OpenInternalPage { page: InternalPage::Settings },
             ),
+            (r#"{"cmd":"ToggleTabLayout"}"#, IpcCommand::ToggleTabLayout),
+            (
+                r#"{"cmd":"SetTabLayout","layout":"vertical"}"#,
+                IpcCommand::SetTabLayout { layout: "vertical".into() },
+            ),
+            (r#"{"cmd":"ToggleVerticalSidebar"}"#, IpcCommand::ToggleVerticalSidebar),
+            (r#"{"cmd":"ToggleSplitView"}"#, IpcCommand::ToggleSplitView),
+            (r#"{"cmd":"SwapSplitPanes"}"#, IpcCommand::SwapSplitPanes),
+            (r#"{"cmd":"CloseSplitView"}"#, IpcCommand::CloseSplitView),
+            (
+                r#"{"cmd":"SetSplitRatio","ratio":0.4}"#,
+                IpcCommand::SetSplitRatio { ratio: 0.4 },
+            ),
+            (
+                r#"{"cmd":"FocusSplitPane","pane":"secondary"}"#,
+                IpcCommand::FocusSplitPane { pane: SplitPane::Secondary },
+            ),
+            (r#"{"cmd":"ToggleReaderView"}"#, IpcCommand::ToggleReaderView),
+            (r#"{"cmd":"ExitReaderView"}"#, IpcCommand::ExitReaderView),
         ];
         for (raw, expected) in samples {
             assert_eq!(parse_ipc(raw), Ok(expected), "failed on {raw}");
@@ -557,6 +658,14 @@ mod tests {
         assert!(matches!(
             parse_ipc(r#"{"cmd":"SaveShortcuts","shortcuts":[{"title":"X","url":"data:text/html,hi"}]}"#),
             Err(IpcError::Validation(_))
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"SetChromeLayout","top_height":92,"sidebar_width":232}"#),
+            Ok(IpcCommand::SetChromeLayout { top_height: 92.0, sidebar_width: Some(232.0) })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"SetReaderPrefs","font":"sans","delta":1}"#),
+            Ok(IpcCommand::SetReaderPrefs { .. })
         ));
     }
 
@@ -588,6 +697,11 @@ mod tests {
             r#"{"cmd":"UpdateSettings","settings":[1,2]}"#,
             r#"{"cmd":"DeleteBookmark","id":-3}"#,
             r#"{"cmd":"ToggleAdblockSite","host":"http://x/"}"#,
+            r#"{"cmd":"SetTabLayout","layout":"diagonal"}"#,
+            r#"{"cmd":"SetSplitRatio","ratio":null}"#,
+            r#"{"cmd":"FocusSplitPane","pane":"middle"}"#,
+            r#"{"cmd":"SetReaderPrefs","font":"comic"}"#,
+            r#"{"cmd":"SetReaderPrefs","font_size":9}"#,
         ] {
             assert!(parse_ipc(raw).is_err(), "should reject {raw:?}");
             assert!(parse_ipc_or_warn(raw).is_none());

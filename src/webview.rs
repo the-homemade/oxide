@@ -29,15 +29,18 @@ use wry::http::{header, Request, Response, StatusCode};
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
 use crate::brand::{BRAND_NAME, SCHEME};
+use crate::layout::{self, LayoutInput, LayoutRect};
 
 /// Height of the tab strip in CSS px.
-pub const TAB_STRIP_HEIGHT: f64 = 44.0;
+pub const TAB_STRIP_HEIGHT: f64 = layout::TAB_STRIP_HEIGHT;
 /// Height of the toolbar in CSS px.
-pub const TOOLBAR_HEIGHT: f64 = 48.0;
+pub const TOOLBAR_HEIGHT: f64 = layout::TOOLBAR_HEIGHT;
 /// Height of the bookmarks bar in CSS px.
-pub const BOOKMARKS_BAR_HEIGHT: f64 = 32.0;
+#[allow(dead_code)]
+pub const BOOKMARKS_BAR_HEIGHT: f64 = layout::BOOKMARKS_BAR_HEIGHT;
 /// Height of the find-in-page bar in CSS px.
-pub const FIND_BAR_HEIGHT: f64 = 42.0;
+#[allow(dead_code)]
+pub const FIND_BAR_HEIGHT: f64 = layout::FIND_BAR_HEIGHT;
 /// Default chrome height without the bookmarks bar.
 pub const DEFAULT_CHROME_HEIGHT: f64 = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT;
 
@@ -323,6 +326,9 @@ pub enum Shortcut {
     Settings,
     NewWindow,
     NewPrivateWindow,
+    ToggleTabLayout,
+    ToggleSplitView,
+    ToggleReaderView,
 }
 
 /// Matches a key press given modifier state and a key name.
@@ -330,6 +336,9 @@ pub enum Shortcut {
 /// \`key\` is the lowercase key name: "t", "1", "tab", "f5", "arrowleft", "+", "=", "-", "0".
 pub fn match_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<Shortcut> {
     let key = key.to_lowercase();
+    if ctrl && alt && !shift && key == "r" {
+        return Some(Shortcut::ToggleReaderView);
+    }
     if alt && !ctrl {
         return match key.as_str() {
             "arrowleft" | "left" => Some(Shortcut::Back),
@@ -360,6 +369,8 @@ pub fn match_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<S
         "j" => Shortcut::Downloads,
         "o" if shift => Shortcut::Bookmarks,
         "b" if shift => Shortcut::ToggleBookmarksBar,
+        "v" if shift => Shortcut::ToggleTabLayout,
+        "s" if shift => Shortcut::ToggleSplitView,
         "," | "comma" => Shortcut::Settings,
         "n" if shift => Shortcut::NewPrivateWindow,
         "n" => Shortcut::NewWindow,
@@ -426,6 +437,10 @@ pub enum HostEvent {
     CosmeticCss { window: WindowId, tab: u64, css: String },
     /// Find-in-page match counts from the tab webview.
     FindResult { window: WindowId, query: String, active: u32, total: u32 },
+    /// A tab webview received keyboard/mouse focus (used by split view).
+    TabFocused { window: WindowId, tab: u64 },
+    /// Reader extraction JSON from a tab webview.
+    ReaderExtracted { window: WindowId, tab: u64, payload: String },
 }
 
 pub type EventSink = dyn Fn(HostEvent) + Send + Sync + 'static;
@@ -641,6 +656,7 @@ impl WindowHost {
             .with_bounds(self.content_rect(DEFAULT_CHROME_HEIGHT));
         let view = self.attach(builder)?;
         platform::attach_shortcuts(&view, window_id);
+        platform::attach_tab_focus(&view, window_id, tab, sink.clone());
         platform::install_request_blocking(&view, tab, window_id, sink, hooks);
         Ok(view)
     }
@@ -654,10 +670,21 @@ impl WindowHost {
     }
 
     pub fn content_rect(&self, top: f64) -> Rect {
+        self.content_rect_inset(top, 0.0)
+    }
+
+    pub fn content_rect_inset(&self, top: f64, left: f64) -> Rect {
         let (w, h) = self.logical_inner_size();
         Rect {
-            position: LogicalPosition::new(0.0, top).into(),
-            size: LogicalSize::new(w.max(1.0), (h - top).max(1.0)).into(),
+            position: LogicalPosition::new(left.max(0.0), top).into(),
+            size: LogicalSize::new((w - left).max(1.0), (h - top).max(1.0)).into(),
+        }
+    }
+
+    fn rect_from_layout(r: LayoutRect) -> Rect {
+        Rect {
+            position: LogicalPosition::new(r.x, r.y).into(),
+            size: LogicalSize::new(r.width.max(1.0), r.height.max(1.0)).into(),
         }
     }
 
@@ -666,6 +693,7 @@ impl WindowHost {
     /// * \`show_content\`: the active tab shows a web page (otherwise the chrome shows a
     ///   built-in page and fills the window).
     /// * \`overlay\`: the chrome has a popover/menu open and must be drawn over the page.
+    #[allow(dead_code)]
     pub fn layout(
         &self,
         chrome: &WebView,
@@ -675,24 +703,90 @@ impl WindowHost {
         show_content: bool,
         overlay: bool,
     ) {
-        let (w, _) = self.logical_inner_size();
-        let content_visible = show_content && !overlay;
-        let chrome_rect = if content_visible {
-            Rect {
-                position: LogicalPosition::new(0.0, 0.0).into(),
-                size: LogicalSize::new(w.max(1.0), chrome_height.max(1.0)).into(),
+        let (w, h) = self.logical_inner_size();
+        self.layout_ex(
+            chrome,
+            tabs,
+            LayoutInput {
+                window_width: w,
+                window_height: h,
+                show_content,
+                overlay,
+                bookmarks_bar: false,
+                find_open: false,
+                ..LayoutInput::default()
+            },
+            chrome_height,
+            active,
+            None,
+            false,
+        );
+    }
+
+    /// Full layout including vertical sidebar and split panes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_ex(
+        &self,
+        chrome: &WebView,
+        tabs: &[(u64, &WebView)],
+        mut input: LayoutInput,
+        chrome_height: f64,
+        primary: Option<u64>,
+        secondary: Option<u64>,
+        reader_active: bool,
+    ) {
+        let (w, h) = self.logical_inner_size();
+        input.window_width = w;
+        input.window_height = h;
+        input.reader_bar = reader_active;
+        if chrome_height > 0.0 {
+            // Honour the chrome-reported top height, but keep computed pane x/width.
+        }
+        let mut computed = layout::compute_layout(input);
+        if chrome_height > 0.0 && (chrome_height - computed.top_height).abs() > 0.5 {
+            computed.top_height = chrome_height;
+            computed.content.y = chrome_height;
+            computed.content.height = (h - chrome_height).max(1.0);
+            computed.primary.y = chrome_height;
+            computed.primary.height = computed.content.height;
+            if let Some(sec) = computed.secondary.as_mut() {
+                sec.y = chrome_height;
+                sec.height = computed.content.height;
             }
+            if let Some(div) = computed.divider.as_mut() {
+                div.y = chrome_height;
+                div.height = computed.content.height;
+            }
+            if !computed.chrome_full_window {
+                computed.chrome.height = chrome_height.max(1.0);
+            }
+        }
+        let content_visible = input.show_content && !input.overlay && !reader_active;
+        let chrome_rect = if content_visible && !computed.chrome_full_window {
+            Self::rect_from_layout(computed.chrome)
         } else {
             self.full_rect()
         };
         if let Err(e) = chrome.set_bounds(chrome_rect) {
             tracing::debug!(error = %e, "chrome set_bounds failed");
         }
-        let content = self.content_rect(chrome_height);
         for (id, view) in tabs {
-            let visible = content_visible && Some(*id) == active;
-            let _ = view.set_bounds(content);
-            let _ = view.set_visible(visible);
+            let is_primary = content_visible && Some(*id) == primary;
+            let is_secondary = content_visible && Some(*id) == secondary;
+            if is_primary {
+                let _ = view.set_bounds(Self::rect_from_layout(computed.primary));
+                let _ = view.set_visible(true);
+            } else if is_secondary {
+                if let Some(sec) = computed.secondary {
+                    let _ = view.set_bounds(Self::rect_from_layout(sec));
+                    let _ = view.set_visible(true);
+                } else {
+                    let _ = view.set_visible(false);
+                }
+            } else {
+                let _ = view.set_bounds(Self::rect_from_layout(computed.primary));
+                let _ = view.set_visible(false);
+            }
         }
     }
 }
@@ -922,6 +1016,19 @@ mod platform {
         });
     }
 
+    pub fn attach_tab_focus(view: &WebView, window: WindowId, tab: u64, sink: Arc<EventSink>) {
+        let widget = view.webview();
+        let focus_sink = sink.clone();
+        widget.connect_focus_in_event(move |_, _| {
+            focus_sink(HostEvent::TabFocused { window, tab });
+            gtk::glib::Propagation::Proceed
+        });
+        widget.connect_button_press_event(move |_, _| {
+            sink(HostEvent::TabFocused { window, tab });
+            gtk::glib::Propagation::Proceed
+        });
+    }
+
     pub fn install_request_blocking(
         _view: &WebView,
         _tab: u64,
@@ -956,6 +1063,20 @@ mod platform {
 
     pub fn attach_shortcuts(view: &WebView, window: WindowId) {
         attach_accel(view, window, false);
+    }
+
+    pub fn attach_tab_focus(view: &WebView, window: WindowId, tab: u64, sink: Arc<EventSink>) {
+        use webview2_com::FocusChangedEventHandler;
+        let controller = view.controller();
+        let handler = FocusChangedEventHandler::create(Box::new(move |_c, _args| {
+            sink(HostEvent::TabFocused { window, tab });
+            Ok(())
+        }));
+        let mut token = 0i64;
+        // SAFETY: COM event registration on the UI thread.
+        if let Err(e) = unsafe { controller.add_GotFocus(&handler, &mut token) } {
+            tracing::debug!(error = %e, "could not install tab focus handler");
+        }
     }
 
     fn attach_accel(view: &WebView, window: WindowId, chrome: bool) {
@@ -1104,6 +1225,8 @@ mod platform {
         tracing::debug!("keyboard shortcuts inside webviews are not wired on this OS");
     }
 
+    pub fn attach_tab_focus(_view: &WebView, _window: WindowId, _tab: u64, _sink: Arc<EventSink>) {}
+
     pub fn install_request_blocking(
         _view: &WebView,
         _tab: u64,
@@ -1225,6 +1348,10 @@ mod tests {
         assert_eq!(match_shortcut(false, false, true, "ArrowRight"), Some(Shortcut::Forward));
         assert_eq!(match_shortcut(false, false, false, "F5"), Some(Shortcut::Reload));
         assert_eq!(match_shortcut(false, false, false, "t"), None);
+        assert_eq!(match_shortcut(true, true, false, "v"), Some(Shortcut::ToggleTabLayout));
+        assert_eq!(match_shortcut(true, true, false, "s"), Some(Shortcut::ToggleSplitView));
+        assert_eq!(match_shortcut(true, false, true, "r"), Some(Shortcut::ToggleReaderView));
+        assert_eq!(match_shortcut(true, false, false, "r"), Some(Shortcut::Reload));
     }
 
     #[test]

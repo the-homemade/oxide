@@ -97,6 +97,9 @@
     ["Next / previous tab", ["Ctrl", "Tab"]],
     ["Back / forward", ["Alt", "←  /  →"]],
     ["Stop loading / close popup", ["Esc"]],
+    ["Toggle vertical tabs", ["Ctrl", "Shift", "V"]],
+    ["Toggle split view", ["Ctrl", "Shift", "S"]],
+    ["Reader view", ["Ctrl", "Alt", "R"]],
   ];
 
   function internalPageOf(url) {
@@ -216,6 +219,8 @@
     adblockEnabled: (v) => ["adblock_enabled", !!v],
     httpsOnly: (v) => ["https_only", !!v],
     defaultZoom: (v) => ["default_zoom", v],
+    tabLayout: (v) => ["tab_layout", v],
+    verticalSidebarCollapsed: (v) => ["vertical_sidebar_collapsed", !!v],
   };
 
   function saveShortcutsNative() {
@@ -233,7 +238,7 @@
     p = p || {};
     switch (type) {
       case "chrome.ready": return sendCmd("UiReady");
-      case "chrome.layout": return sendCmd("SetChromeLayout", { top_height: p.height });
+      case "chrome.layout": return sendCmd("SetChromeLayout", { top_height: p.height, sidebar_width: p.sidebarWidth || 0 });
       case "chrome.overlay": return sendCmd("SetChromeOverlay", { open: !!p.open });
       case "tab.new": return p.url ? sendCmd("NewTab", { url: p.url }) : sendCmd("NewTab");
       case "tab.close": return p.id != null ? sendCmd("CloseTab", { id: p.id }) : sendCmd("CloseTab");
@@ -282,6 +287,17 @@
       case "find.previous": return sendCmd("FindInPage", { query: ui.findQuery || "", forward: false, close: false });
       case "find.close": return sendCmd("FindInPage", { query: "", forward: true, close: true });
       case "find.open": return sendCmd("FindInPage", { query: ui.findQuery || "", forward: true, close: false });
+      case "layout.toggle": return sendCmd("ToggleTabLayout");
+      case "layout.set": return sendCmd("SetTabLayout", { layout: p.layout });
+      case "sidebar.toggle": return sendCmd("ToggleVerticalSidebar");
+      case "split.toggle": return sendCmd("ToggleSplitView");
+      case "split.swap": return sendCmd("SwapSplitPanes");
+      case "split.close": return sendCmd("CloseSplitView");
+      case "split.ratio": return sendCmd("SetSplitRatio", { ratio: Number(p.ratio) });
+      case "split.focus": return sendCmd("FocusSplitPane", { pane: p.pane });
+      case "reader.toggle": return sendCmd("ToggleReaderView");
+      case "reader.exit": return sendCmd("ExitReaderView");
+      case "reader.prefs": return sendCmd("SetReaderPrefs", p);
       case "open": {
         const page = internalPageOf(p.url);
         if (p.target === "new") return sendCmd("NewTab", { url: p.url });
@@ -310,6 +326,8 @@
     blockTrackers: true,
     httpsOnly: false,
     clearOnExit: false,
+    tabLayout: "horizontal",
+    verticalSidebarCollapsed: false,
   };
 
   const state = {
@@ -323,6 +341,12 @@
     settings: clone(DEFAULT_SETTINGS),
     adblock: { enabled: true, blockedToday: 0, sites: {}, requestBlockingSupported: true },
     historyCount: 0,
+    split: false,
+    splitPrimary: null,
+    splitSecondary: null,
+    splitRatio: 0.5,
+    activePane: "primary",
+    reader: { active: false, article: null, prefs: { font: "sans", font_size: 18, width: "medium" } },
   };
 
   const ui = {
@@ -417,6 +441,10 @@
     if (c.httpsOnly != null) o.httpsOnly = !!c.httpsOnly;
     if (c.default_zoom != null) o.defaultZoom = Number(c.default_zoom);
     if (Array.isArray(c.adblock_allowlist)) o.adblockAllowlist = c.adblock_allowlist.slice();
+    if (c.tab_layout != null) o.tabLayout = String(c.tab_layout).toLowerCase();
+    if (c.tabLayout != null) o.tabLayout = String(c.tabLayout).toLowerCase();
+    if (c.vertical_sidebar_collapsed != null) o.verticalSidebarCollapsed = !!c.vertical_sidebar_collapsed;
+    if (c.verticalSidebarCollapsed != null) o.verticalSidebarCollapsed = !!c.verticalSidebarCollapsed;
     return o;
   }
   function titleForUrl(url) {
@@ -559,12 +587,19 @@
         state.private = !!ev.private;
         const badge = $("#private-badge");
         if (badge) badge.hidden = !ev.private;
+        const badgeV = $("#private-badge-vertical");
+        if (badgeV) badgeV.hidden = !ev.private;
         break;
       }
       case "TabsChanged": {
         if (Array.isArray(ev.tabs)) state.tabs = ev.tabs.map(normalizeTab);
         if (Array.isArray(ev.groups)) state.groups = ev.groups.map((g) => Object.assign({ name: "", color: GROUP_COLORS[0], collapsed: false }, g));
         if (ev.active !== undefined && ev.active !== null) state.activeTabId = ev.active;
+        state.split = !!ev.split;
+        state.splitPrimary = ev.split_primary ?? null;
+        state.splitSecondary = ev.split_secondary ?? null;
+        state.splitRatio = Number(ev.split_ratio) || 0.5;
+        state.activePane = ev.active_pane || "primary";
         ensureActive();
         ui.addressEditing = false;
         break;
@@ -585,6 +620,8 @@
           else if (a.secure !== undefined) t.security = a.secure ? "secure" : (/^http:/i.test(t.url) ? "insecure" : t.security);
           if (a.blocked_count !== undefined) t.blockedCount = Number(a.blocked_count) || 0;
           if (a.bookmarked !== undefined) t.bookmarked = !!a.bookmarked;
+          if (a.reader_available !== undefined) t.readerAvailable = !!a.reader_available;
+          if (a.reader_active !== undefined) t.readerActive = !!a.reader_active;
           if (!t.title) t.title = titleForUrl(t.url);
         }
         ui.addressEditing = false;
@@ -621,6 +658,15 @@
         break;
       case "Shortcut": handleShortcutAction(String(ev.action || "")); return;
       case "FindResult": applyFindResults(ev); return;
+      case "ReaderChanged":
+        if (String(ev.tab) === String(state.activeTabId) || ev.tab == null) {
+          state.reader = {
+            active: !!ev.active,
+            article: ev.article || null,
+            prefs: Object.assign({ font: "sans", font_size: 18, width: "medium" }, ev.prefs || {}),
+          };
+        }
+        break;
       case "Toast": toast(ev.message || ""); return;
       case "Error": toast(ev.message || "Something went wrong"); return;
       default: console.warn("[oxide] unknown event", name); return;
@@ -704,17 +750,32 @@
     if (state.settings.showBookmarksBarOnNewTab && t && internalPageOf(t.url) === "newtab") return true;
     return true;
   }
+  function verticalTabs() { return String(state.settings.tabLayout || "horizontal") === "vertical"; }
+  function sidebarWidth() {
+    if (!verticalTabs()) return 0;
+    return state.settings.verticalSidebarCollapsed ? 52 : 232;
+  }
   function chromeHeight() {
-    return 44 + 48 + (bookmarksBarVisible() ? 32 : 0) + (ui.findOpen ? 42 : 0);
+    const strip = verticalTabs() ? 0 : 44;
+    const split = state.split ? 30 : 0;
+    const reader = state.reader && state.reader.active ? 40 : 0;
+    return strip + 48 + (bookmarksBarVisible() ? 32 : 0) + (ui.findOpen ? 42 : 0) + split + reader;
   }
   function updateLayout(force) {
     const h = chromeHeight();
+    const sw = sidebarWidth();
     document.documentElement.style.setProperty("--chrome-h", h + "px");
+    document.documentElement.style.setProperty("--sidebar-w", sw + "px");
+    document.documentElement.classList.toggle("vertical-tabs", verticalTabs());
+    document.documentElement.classList.toggle("sidebar-collapsed", verticalTabs() && !!state.settings.verticalSidebarCollapsed);
+    const side = $("#vtab-sidebar");
+    if (side) side.hidden = !verticalTabs();
     const t = activeTab();
     const internal = !t || isInternal(t.url);
-    if (force || h !== ui.lastChromeHeight || internal !== ui.lastInternal) {
-      ui.lastChromeHeight = h; ui.lastInternal = internal;
-      sendIpc("chrome.layout", { height: h, tabStripHeight: 44, toolbarHeight: 48, bookmarksBarHeight: bookmarksBarVisible() ? 32 : 0, bookmarksBarVisible: bookmarksBarVisible(), findOpen: ui.findOpen, internal });
+    const readerOn = !!(state.reader && state.reader.active);
+    if (force || h !== ui.lastChromeHeight || internal !== ui.lastInternal || sw !== ui.lastSidebarWidth) {
+      ui.lastChromeHeight = h; ui.lastInternal = internal; ui.lastSidebarWidth = sw;
+      sendIpc("chrome.layout", { height: h, tabStripHeight: verticalTabs() ? 0 : 44, toolbarHeight: 48, bookmarksBarHeight: bookmarksBarVisible() ? 32 : 0, bookmarksBarVisible: bookmarksBarVisible(), findOpen: ui.findOpen, internal, sidebarWidth: sw, readerOn });
     }
   }
 
@@ -723,8 +784,7 @@
   // ======================================================================
   const CLOSE_SVG = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
 
-  function renderTabs() {
-    const root = $("#tabs");
+  function buildTabNodes() {
     const frag = document.createDocumentFragment();
     let prevGroup = null;
     state.tabs.forEach((tab, idx) => {
@@ -745,7 +805,8 @@
 
       const el = document.createElement("div");
       const active = String(tab.id) === String(state.activeTabId);
-      el.className = "tab" + (active ? " active" : "") + (g ? " grouped" : "") + (tab.loading ? " loading" : "");
+      const secondary = state.split && String(tab.id) === String(state.splitSecondary);
+      el.className = "tab" + (active ? " active" : "") + (g ? " grouped" : "") + (tab.loading ? " loading" : "") + (secondary ? " split-secondary" : "");
       el.dataset.id = tab.id;
       el.dataset.index = idx;
       el.setAttribute("role", "tab");
@@ -758,7 +819,14 @@
         '<button class="tab-close" title="Close tab" aria-label="Close tab" tabindex="-1">' + CLOSE_SVG + "</button>";
       frag.appendChild(el);
     });
-    root.replaceChildren(frag);
+    return frag;
+  }
+  function renderTabs() {
+    $("#tabs").replaceChildren(buildTabNodes());
+    const vtabs = $("#vtab-tabs");
+    if (vtabs) vtabs.replaceChildren(buildTabNodes());
+    const collapse = $("#vtab-collapse use");
+    if (collapse) collapse.setAttribute("href", state.settings.verticalSidebarCollapsed ? "#i-expand" : "#i-collapse");
   }
 
   // ======================================================================
@@ -823,6 +891,19 @@
     star.title = bm ? "Remove bookmark (Ctrl+D)" : "Bookmark this page (Ctrl+D)";
     star.disabled = !t || isInternal(t.url);
 
+    const readerBtn = $("#reader-btn");
+    if (readerBtn) {
+      const avail = !!(t && (t.readerAvailable || /^https?:/i.test(t.url || "")));
+      readerBtn.hidden = !avail;
+      readerBtn.classList.toggle("active", !!(state.reader && state.reader.active));
+    }
+    const splitBtn = $("#split-btn");
+    if (splitBtn) splitBtn.classList.toggle("open", !!state.split);
+    const layoutBtn = $("#layout-btn");
+    if (layoutBtn) layoutBtn.classList.toggle("open", verticalTabs());
+    const menuLayout = $("#menu-layout-label");
+    if (menuLayout) menuLayout.textContent = verticalTabs() ? "Horizontal Tabs" : "Vertical Tabs";
+
     renderShield();
   }
 
@@ -884,13 +965,118 @@
   // ======================================================================
   // Rendering: content / internal pages
   // ======================================================================
+  function renderSplitChrome() {
+    const bar = $("#splitbar");
+    const inds = $("#pane-indicators");
+    const div = $("#split-divider");
+    const on = !!state.split;
+    if (bar) bar.hidden = !on;
+    if (inds) inds.hidden = !on;
+    if (div) div.hidden = !on;
+    if (!on) { positionSplitSurfaces(0.5); renderSplitIdlePane(); return; }
+    const ratio = Math.min(0.75, Math.max(0.25, Number(state.splitRatio) || 0.5));
+    const primary = $("#pane-ind-primary");
+    const secondary = $("#pane-ind-secondary");
+    if (primary) { primary.style.flex = String(ratio); primary.classList.toggle("active", state.activePane !== "secondary"); }
+    if (secondary) { secondary.style.flex = String(1 - ratio); secondary.classList.toggle("active", state.activePane === "secondary"); }
+    if (div) {
+      const sw = sidebarWidth();
+      const contentW = Math.max(1, window.innerWidth - sw);
+      const usable = Math.max(2, contentW - 6);
+      div.style.left = (sw + usable * ratio) + "px";
+    }
+    positionSplitSurfaces(ratio);
+  }
+
+  function positionSplitSurfaces(ratio) {
+    const content = $("#content");
+    const reader = $("#reader-view");
+    const demo = $("#demo-web");
+    const idle = $("#split-idle-pane");
+    const reset = (el) => { if (!el) return; el.style.left = ""; el.style.right = ""; el.style.width = ""; };
+    if (!state.split) { reset(content); reset(reader); reset(demo); reset(idle); return; }
+    const sw = sidebarWidth();
+    const contentW = Math.max(1, window.innerWidth - sw);
+    const usable = Math.max(2, contentW - 6);
+    const primaryW = usable * ratio;
+    const secondary = state.activePane === "secondary";
+    const left = secondary ? (sw + primaryW + 6) : sw;
+    const width = secondary ? (usable - primaryW) : primaryW;
+    [content, reader, demo].forEach((el) => {
+      if (!el) return;
+      el.style.left = left + "px";
+      el.style.width = width + "px";
+      el.style.right = "auto";
+    });
+    renderSplitIdlePane();
+  }
+
+  function paneTab(which) {
+    const id = which === "secondary" ? state.splitSecondary : (state.splitPrimary || state.activeTabId);
+    return tabById(id);
+  }
+  function renderSplitIdlePane() {
+    const idle = $("#split-idle-pane");
+    if (!idle) return;
+    if (!state.split) { idle.hidden = true; return; }
+    const activeSecondary = state.activePane === "secondary";
+    const idleTab = paneTab(activeSecondary ? "primary" : "secondary");
+    const idleInternal = !idleTab || isInternal(idleTab.url);
+    if (!idleInternal) { idle.hidden = true; return; }
+    idle.hidden = false;
+    const sw = sidebarWidth();
+    const ratio = Math.min(0.75, Math.max(0.25, Number(state.splitRatio) || 0.5));
+    const contentW = Math.max(1, window.innerWidth - sw);
+    const usable = Math.max(2, contentW - 6);
+    const primaryW = usable * ratio;
+    if (activeSecondary) {
+      idle.style.left = sw + "px";
+      idle.style.width = primaryW + "px";
+    } else {
+      idle.style.left = (sw + primaryW + 6) + "px";
+      idle.style.width = (usable - primaryW) + "px";
+    }
+    idle.style.right = "auto";
+    const title = $("#split-idle-title");
+    if (title) title.textContent = (idleTab && (idleTab.title || titleForUrl(idleTab.url))) || "New Tab";
+  }
+
+  function renderReader() {
+    const bar = $("#readerbar");
+    const view = $("#reader-view");
+    const on = !!(state.reader && state.reader.active);
+    if (bar) bar.hidden = !on;
+    if (view) view.hidden = !on;
+    if (!on) return;
+    const art = state.reader.article || {};
+    const prefs = state.reader.prefs || {};
+    $("#reader-title").textContent = art.title || "Untitled";
+    $("#reader-byline").textContent = art.byline || "";
+    $("#reader-time").textContent = (art.minutes ? art.minutes + " min read" : "");
+    $("#reader-body").innerHTML = art.html || "<p>Extracting article…</p>";
+    const inner = $("#reader-inner");
+    inner.className = "reader-inner font-" + (prefs.font || "sans") + " width-" + (prefs.width || "medium");
+    inner.style.fontSize = (Number(prefs.font_size) || 18) + "px";
+    $$("#reader-font button").forEach((b) => b.classList.toggle("active", b.dataset.font === (prefs.font || "sans")));
+    $$("#reader-width button").forEach((b) => b.classList.toggle("active", b.dataset.width === (prefs.width || "medium")));
+  }
+
   function renderContent() {
     const t = activeTab();
     const page = t ? internalPageOf(t.url) : "newtab";
     const content = $("#content");
     const demoWeb = $("#demo-web");
-    document.documentElement.classList.toggle("web-page", !page);
-    document.documentElement.classList.toggle("internal-page", !!page);
+    const readerOn = !!(state.reader && state.reader.active);
+    document.documentElement.classList.toggle("web-page", !page && !readerOn);
+    document.documentElement.classList.toggle("internal-page", !!page || readerOn);
+    renderSplitChrome();
+    renderReader();
+    if (readerOn) {
+      content.hidden = true;
+      $$(".view").forEach((v) => (v.hidden = true));
+      demoWeb.hidden = true;
+      return;
+    }
     if (!page) {
       content.hidden = true;
       $$(".view").forEach((v) => (v.hidden = true));
@@ -1016,6 +1202,9 @@
         '<div class="swatches">' + ACCENTS.map((a) => '<button class="swatch' + (s.accent === a.id ? " active" : "") + '" data-accent-pick="' + a.id + '" style="--sw:' + a.color + '" title="' + a.name + '" aria-label="' + a.name + '"></button>').join("") + "</div></div>";
       html += '<div class="card"><h3>Toolbar</h3>' +
         row("Show bookmarks bar", "Toggle anytime with Ctrl+Shift+B.", switchHtml("bookmarksBarVisible", s.bookmarksBarVisible)) +
+        "</div>";
+      html += '<div class="card"><h3>Tab layout</h3><p class="card-desc">Show tabs across the top or in a left sidebar. Ctrl+Shift+V toggles quickly.</p>' +
+        row("Tab layout", "", segmented("tabLayout", [["horizontal", "Horizontal"], ["vertical", "Vertical"]], s.tabLayout || "horizontal")) +
         "</div>";
       const zoomPct = Math.round((Number(s.defaultZoom) || 1) * 100);
       html += '<div class="card"><h3>Zoom</h3>' +
@@ -1510,7 +1699,11 @@
   // Event wiring
   // ======================================================================
   function wireTabs() {
-    const tabsEl = $("#tabs");
+    wireTabRoot($("#tabs"));
+    wireTabRoot($("#vtab-tabs"));
+  }
+  function wireTabRoot(tabsEl) {
+    if (!tabsEl) return;
     let drag = null;
 
     tabsEl.addEventListener("pointerdown", (e) => {
@@ -1519,18 +1712,21 @@
       const close = e.target.closest(".tab-close");
       const tab = e.target.closest(".tab");
       if (!tab || close) return;
-      drag = { id: tab.dataset.id, startX: e.clientX, moved: false, el: tab, pointerId: e.pointerId };
+      drag = { id: tab.dataset.id, startX: e.clientX, startY: e.clientY, moved: false, el: tab, pointerId: e.pointerId };
     });
     tabsEl.addEventListener("pointermove", (e) => {
       if (!drag) return;
-      if (!drag.moved && Math.abs(e.clientX - drag.startX) < 5) return;
+      const dist = verticalTabs() ? Math.abs(e.clientY - drag.startY) : Math.abs(e.clientX - drag.startX);
+      if (!drag.moved && dist < 5) return;
       if (!drag.moved) { drag.moved = true; try { tabsEl.setPointerCapture(drag.pointerId); } catch (err) {} drag.el.classList.add("dragging"); }
       const els = $$(".tab", tabsEl);
       els.forEach((t) => t.classList.remove("drop-before", "drop-after"));
       let target = null, after = false;
       for (const t of els) {
         const r = t.getBoundingClientRect();
-        if (e.clientX < r.left + r.width / 2) { target = t; after = false; break; }
+        const mid = verticalTabs() ? (r.top + r.height / 2) : (r.left + r.width / 2);
+        const pos = verticalTabs() ? e.clientY : e.clientX;
+        if (pos < mid) { target = t; after = false; break; }
         target = t; after = true;
       }
       if (target) { target.classList.add(after ? "drop-after" : "drop-before"); drag.target = target; drag.after = after; }
@@ -1674,6 +1870,20 @@
 
   function wireToolbar() {
     $("#new-tab-btn").addEventListener("click", () => newTab());
+    const vnew = $("#vtab-new-btn");
+    if (vnew) vnew.addEventListener("click", () => newTab());
+    const vcol = $("#vtab-collapse");
+    if (vcol) vcol.addEventListener("click", () => sendIpc("sidebar.toggle"));
+    const layoutBtn = $("#layout-btn");
+    if (layoutBtn) layoutBtn.addEventListener("click", () => sendIpc("layout.toggle"));
+    const splitBtn = $("#split-btn");
+    if (splitBtn) splitBtn.addEventListener("click", () => sendIpc("split.toggle"));
+    const readerBtn = $("#reader-btn");
+    if (readerBtn) readerBtn.addEventListener("click", () => sendIpc("reader.toggle"));
+    const splitSwap = $("#split-swap");
+    if (splitSwap) splitSwap.addEventListener("click", () => sendIpc("split.swap"));
+    const splitClose = $("#split-close");
+    if (splitClose) splitClose.addEventListener("click", () => sendIpc("split.close"));
     $("#back-btn").addEventListener("click", () => navAction("back"));
     $("#forward-btn").addEventListener("click", () => navAction("forward"));
     $("#reload-btn").addEventListener("click", () => navAction("reload"));
@@ -1725,6 +1935,9 @@
         case "settings": openUrl("oxide://settings", "current"); break;
         case "find": openFind(); break;
         case "toggle-bookmarks-bar": toggleBookmarksBar(); break;
+        case "toggle-tab-layout": sendIpc("layout.toggle"); break;
+        case "toggle-split": sendIpc("split.toggle"); break;
+        case "toggle-reader": sendIpc("reader.toggle"); break;
       }
     });
 
@@ -1988,6 +2201,9 @@
       if (k === "f") { e.preventDefault(); openFind(); return; }
       if (k === "r") { e.preventDefault(); navAction("reload"); return; }
       if (k === "b" && e.shiftKey) { e.preventDefault(); toggleBookmarksBar(); return; }
+      if (k === "v" && e.shiftKey) { e.preventDefault(); sendIpc("layout.toggle"); if (demoMode) { state.settings.tabLayout = verticalTabs() ? "horizontal" : "vertical"; renderAll(); } return; }
+      if (k === "s" && e.shiftKey) { e.preventDefault(); sendIpc("split.toggle"); if (demoMode) { state.split = !state.split; renderAll(); } return; }
+      if (k === "r" && e.altKey) { e.preventDefault(); sendIpc("reader.toggle"); return; }
       if (k === "o" && e.shiftKey) { e.preventDefault(); openUrl("oxide://bookmarks", "current"); return; }
       if (key === ",") { e.preventDefault(); openUrl("oxide://settings", "current"); return; }
       if (k === "h" && !e.shiftKey) { e.preventDefault(); openUrl("oxide://history", "current"); return; }
@@ -2031,12 +2247,62 @@
     version: "0.1.0",
   };
 
+  function wirePowerUser() {
+    const font = $("#reader-font");
+    if (font) font.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-font]"); if (!b) return;
+      sendIpc("reader.prefs", { font: b.dataset.font });
+      if (demoMode) { state.reader.prefs.font = b.dataset.font; renderAll(); }
+    });
+    const width = $("#reader-width");
+    if (width) width.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-width]"); if (!b) return;
+      sendIpc("reader.prefs", { width: b.dataset.width });
+      if (demoMode) { state.reader.prefs.width = b.dataset.width; renderAll(); }
+    });
+    const smaller = $("#reader-smaller");
+    if (smaller) smaller.addEventListener("click", () => sendIpc("reader.prefs", { delta: -1 }));
+    const larger = $("#reader-larger");
+    if (larger) larger.addEventListener("click", () => sendIpc("reader.prefs", { delta: 1 }));
+    const exit = $("#reader-exit");
+    if (exit) exit.addEventListener("click", () => sendIpc("reader.exit"));
+
+    const div = $("#split-divider");
+    if (div) {
+      let dragging = false;
+      const applyRatio = (clientX) => {
+        const sw = sidebarWidth();
+        const contentW = Math.max(1, window.innerWidth - sw);
+        const ratio = Math.min(0.75, Math.max(0.25, (clientX - sw) / contentW));
+        state.splitRatio = ratio;
+        sendIpc("split.ratio", { ratio });
+        renderSplitChrome();
+      };
+      div.addEventListener("pointerdown", (e) => {
+        dragging = true; div.classList.add("dragging");
+        try { div.setPointerCapture(e.pointerId); } catch (err) {}
+      });
+      div.addEventListener("pointermove", (e) => { if (dragging) applyRatio(e.clientX); });
+      div.addEventListener("pointerup", () => { dragging = false; div.classList.remove("dragging"); });
+      div.addEventListener("dblclick", () => { state.splitRatio = 0.5; sendIpc("split.ratio", { ratio: 0.5 }); renderSplitChrome(); });
+    }
+    const primaryInd = $("#pane-ind-primary");
+    const secondaryInd = $("#pane-ind-secondary");
+    if (primaryInd) primaryInd.addEventListener("click", () => sendIpc("split.focus", { pane: "primary" }));
+    if (secondaryInd) secondaryInd.addEventListener("click", () => sendIpc("split.focus", { pane: "secondary" }));
+    const idle = $("#split-idle-pane");
+    if (idle) idle.addEventListener("click", () => {
+      const pane = state.activePane === "secondary" ? "primary" : "secondary";
+      sendIpc("split.focus", { pane });
+    });
+  }
+
   function init() {
     if (demoMode) { if (!demoLoad()) demoSeed(); }
     ensureActive();
     // apply ?accent= for quick previews
     try { const a = new URLSearchParams(location.search).get("accent"); if (a) state.settings.accent = a; } catch (e) {}
-    wireTabs(); wireToolbar(); wireNewTab(); wireSettings(); wirePages(); wireFind(); wireGlobal();
+    wireTabs(); wireToolbar(); wireNewTab(); wireSettings(); wirePages(); wireFind(); wireGlobal(); wirePowerUser();
     sendIpc("chrome.ready", {});
     renderAll();
     updateLayout(true);

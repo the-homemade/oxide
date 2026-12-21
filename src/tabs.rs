@@ -284,6 +284,26 @@ pub enum CloseOutcome {
     NotFound,
 }
 
+/// Which split pane currently owns the toolbar / address bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitPane {
+    #[default]
+    Primary,
+    Secondary,
+}
+
+impl SplitPane {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "primary" | "left" => Some(Self::Primary),
+            "secondary" | "right" => Some(Self::Secondary),
+            _ => None,
+        }
+    }
+}
+
 /// All tabs of one window.
 #[derive(Debug)]
 pub struct TabManager {
@@ -298,6 +318,14 @@ pub struct TabManager {
     private: bool,
     default_zoom: f64,
     max_closed: usize,
+    /// Left/primary pane tab while split view is active.
+    split_primary_tab: Option<TabId>,
+    /// Right/secondary pane tab while split view is active.
+    split_secondary_tab: Option<TabId>,
+    /// Primary pane share of the content width (`0.25..=0.75`).
+    split_ratio: f64,
+    /// Pane that currently drives the toolbar.
+    active_pane: SplitPane,
 }
 
 impl TabManager {
@@ -312,6 +340,10 @@ impl TabManager {
             private,
             default_zoom: DEFAULT_ZOOM,
             max_closed: 25,
+            split_primary_tab: None,
+            split_secondary_tab: None,
+            split_ratio: crate::layout::DEFAULT_SPLIT_RATIO,
+            active_pane: SplitPane::Primary,
         }
     }
 
@@ -350,6 +382,143 @@ impl TabManager {
 
     pub fn active_id(&self) -> Option<TabId> {
         self.active
+    }
+
+    pub fn is_split(&self) -> bool {
+        self.split_secondary_tab.is_some() && self.split_primary_tab.is_some()
+    }
+
+    pub fn split_primary_tab(&self) -> Option<TabId> {
+        self.split_primary_tab
+    }
+
+    pub fn split_secondary_tab(&self) -> Option<TabId> {
+        self.split_secondary_tab
+    }
+
+    pub fn split_ratio(&self) -> f64 {
+        self.split_ratio
+    }
+
+    pub fn active_pane(&self) -> SplitPane {
+        self.active_pane
+    }
+
+    /// Tab shown in the left/primary pane (the active tab when not split).
+    pub fn primary_id(&self) -> Option<TabId> {
+        if self.is_split() {
+            self.split_primary_tab
+        } else {
+            self.active
+        }
+    }
+
+    pub fn set_split_ratio(&mut self, ratio: f64) {
+        self.split_ratio = crate::layout::clamp_split_ratio(ratio);
+    }
+
+    /// Enters split view. Secondary is the next tab, or a freshly opened New Tab.
+    /// Returns the secondary tab id.
+    pub fn enter_split(&mut self) -> Option<TabId> {
+        if self.is_split() {
+            return self.split_secondary_tab;
+        }
+        let primary = self.active.or_else(|| self.tabs.first().map(|t| t.id))?;
+        let secondary = self
+            .next_tab_id(primary)
+            .unwrap_or_else(|| self.open_new_tab_without_activating());
+        self.split_primary_tab = Some(primary);
+        self.split_secondary_tab = Some(secondary);
+        self.active_pane = SplitPane::Primary;
+        self.active = Some(primary);
+        Some(secondary)
+    }
+
+    fn open_new_tab_without_activating(&mut self) -> TabId {
+        let keep = self.active;
+        let id = self.open_new_tab();
+        if let Some(prev) = keep {
+            self.active = Some(prev);
+        }
+        id
+    }
+
+    fn next_tab_id(&self, current: TabId) -> Option<TabId> {
+        if self.tabs.len() < 2 {
+            return None;
+        }
+        let idx = self.index_of(current).unwrap_or(0);
+        let next = self.tabs[(idx + 1) % self.tabs.len()].id;
+        if next == current {
+            None
+        } else {
+            Some(next)
+        }
+    }
+
+    /// Leaves split view, keeping the focused pane's tab active.
+    pub fn exit_split(&mut self) {
+        self.split_primary_tab = None;
+        self.split_secondary_tab = None;
+        self.active_pane = SplitPane::Primary;
+    }
+
+    /// Swaps the two panes. The focused tab stays focused.
+    pub fn swap_split_panes(&mut self) -> bool {
+        if !self.is_split() {
+            return false;
+        }
+        std::mem::swap(&mut self.split_primary_tab, &mut self.split_secondary_tab);
+        self.active_pane = match self.active_pane {
+            SplitPane::Primary => SplitPane::Secondary,
+            SplitPane::Secondary => SplitPane::Primary,
+        };
+        true
+    }
+
+    /// Focuses a split pane and makes its tab the toolbar's active tab.
+    pub fn focus_pane(&mut self, pane: SplitPane) -> bool {
+        if !self.is_split() {
+            return false;
+        }
+        let id = match pane {
+            SplitPane::Primary => self.split_primary_tab,
+            SplitPane::Secondary => self.split_secondary_tab,
+        };
+        let Some(id) = id else {
+            return false;
+        };
+        self.active_pane = pane;
+        self.active = Some(id);
+        true
+    }
+
+    fn assign_active_to_focused_pane(&mut self, id: TabId) {
+        if !self.is_split() {
+            return;
+        }
+        if self.split_primary_tab == Some(id) {
+            self.active_pane = SplitPane::Primary;
+            return;
+        }
+        if self.split_secondary_tab == Some(id) {
+            self.active_pane = SplitPane::Secondary;
+            return;
+        }
+        match self.active_pane {
+            SplitPane::Primary => self.split_primary_tab = Some(id),
+            SplitPane::Secondary => self.split_secondary_tab = Some(id),
+        }
+    }
+
+    fn repair_split_after_close(&mut self, closed: TabId) {
+        if self.split_primary_tab == Some(closed) || self.split_secondary_tab == Some(closed) {
+            self.exit_split();
+        } else if let (Some(p), Some(s)) = (self.split_primary_tab, self.split_secondary_tab) {
+            if self.get(p).is_none() || self.get(s).is_none() || p == s {
+                self.exit_split();
+            }
+        }
     }
 
     pub fn active(&self) -> Option<&Tab> {
@@ -396,6 +565,7 @@ impl TabManager {
             .unwrap_or(self.tabs.len());
         self.tabs.insert(at, tab);
         self.active = Some(id);
+        self.assign_active_to_focused_pane(id);
         id
     }
 
@@ -419,6 +589,7 @@ impl TabManager {
         self.tabs.insert(at, tab);
         if activate || self.active.is_none() {
             self.active = Some(id);
+            self.assign_active_to_focused_pane(id);
         }
         id
     }
@@ -467,11 +638,33 @@ impl TabManager {
 
         if self.tabs.is_empty() {
             self.active = None;
+            self.exit_split();
             return CloseOutcome::WindowShouldClose { closed: id };
         }
-        if self.active == Some(id) {
+        let was_split = self.is_split();
+        let closed_primary = self.split_primary_tab == Some(id);
+        let closed_secondary = self.split_secondary_tab == Some(id);
+        if closed_secondary {
+            let keep = self.split_primary_tab.filter(|p| self.get(*p).is_some());
+            self.exit_split();
+            if let Some(p) = keep {
+                self.active = Some(p);
+            }
+        } else if closed_primary {
+            let keep = self.split_secondary_tab.filter(|s| self.get(*s).is_some());
+            self.exit_split();
+            if let Some(s) = keep {
+                self.active = Some(s);
+            }
+        } else if self.active == Some(id) {
             let new_index = index.min(self.tabs.len() - 1);
             self.active = Some(self.tabs[new_index].id);
+        }
+        if was_split && !closed_primary && !closed_secondary {
+            self.repair_split_after_close(id);
+        }
+        if self.active.is_none() || self.active.and_then(|a| self.get(a)).is_none() {
+            self.active = self.tabs.first().map(|t| t.id);
         }
         CloseOutcome::Closed {
             closed: id,
@@ -498,6 +691,7 @@ impl TabManager {
         let at = closed.index.min(self.tabs.len());
         self.tabs.insert(at, tab);
         self.active = Some(id);
+        self.assign_active_to_focused_pane(id);
         Some(id)
     }
 
@@ -505,6 +699,7 @@ impl TabManager {
     pub fn select(&mut self, id: TabId) -> bool {
         if self.index_of(id).is_some() {
             self.active = Some(id);
+            self.assign_active_to_focused_pane(id);
             true
         } else {
             false
@@ -515,6 +710,7 @@ impl TabManager {
     pub fn select_index(&mut self, index: usize) -> Option<TabId> {
         let id = self.tabs.get(index)?.id;
         self.active = Some(id);
+        self.assign_active_to_focused_pane(id);
         Some(id)
     }
 
@@ -900,5 +1096,83 @@ mod tests {
         assert_eq!(m.active_id(), Some(a));
         assert_eq!(m.get(b).unwrap().internal, Some(InternalPage::History));
         assert!(m.is_private());
+    }
+
+    #[test]
+    fn split_enter_uses_next_tab_or_opens_newtab() {
+        let (mut m, ids) = mgr_with(2);
+        m.select(ids[0]);
+        let secondary = m.enter_split().unwrap();
+        assert_eq!(secondary, ids[1]);
+        assert!(m.is_split());
+        assert_eq!(m.split_primary_tab(), Some(ids[0]));
+        assert_eq!(m.split_secondary_tab(), Some(ids[1]));
+        assert_eq!(m.active_id(), Some(ids[0]));
+        assert_eq!(m.active_pane(), SplitPane::Primary);
+        assert_eq!(m.split_ratio(), 0.5);
+
+        let mut one = TabManager::new(false);
+        let only = one.open_new_tab();
+        let created = one.enter_split().unwrap();
+        assert_ne!(created, only);
+        assert_eq!(one.len(), 2);
+        assert_eq!(one.split_primary_tab(), Some(only));
+        assert_eq!(one.active_id(), Some(only));
+        assert!(one.get(created).unwrap().is_internal());
+    }
+
+    #[test]
+    fn split_swap_focus_and_ratio_clamp() {
+        let (mut m, ids) = mgr_with(3);
+        m.select(ids[0]);
+        m.enter_split();
+        assert!(m.focus_pane(SplitPane::Secondary));
+        assert_eq!(m.active_id(), Some(ids[1]));
+        assert_eq!(m.active_pane(), SplitPane::Secondary);
+        assert!(m.swap_split_panes());
+        assert_eq!(m.split_primary_tab(), Some(ids[1]));
+        assert_eq!(m.split_secondary_tab(), Some(ids[0]));
+        assert_eq!(m.active_id(), Some(ids[1]));
+        assert_eq!(m.active_pane(), SplitPane::Primary);
+        m.set_split_ratio(0.1);
+        assert_eq!(m.split_ratio(), 0.25);
+        m.set_split_ratio(0.9);
+        assert_eq!(m.split_ratio(), 0.75);
+        m.set_split_ratio(0.6);
+        assert_eq!(m.split_ratio(), 0.6);
+        m.select(ids[2]);
+        assert_eq!(m.split_primary_tab(), Some(ids[2]));
+        assert_eq!(m.active_id(), Some(ids[2]));
+    }
+
+    #[test]
+    fn closing_split_tabs_exits_cleanly() {
+        let (mut m, ids) = mgr_with(3);
+        m.select(ids[0]);
+        m.enter_split();
+        assert_eq!(
+            m.close(ids[1]),
+            CloseOutcome::Closed { closed: ids[1], active: ids[0] }
+        );
+        assert!(!m.is_split());
+        assert_eq!(m.active_id(), Some(ids[0]));
+
+        m.select(ids[0]);
+        m.enter_split();
+        assert_eq!(m.split_secondary_tab(), Some(ids[2]));
+        assert_eq!(
+            m.close(ids[0]),
+            CloseOutcome::Closed { closed: ids[0], active: ids[2] }
+        );
+        assert!(!m.is_split());
+        assert_eq!(m.active_id(), Some(ids[2]));
+        assert!(m.get(ids[2]).is_some());
+    }
+
+    #[test]
+    fn split_pane_parse() {
+        assert_eq!(SplitPane::parse("primary"), Some(SplitPane::Primary));
+        assert_eq!(SplitPane::parse("Right"), Some(SplitPane::Secondary));
+        assert_eq!(SplitPane::parse("nope"), None);
     }
 }

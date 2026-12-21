@@ -18,8 +18,10 @@ use crate::brand::BRAND_NAME;
 use crate::config::{self, Config, StartupBehavior};
 use crate::downloads::DownloadManager;
 use crate::ipc::{self, ActiveTabState, BrandInfo, ChromeEvent, IpcCommand, ShortcutTile};
+use crate::layout::{self, LayoutInput};
+use crate::reader::{self, ReaderArticle, ReaderPrefs};
 use crate::storage::{SessionTab, Storage};
-use crate::tabs::{CloseOutcome, InternalPage, NavTarget, TabId, TabManager, ZoomDirection};
+use crate::tabs::{CloseOutcome, InternalPage, NavTarget, SplitPane, TabId, TabManager, ZoomDirection};
 use crate::webview::{self, AssetRoots, EventSink, HostEvent, RequestHooks, Shortcut, WindowHost};
 
 /// Events delivered to the tao event loop from other threads / callbacks.
@@ -42,6 +44,12 @@ pub enum UserEvent {
         id: u64,
         received: u64,
         total: Option<u64>,
+    },
+    /// Reader article with remote images rewritten to data URLs.
+    ReaderImagesReady {
+        window: WindowId,
+        tab: TabId,
+        article: ReaderArticle,
     },
 }
 
@@ -76,6 +84,15 @@ struct BrowserWindow {
     /// Isolated ad-block engine for a private window (filter rules cloned, no disk writes).
     private_adblock: Option<std::rc::Rc<std::cell::RefCell<AdblockEngine>>>,
     find_open: bool,
+    /// Per-tab reader sessions (active flag, article, typography).
+    readers: HashMap<TabId, ReaderSession>,
+}
+
+#[derive(Debug, Clone)]
+struct ReaderSession {
+    active: bool,
+    article: Option<ReaderArticle>,
+    prefs: ReaderPrefs,
 }
 
 impl BrowserWindow {
@@ -87,11 +104,25 @@ impl BrowserWindow {
 }
 
 impl BrowserWindow {
+    fn reader_active_for(&self, tab: TabId) -> bool {
+        self.readers.get(&tab).map(|s| s.active).unwrap_or(false)
+    }
+
+    fn active_reader_on(&self) -> bool {
+        self.tabs
+            .active_id()
+            .map(|id| self.reader_active_for(id))
+            .unwrap_or(false)
+    }
+
     fn chrome_height_default(&self, cfg: &Config) -> f64 {
-        webview::TAB_STRIP_HEIGHT
-            + webview::TOOLBAR_HEIGHT
-            + if cfg.show_bookmarks_bar { webview::BOOKMARKS_BAR_HEIGHT } else { 0.0 }
-            + if self.find_open { webview::FIND_BAR_HEIGHT } else { 0.0 }
+        layout::chrome_top_height(
+            cfg.tab_layout,
+            cfg.show_bookmarks_bar,
+            self.find_open,
+            self.tabs.is_split(),
+            self.active_reader_on(),
+        )
     }
 
     fn config<'a>(&'a self, shared: &'a Config) -> &'a Config {
@@ -108,24 +139,54 @@ impl BrowserWindow {
         }
     }
 
-    fn relayout(&self, cfg: &Config) {
-        let active = self.tabs.active_id();
-        let show_content = self
-            .tabs
-            .active()
-            .map(|t| !t.is_internal())
+    fn pane_shows_web(&self, id: Option<TabId>) -> bool {
+        id.and_then(|i| self.tabs.get(i))
+            .map(|t| !t.is_internal() && !t.url.is_empty() && !self.reader_active_for(t.id))
             .unwrap_or(false)
-            && active.map(|a| self.views.contains_key(&a)).unwrap_or(false);
+            && id.map(|i| self.views.contains_key(&i)).unwrap_or(false)
+    }
+
+    fn relayout(&self, cfg: &Config) {
+        let primary = self.tabs.primary_id();
+        let secondary = if self.tabs.is_split() {
+            self.tabs.split_secondary_tab()
+        } else {
+            None
+        };
+        let reader_active = self.active_reader_on();
+        let show_primary = self.pane_shows_web(primary);
+        let show_secondary = self.pane_shows_web(secondary);
+        let show_content = show_primary || show_secondary;
         let views: Vec<(u64, &WebView)> = self.views.iter().map(|(k, v)| (*k, v)).collect();
         let height = if self.chrome_height > 0.0 {
             self.chrome_height
         } else {
             self.chrome_height_default(cfg)
         };
-        self.host
-            .layout(&self.chrome, &views, active, height, show_content, self.overlay);
-        if show_content && !self.overlay && !self.find_open {
-            if let Some(v) = active.and_then(|a| self.views.get(&a)) {
+        let (w, h) = self.host.logical_inner_size();
+        self.host.layout_ex(
+            &self.chrome,
+            &views,
+            LayoutInput {
+                window_width: w,
+                window_height: h,
+                tab_layout: cfg.tab_layout,
+                sidebar_collapsed: cfg.vertical_sidebar_collapsed,
+                bookmarks_bar: cfg.show_bookmarks_bar,
+                find_open: self.find_open,
+                split: self.tabs.is_split(),
+                split_ratio: self.tabs.split_ratio(),
+                reader_bar: reader_active,
+                show_content,
+                overlay: self.overlay,
+            },
+            height,
+            if show_primary { primary } else { None },
+            if show_secondary { secondary } else { None },
+            reader_active,
+        );
+        if show_content && !self.overlay && !self.find_open && !reader_active {
+            if let Some(v) = self.tabs.active_id().and_then(|a| self.views.get(&a)) {
                 let _ = v.focus();
             }
         }
@@ -363,6 +424,9 @@ pub fn run(start_private: bool) -> Result<(), String> {
                 }
             }
             Event::UserEvent(UserEvent::Host(h)) => app.on_host_event(target, h),
+            Event::UserEvent(UserEvent::ReaderImagesReady { window, tab, article }) => {
+                app.apply_reader_article(window, tab, article);
+            }
             Event::UserEvent(UserEvent::Shortcut { window, shortcut }) => {
                 app.on_shortcut(target, window, shortcut)
             }
@@ -546,6 +610,7 @@ impl App {
                 None
             },
             find_open: false,
+            readers: HashMap::new(),
         };
         win.chrome_height = win.chrome_height_default(&win_cfg);
 
@@ -740,6 +805,11 @@ impl App {
             tabs: w.tabs.tabs().to_vec(),
             groups: w.tabs.groups().to_vec(),
             active: w.tabs.active_id(),
+            split_primary: w.tabs.split_primary_tab(),
+            split_secondary: w.tabs.split_secondary_tab(),
+            split_ratio: w.tabs.split_ratio(),
+            active_pane: w.tabs.active_pane(),
+            split: w.tabs.is_split(),
         };
         w.emit(ev);
         if let Some(t) = w.tabs.active().cloned() {
@@ -749,6 +819,7 @@ impl App {
                 storage.is_bookmarked(&t.url).unwrap_or(false)
             };
             let security = tab_security_state(t.is_internal(), &t.url);
+            let reader_active = w.reader_active_for(t.id);
             let state = ActiveTabState {
                 id: t.id,
                 url: t.address_text(),
@@ -762,8 +833,17 @@ impl App {
                 bookmarked,
                 internal: t.internal,
                 blocked_count: t.blocked_count,
+                reader_available: !t.is_internal() && reader::reader_available_for_url(&t.url),
+                reader_active,
             };
             w.emit(ChromeEvent::ActiveTabChanged { state });
+            let session = w.readers.get(&t.id).cloned();
+            w.emit(ChromeEvent::ReaderChanged {
+                tab: t.id,
+                active: reader_active,
+                article: session.as_ref().and_then(|s| s.article.clone()),
+                prefs: session.map(|s| s.prefs).unwrap_or_default(),
+            });
             let title = if t.title.is_empty() { BRAND_NAME.to_string() } else { format!("{} - {}", t.title, BRAND_NAME) };
             w.host.window.set_title(&if w.private { format!("{title} (Private)") } else { title });
         }
@@ -908,6 +988,7 @@ impl App {
                 }
                 t.begin_navigation(NavTarget::Web(url.clone()));
             }
+            w.readers.remove(&tab);
         }
         self.ensure_view(wid, tab, &url);
         self.sync_tabs(wid);
@@ -926,6 +1007,7 @@ impl App {
                     t.record_navigation(NavTarget::Internal(page));
                 }
             }
+            w.readers.remove(&tab);
         }
         self.drop_view(wid, tab);
         self.sync_tabs(wid);
@@ -950,6 +1032,7 @@ impl App {
                         t.blocked_count = 0;
                         t.begin_restore();
                     }
+                    w.readers.remove(&tab);
                 }
                 self.ensure_view(wid, tab, &url);
                 self.sync_tabs(wid);
@@ -994,6 +1077,7 @@ impl App {
             let outcome = w.tabs.close(id);
             if outcome != CloseOutcome::NotFound {
                 w.views.remove(&id);
+                w.readers.remove(&id);
             }
             outcome
         };
@@ -1014,8 +1098,16 @@ impl App {
 
     /// Makes sure the active tab has a webview if it is a web page (e.g. restored lazily).
     fn ensure_active_view(&mut self, wid: WindowId) {
-        let info = self.windows.get(&wid).and_then(|w| {
-            let t = w.tabs.active()?;
+        self.ensure_pane_view(wid, self.windows.get(&wid).and_then(|w| w.tabs.primary_id()));
+        if self.windows.get(&wid).map(|w| w.tabs.is_split()).unwrap_or(false) {
+            self.ensure_pane_view(wid, self.windows.get(&wid).and_then(|w| w.tabs.split_secondary_tab()));
+        }
+    }
+
+    fn ensure_pane_view(&mut self, wid: WindowId, tab: Option<TabId>) {
+        let info = tab.and_then(|id| {
+            let w = self.windows.get(&wid)?;
+            let t = w.tabs.get(id)?;
             if t.is_internal() || t.url.is_empty() || w.views.contains_key(&t.id) {
                 None
             } else {
@@ -1051,6 +1143,11 @@ impl App {
                 }
                 if !started && !url.is_empty() && url != "about:blank" {
                     t.commit_loaded_url(&url);
+                    if w.reader_active_for(tab) {
+                        if let Some(session) = w.readers.get_mut(&tab) {
+                            session.active = false;
+                        }
+                    }
                 } else if let Some(t) = w.tabs.get_mut(tab) {
                     t.can_go_back = t.history_index > 0;
                     t.can_go_forward = t.history_index + 1 < t.history.len();
@@ -1173,6 +1270,22 @@ impl App {
                 if let Some(v) = self.windows.get(&window).and_then(|w| w.views.get(&tab)) {
                     webview::inject_cosmetic_css(v, &css);
                 }
+            }
+            HostEvent::TabFocused { window, tab } => {
+                if let Some(w) = self.windows.get_mut(&window) {
+                    if w.tabs.is_split() {
+                        if w.tabs.split_secondary_tab() == Some(tab) {
+                            w.tabs.focus_pane(SplitPane::Secondary);
+                        } else if w.tabs.split_primary_tab() == Some(tab) {
+                            w.tabs.focus_pane(SplitPane::Primary);
+                        }
+                    }
+                }
+                self.sync_tabs(window);
+                self.send_adblock_stats(window);
+            }
+            HostEvent::ReaderExtracted { window, tab, payload } => {
+                self.on_reader_extracted(window, tab, &payload);
             }
             HostEvent::RequestBlocked { window, tab } => {
                 if let Some(w) = self.windows.get_mut(&window) {
@@ -1703,7 +1816,7 @@ impl App {
                     w.relayout(&cfg);
                 }
             }
-            IpcCommand::SetChromeLayout { top_height } => {
+            IpcCommand::SetChromeLayout { top_height, sidebar_width: _ } => {
                 let find_open = self.windows.get(&wid).map(|w| w.find_open).unwrap_or(false);
                 if let Some(w) = self.windows.get_mut(&wid) {
                     if top_height > 0.0 {
@@ -1716,7 +1829,281 @@ impl App {
                     }
                 }
             }
+            IpcCommand::ToggleTabLayout => {
+                let next = if self.config_for(wid).tab_layout.is_vertical() {
+                    "horizontal"
+                } else {
+                    "vertical"
+                };
+                self.on_command(
+                    target,
+                    wid,
+                    IpcCommand::SetTabLayout { layout: next.into() },
+                );
+            }
+            IpcCommand::SetTabLayout { layout } => {
+                if let Some(parsed) = crate::config::TabLayout::parse(&layout) {
+                    self.config_for_mut(wid).tab_layout = parsed;
+                    if self.persist_disk(wid) {
+                        let _ = self.shared.config.save();
+                    }
+                    if self.windows.get(&wid).map(|w| w.private).unwrap_or(false) {
+                        self.send_settings(wid);
+                    } else {
+                        self.broadcast_settings();
+                    }
+                    if let Some(w) = self.windows.get_mut(&wid) {
+                        let cfg = w.config(&self.shared.config).clone();
+                        w.chrome_height = w.chrome_height_default(&cfg);
+                        w.relayout(&cfg);
+                    }
+                }
+            }
+            IpcCommand::ToggleVerticalSidebar => {
+                let next = !self.config_for(wid).vertical_sidebar_collapsed;
+                self.config_for_mut(wid).vertical_sidebar_collapsed = next;
+                if self.persist_disk(wid) {
+                    let _ = self.shared.config.save();
+                }
+                if self.windows.get(&wid).map(|w| w.private).unwrap_or(false) {
+                    self.send_settings(wid);
+                } else {
+                    self.broadcast_settings();
+                }
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    let cfg = w.config(&self.shared.config).clone();
+                    w.relayout(&cfg);
+                }
+            }
+            IpcCommand::ToggleSplitView => {
+                let split_now = self.windows.get(&wid).map(|w| w.tabs.is_split()).unwrap_or(false);
+                if split_now {
+                    if let Some(w) = self.windows.get_mut(&wid) {
+                        w.tabs.exit_split();
+                    }
+                } else if let Some(w) = self.windows.get_mut(&wid) {
+                    w.tabs.enter_split();
+                }
+                self.ensure_active_view(wid);
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    let cfg = w.config(&self.shared.config).clone();
+                    w.chrome_height = w.chrome_height_default(&cfg);
+                }
+                self.sync_tabs(wid);
+            }
+            IpcCommand::SwapSplitPanes => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.tabs.swap_split_panes();
+                }
+                self.sync_tabs(wid);
+            }
+            IpcCommand::CloseSplitView => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.tabs.exit_split();
+                    let cfg = w.config(&self.shared.config).clone();
+                    w.chrome_height = w.chrome_height_default(&cfg);
+                }
+                self.sync_tabs(wid);
+            }
+            IpcCommand::SetSplitRatio { ratio } => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.tabs.set_split_ratio(ratio);
+                    let cfg = w.config(&self.shared.config).clone();
+                    w.relayout(&cfg);
+                }
+                self.sync_tabs(wid);
+            }
+            IpcCommand::FocusSplitPane { pane } => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.tabs.focus_pane(pane);
+                }
+                self.ensure_active_view(wid);
+                self.sync_tabs(wid);
+                self.send_adblock_stats(wid);
+            }
+            IpcCommand::ToggleReaderView => self.toggle_reader(wid),
+            IpcCommand::ExitReaderView => self.exit_reader(wid),
+            IpcCommand::SetReaderPrefs { font, font_size, width, delta } => {
+                self.update_reader_prefs(wid, font, font_size, width, delta);
+            }
         }
+    }
+
+    fn toggle_reader(&mut self, wid: WindowId) {
+        let Some(tab) = self.windows.get(&wid).and_then(|w| w.tabs.active_id()) else { return };
+        let already = self
+            .windows
+            .get(&wid)
+            .map(|w| w.reader_active_for(tab))
+            .unwrap_or(false);
+        if already {
+            self.exit_reader(wid);
+            return;
+        }
+        let url = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.tabs.get(tab))
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        if !reader::reader_available_for_url(&url) {
+            if let Some(w) = self.windows.get_mut(&wid) {
+                w.emit(ChromeEvent::Toast { message: "Reader View is available on web pages".into() });
+            }
+            return;
+        }
+        let proxy = self.proxy.clone();
+        if let Some(view) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
+            let _ = view.evaluate_script_with_callback(reader::EXTRACT_SCRIPT, move |result| {
+                let _ = proxy.send_event(UserEvent::Host(HostEvent::ReaderExtracted {
+                    window: wid,
+                    tab,
+                    payload: result,
+                }));
+            });
+        }
+    }
+
+    fn exit_reader(&mut self, wid: WindowId) {
+        if let Some(w) = self.windows.get_mut(&wid) {
+            if let Some(tab) = w.tabs.active_id() {
+                if let Some(session) = w.readers.get_mut(&tab) {
+                    session.active = false;
+                }
+            }
+            let cfg = w.config(&self.shared.config).clone();
+            w.chrome_height = w.chrome_height_default(&cfg);
+        }
+        self.sync_tabs(wid);
+    }
+
+    fn update_reader_prefs(
+        &mut self,
+        wid: WindowId,
+        font: Option<String>,
+        font_size: Option<u8>,
+        width: Option<String>,
+        delta: Option<i8>,
+    ) {
+        if let Some(w) = self.windows.get_mut(&wid) {
+            let Some(tab) = w.tabs.active_id() else { return };
+            let session = w.readers.entry(tab).or_insert(ReaderSession {
+                active: false,
+                article: None,
+                prefs: ReaderPrefs::default(),
+            });
+            if let Some(f) = font.as_deref().and_then(reader::ReaderFont::parse) {
+                session.prefs.font = f;
+            }
+            if let Some(sz) = font_size {
+                session.prefs.font_size = ReaderPrefs::clamp_size(sz);
+            }
+            if let Some(d) = delta {
+                session.prefs.bump_size(d);
+            }
+            if let Some(col) = width.as_deref().and_then(reader::ReaderWidth::parse) {
+                session.prefs.width = col;
+            }
+        }
+        self.sync_tabs(wid);
+    }
+
+    fn on_reader_extracted(&mut self, wid: WindowId, tab: TabId, payload: &str) {
+        tracing::debug!(tab, bytes = payload.len(), "reader extraction payload");
+        let parsed = parse_script_json(payload);
+        if parsed.get("html").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty()
+            && parsed.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty()
+        {
+            if let Some(w) = self.windows.get_mut(&wid) {
+                w.emit(ChromeEvent::Toast { message: "Could not extract an article from this page".into() });
+            }
+            return;
+        }
+        let fallback = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.tabs.get(tab))
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let article = reader::article_from_extract(&parsed, &fallback);
+        if let Some(w) = self.windows.get_mut(&wid) {
+            let session = w.readers.entry(tab).or_insert(ReaderSession {
+                active: true,
+                article: None,
+                prefs: ReaderPrefs::default(),
+            });
+            session.active = true;
+            session.article = Some(article.clone());
+            let cfg = w.config(&self.shared.config).clone();
+            w.chrome_height = w.chrome_height_default(&cfg);
+        }
+        self.sync_tabs(wid);
+        self.spawn_reader_image_inline(wid, tab, article);
+    }
+
+    fn apply_reader_article(&mut self, wid: WindowId, tab: TabId, article: ReaderArticle) {
+        if let Some(w) = self.windows.get_mut(&wid) {
+            if let Some(session) = w.readers.get_mut(&tab) {
+                session.article = Some(article);
+            }
+        }
+        self.sync_tabs(wid);
+    }
+
+    fn spawn_reader_image_inline(&self, wid: WindowId, tab: TabId, article: ReaderArticle) {
+        let urls = reader::image_urls(&article.html);
+        if urls.is_empty() {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::Builder::new()
+            .name("oxide-reader-img".into())
+            .spawn(move || {
+                let mut replacements = Vec::new();
+                let client = reqwest::blocking::Client::builder()
+                    .timeout(std::time::Duration::from_secs(8))
+                    .build();
+                let Ok(client) = client else { return };
+                for url in urls.into_iter().take(reader::MAX_READER_IMAGES) {
+                    if let Ok(resp) = client.get(&url).send() {
+                        if !resp.status().is_success() {
+                            continue;
+                        }
+                        let mime = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("image/jpeg")
+                            .split(';')
+                            .next()
+                            .unwrap_or("image/jpeg")
+                            .trim()
+                            .to_string();
+                        if !mime.starts_with("image/") || mime.contains("svg") {
+                            continue;
+                        }
+                        if let Ok(bytes) = resp.bytes() {
+                            if bytes.len() > reader::MAX_READER_IMAGE_BYTES {
+                                continue;
+                            }
+                            let b64 = base64_encode(&bytes);
+                            replacements.push((url, format!("data:{mime};base64,{b64}")));
+                        }
+                    }
+                }
+                if replacements.is_empty() {
+                    return;
+                }
+                let mut article = article;
+                article.html = reader::rewrite_image_srcs(&article.html, &replacements);
+                article.html = reader::sanitize_html(&article.html);
+                let _ = proxy.send_event(UserEvent::ReaderImagesReady {
+                    window: wid,
+                    tab,
+                    article,
+                });
+            })
+            .ok();
     }
 
     fn reload_active(&mut self, wid: WindowId) {
@@ -1869,8 +2256,36 @@ impl App {
                 }
             }
             Shortcut::NewPrivateWindow => self.on_command(target, wid, IpcCommand::NewPrivateWindow),
+            Shortcut::ToggleTabLayout => self.on_command(target, wid, IpcCommand::ToggleTabLayout),
+            Shortcut::ToggleSplitView => self.on_command(target, wid, IpcCommand::ToggleSplitView),
+            Shortcut::ToggleReaderView => self.on_command(target, wid, IpcCommand::ToggleReaderView),
         }
     }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+        out.push(T[(b0 >> 2) as usize] as char);
+        out.push(T[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(T[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < bytes.len() {
+            out.push(T[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
 }
 
 fn session_of(w: &BrowserWindow) -> Vec<SessionTab> {
@@ -2022,6 +2437,17 @@ mod tests {
         assert_eq!(merged.search_engine, config::SearchEngine::Google);
         assert_eq!(merged.startup_behavior, c.startup_behavior);
         assert!(merge_settings(&c, &json!({"default_zoom": "big"})).is_err());
+        let merged = merge_settings(&c, &json!({"tab_layout": "vertical", "vertical_sidebar_collapsed": true})).unwrap();
+        assert_eq!(merged.tab_layout, crate::config::TabLayout::Vertical);
+        assert!(merged.vertical_sidebar_collapsed);
+    }
+
+    #[test]
+    fn base64_encode_matches_known_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
     }
 
     #[test]

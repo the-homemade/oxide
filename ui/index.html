@@ -42,10 +42,31 @@
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4.5M12 17.2v.1"/></symbol>
     <symbol id="i-leaf" viewBox="0 0 24 24"><path d="M5 19C5 10 10 5 19 5c0 9-5 14-14 14z"/><path d="M5 19c3-4 7-7 11-9"/></symbol>
+    <symbol id="i-split" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5v14"/></symbol>
+    <symbol id="i-reader" viewBox="0 0 24 24"><path d="M5 5.5h6.5A2.5 2.5 0 0 1 14 8v11.5H7.5A2.5 2.5 0 0 0 5 22V5.5z"/><path d="M19 5.5h-6.5A2.5 2.5 0 0 0 10 8v11.5h6.5A2.5 2.5 0 0 1 19 22V5.5z"/></symbol>
+    <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9 4.5v15"/></symbol>
+    <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M14 6l-6 6 6 6"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M10 6l6 6-6 6"/></symbol>
+    <symbol id="i-swap" viewBox="0 0 24 24"><path d="M7 8h11l-3-3M17 16H6l3 3"/></symbol>
   </defs>
 </svg>
 
 <div id="chrome">
+  <!-- ============ VERTICAL TAB SIDEBAR ============ -->
+  <aside id="vtab-sidebar" hidden aria-label="Vertical tabs">
+    <div class="vtab-head">
+      <div class="strip-brand" title="Oxide {th}"><img src="../assets/logo.svg" alt="" draggable="false"><span class="vcr">{th}</span></div>
+      <span id="private-badge-vertical" class="private-badge" hidden>Private</span>
+      <button class="strip-btn" id="vtab-collapse" title="Collapse sidebar" aria-label="Collapse sidebar">
+        <svg class="icon"><use href="#i-collapse"/></svg>
+      </button>
+    </div>
+    <div id="vtab-tabs" class="vtab-tabs" role="tablist"></div>
+    <button class="strip-btn vtab-new" id="vtab-new-btn" title="New tab (Ctrl+T)" aria-label="New tab">
+      <svg class="icon"><use href="#i-plus"/></svg>
+    </button>
+  </aside>
+
   <!-- ============ TAB STRIP ============ -->
   <header id="tabstrip" role="tablist" aria-label="Tabs">
     <div id="tabs"></div>
@@ -69,9 +90,18 @@
       <span class="address-icon" id="address-icon" title=""><svg class="icon"><use href="#i-search"/></svg></span>
       <input id="address-input" type="text" placeholder="Search or enter address" aria-label="Search or enter address" autocomplete="off" spellcheck="false">
       <span class="address-loading" id="address-loading" hidden></span>
+      <button type="button" class="tool-btn reader-btn" id="reader-btn" title="Reader View (Ctrl+Alt+R)" aria-label="Reader View" hidden>
+        <svg class="icon"><use href="#i-reader"/></svg>
+      </button>
     </form>
 
     <div class="tool-buttons">
+      <button class="tool-btn" id="layout-btn" title="Toggle tab layout (Ctrl+Shift+V)" aria-label="Toggle tab layout">
+        <svg class="icon"><use href="#i-sidebar"/></svg>
+      </button>
+      <button class="tool-btn" id="split-btn" title="Split View (Ctrl+Shift+S)" aria-label="Split View">
+        <svg class="icon"><use href="#i-split"/></svg>
+      </button>
       <button class="tool-btn shield-btn" id="shield-btn" aria-label="Ad blocker" aria-haspopup="dialog">
         <svg class="icon"><use href="#i-shield"/></svg>
         <span class="badge" id="shield-badge" hidden>0</span>
@@ -90,6 +120,38 @@
   <nav id="bookmarks-bar" aria-label="Bookmarks bar" hidden>
     <div id="bookmarks-items"></div>
   </nav>
+
+  <!-- Split view controls -->
+  <div id="splitbar" hidden>
+    <span class="split-label" id="split-label">Split View</span>
+    <span class="split-spacer"></span>
+    <button class="btn small" id="split-swap" title="Swap panes"><svg class="icon"><use href="#i-swap"/></svg>Swap Panes</button>
+    <button class="btn small" id="split-close" title="Close split"><svg class="icon"><use href="#i-close"/></svg>Close Split</button>
+  </div>
+  <div id="pane-indicators" hidden>
+    <div class="pane-indicator" id="pane-ind-primary"></div>
+    <div class="pane-indicator-gap"></div>
+    <div class="pane-indicator" id="pane-ind-secondary"></div>
+  </div>
+
+  <!-- Reader toolbar -->
+  <div id="readerbar" hidden>
+    <span class="reader-label">Reader</span>
+    <div class="segmented" id="reader-font">
+      <button data-font="sans" class="active">Sans</button>
+      <button data-font="display">Display</button>
+      <button data-font="serif">Serif</button>
+    </div>
+    <button class="icon-btn" id="reader-smaller" title="Smaller text">−</button>
+    <button class="icon-btn" id="reader-larger" title="Larger text">+</button>
+    <div class="segmented" id="reader-width">
+      <button data-width="narrow">Narrow</button>
+      <button data-width="medium" class="active">Medium</button>
+      <button data-width="wide">Wide</button>
+    </div>
+    <span class="split-spacer"></span>
+    <button class="btn small" id="reader-exit">Exit Reader View</button>
+  </div>
 
   <!-- FIND BAR sits in chrome so the page stays visible below it -->
   <div id="findbar" role="search" hidden>
@@ -181,6 +243,27 @@
   </section>
 </main>
 
+<!-- Inactive split pane placeholder for internal pages -->
+<div id="split-idle-pane" hidden>
+  <div class="split-idle-card">
+    <div class="nt-brand"><h1 class="wordmark">oxide</h1><span class="vcr nt-th">{th}</span></div>
+    <p id="split-idle-title">New Tab</p>
+    <p class="split-idle-hint">Click this pane to focus it</p>
+  </div>
+</div>
+
+<!-- Reader View article (chrome-rendered, sanitized) -->
+<article id="reader-view" hidden>
+  <div class="reader-inner" id="reader-inner">
+    <h1 id="reader-title"></h1>
+    <div class="reader-meta"><span id="reader-byline"></span><span id="reader-time"></span></div>
+    <div class="reader-body" id="reader-body"></div>
+  </div>
+</article>
+
+<!-- Split divider (chrome paints the gap between native panes) -->
+<div id="split-divider" hidden title="Drag to resize · double-click to reset"></div>
+
 <!-- Placeholder shown only in standalone demo mode for http(s) tabs -->
 <div id="demo-web" hidden>
   <div class="demo-web-card">
@@ -215,6 +298,9 @@
   <div class="menu-sep"></div>
   <button class="menu-item" role="menuitem" data-action="find"><svg class="icon"><use href="#i-search"/></svg><span>Find in Page</span><kbd>Ctrl+F</kbd></button>
   <button class="menu-item" role="menuitem" data-action="toggle-bookmarks-bar"><svg class="icon"><use href="#i-bar"/></svg><span id="menu-bm-label">Hide Bookmarks Bar</span><kbd>Ctrl+Shift+B</kbd></button>
+  <button class="menu-item" role="menuitem" data-action="toggle-tab-layout"><svg class="icon"><use href="#i-sidebar"/></svg><span id="menu-layout-label">Vertical Tabs</span><kbd>Ctrl+Shift+V</kbd></button>
+  <button class="menu-item" role="menuitem" data-action="toggle-split"><svg class="icon"><use href="#i-split"/></svg><span>Split View</span><kbd>Ctrl+Shift+S</kbd></button>
+  <button class="menu-item" role="menuitem" data-action="toggle-reader"><svg class="icon"><use href="#i-reader"/></svg><span>Reader View</span><kbd>Ctrl+Alt+R</kbd></button>
   <div class="menu-sep"></div>
   <button class="menu-item" role="menuitem" data-action="settings"><svg class="icon"><use href="#i-settings"/></svg><span>Settings</span><kbd>Ctrl+,</kbd></button>
 </div>
