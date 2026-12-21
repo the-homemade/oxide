@@ -39,7 +39,7 @@ Flat objects tagged with `"cmd"`. Rust uses `deny_unknown_fields`, so the UI nev
 
 Rust calls `window.__OXIDE_EVENT__(event)` and also fires `new CustomEvent("oxide", {detail: event})`. The UI handles both, plus `window.__oxide.dispatch(event)`. Events are flat objects tagged with `"event"`:
 
-`Init`, `TabsChanged {tabs, groups, active}`, `ActiveTabChanged {state}`, `Settings {settings}`, `Bookmarks {bookmarks}`, `BookmarkState {bookmarked}`, `History {entries, query}`, `Downloads {downloads}`, `AdblockStats {...}`, `NewTabData {shortcuts, most_visited}`, `Shortcut {action}` (`"find"`, `"focusaddress"`), `FindResult {query}`, `Toast {message}`, `Error {message}`.
+`Init`, `TabsChanged {tabs, groups, active}`, `ActiveTabChanged {state}` (`state.security` is `secure` / `insecure` / `internal` / `local` from Rust), `Settings {settings}`, `Bookmarks {bookmarks}`, `BookmarkState {bookmarked}`, `History {entries, query}`, `Downloads {downloads}`, `AdblockStats {...}`, `NewTabData {shortcuts, most_visited}`, `Shortcut {action}` (`"find"`, `"focusaddress"`), `FindResult {query}`, `Toast {message}`, `Error {message}`.
 
 Field names are mapped from the Rust structs: `can_go_back`, `can_go_forward`, `group`, `internal`, `blocked_count`, `in_bar`, `created_at`/`last_visited`/`started_at` (unix seconds), download `received_bytes`/`total_bytes` and `status` (`"InProgress"`, `"Completed"`, `{"Failed": "…"}`, `"Cancelled"`).
 

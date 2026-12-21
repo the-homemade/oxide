@@ -551,7 +551,8 @@
           ["title", "loading", "zoom", "favicon"].forEach((k) => { if (a[k] !== undefined) t[k] = a[k]; });
           if (a.can_go_back !== undefined) t.canGoBack = !!a.can_go_back;
           if (a.can_go_forward !== undefined) t.canGoForward = !!a.can_go_forward;
-          if (a.secure !== undefined) t.security = a.secure ? "secure" : (/^http:/i.test(t.url) ? "insecure" : t.security);
+          if (a.security) t.security = String(a.security).toLowerCase();
+          else if (a.secure !== undefined) t.security = a.secure ? "secure" : (/^http:/i.test(t.url) ? "insecure" : t.security);
           if (a.blocked_count !== undefined) t.blockedCount = Number(a.blocked_count) || 0;
           if (a.bookmarked !== undefined) t.bookmarked = !!a.bookmarked;
           if (!t.title) t.title = titleForUrl(t.url);
@@ -745,6 +746,7 @@
     if (tab.security) return tab.security;
     if (/^https:/i.test(tab.url)) return "secure";
     if (/^http:/i.test(tab.url)) return "insecure";
+    if (/^(file|about):/i.test(tab.url)) return "local";
     return "search";
   }
   function isBookmarked(url) {
@@ -769,7 +771,7 @@
 
     const sec = securityOf(t);
     const icon = $("#address-icon");
-    const map = { secure: ["i-lock", "Connection is secure"], insecure: ["i-unlock", "Not secure"], internal: ["i-leaf", "Oxide internal page"], search: ["i-search", ""] };
+    const map = { secure: ["i-lock", "Connection is secure"], insecure: ["i-unlock", "Not secure"], local: ["i-unlock", "Local page"], internal: ["i-leaf", "Oxide internal page"], search: ["i-search", ""] };
     const [sym, title] = map[sec] || map.search;
     icon.className = "address-icon " + sec;
     icon.title = title;

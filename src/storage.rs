@@ -358,6 +358,9 @@ impl Storage {
     /// Records a visit at `visited_at` (Unix seconds). Revisiting a URL increments
     /// its visit count and updates `last_visited`; an empty title keeps the old one.
     pub fn add_history_entry_at(&self, url: &str, title: &str, visited_at: i64) -> Result<i64> {
+        if !crate::url::is_storable_user_url(url) {
+            return Ok(0);
+        }
         self.conn.execute(
             "INSERT INTO history (url, title, visit_count, last_visited) VALUES (?1, ?2, 1, ?3) \
              ON CONFLICT(url) DO UPDATE SET \
@@ -590,6 +593,16 @@ mod tests {
         assert_eq!(s.list_recent_history(10).unwrap().len(), 1);
         s.clear_history().unwrap();
         assert!(s.list_recent_history(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_rejects_javascript_and_data_urls() {
+        let s = Storage::open_in_memory().unwrap();
+        assert_eq!(s.add_history_entry("javascript:alert(1)", "xss").unwrap(), 0);
+        assert_eq!(s.add_history_entry("data:text/html,hi", "data").unwrap(), 0);
+        assert!(s.list_recent_history(10).unwrap().is_empty());
+        s.add_history_entry("https://safe.example/", "Safe").unwrap();
+        assert_eq!(s.list_recent_history(10).unwrap().len(), 1);
     }
 
     #[test]

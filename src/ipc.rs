@@ -256,6 +256,11 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
             for s in shortcuts {
                 check_len("shortcut title", &s.title, 256)?;
                 check_len("shortcut url", &s.url, MAX_INPUT_LEN)?;
+                if !crate::url::is_storable_user_url(&s.url) {
+                    return Err(IpcError::Validation(
+                        "shortcut url must be http(s), file, about, or oxide".into(),
+                    ));
+                }
             }
             Ok(())
         }
@@ -315,6 +320,8 @@ pub struct ActiveTabState {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub secure: bool,
+    /// Address-bar lock state computed by [`crate::url::security_state`].
+    pub security: crate::url::SecurityState,
     pub zoom: f64,
     pub bookmarked: bool,
     pub internal: Option<InternalPage>,
@@ -468,6 +475,14 @@ mod tests {
         assert!(matches!(
             parse_ipc(r#"{"cmd":"SaveShortcuts","shortcuts":[{"title":"Docs","url":"https://d.test"}]}"#),
             Ok(IpcCommand::SaveShortcuts { .. })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"SaveShortcuts","shortcuts":[{"title":"X","url":"javascript:alert(1)"}]}"#),
+            Err(IpcError::Validation(_))
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"SaveShortcuts","shortcuts":[{"title":"X","url":"data:text/html,hi"}]}"#),
+            Err(IpcError::Validation(_))
         ));
     }
 

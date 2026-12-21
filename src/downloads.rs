@@ -311,6 +311,43 @@ impl DownloadManager {
         self.items.iter().rev().find(|i| i.url == url)
     }
 
+    /// Finds a download by its destination path.
+    pub fn find_by_destination(&self, path: &Path) -> Option<&DownloadItem> {
+        self.items.iter().rev().find(|i| i.destination == path)
+    }
+
+    /// Finds the in-progress download whose destination matches `path`.
+    pub fn find_in_progress_by_destination(&self, path: &Path) -> Option<&DownloadItem> {
+        self.items.iter().rev().find(|i| {
+            i.destination == path && i.status == DownloadStatus::InProgress
+        })
+    }
+
+    /// Registers a download at an already chosen destination (from the webview handler).
+    pub fn start_with_destination(&mut self, url: &str, destination: PathBuf) -> u64 {
+        let filename = destination
+            .file_name()
+            .map(|f| sanitize_filename(&f.to_string_lossy()))
+            .unwrap_or_else(|| filename_from_url(url));
+        let destination = destination
+            .parent()
+            .map(|dir| dir.join(&filename))
+            .unwrap_or_else(|| PathBuf::from(&filename));
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.items.push(DownloadItem {
+            id,
+            url: url.to_string(),
+            filename,
+            destination,
+            total_bytes: None,
+            received_bytes: 0,
+            status: DownloadStatus::InProgress,
+            started_at: now_unix(),
+            finished_at: None,
+        });
+        id
+    }
+
     /// Updates byte progress. Ignored for finished downloads.
     pub fn update_progress(&mut self, id: u64, received_bytes: u64, total_bytes: Option<u64>) -> bool {
         match self.get_mut(id) {
@@ -564,6 +601,10 @@ mod tests {
         assert_eq!(m.list().len(), 3);
         assert_eq!(m.list_newest_first()[0].id, c);
         assert_eq!(m.find_by_url("https://e.com/b.bin").unwrap().id, b);
+        assert_eq!(
+            m.find_by_destination(&dir.join("b.bin")).unwrap().id,
+            b
+        );
         assert!(m.remove(b));
         m.clear_completed();
         assert!(m.list().is_empty());
@@ -574,6 +615,26 @@ mod tests {
     #[test]
     fn downloads_dir_is_available() {
         assert!(!downloads_dir().as_os_str().is_empty());
+    }
+
+    #[test]
+    fn duplicate_urls_complete_by_destination() {
+        let dir = temp_dir();
+        let mut m = DownloadManager::new(&dir);
+        let first = m.start_with_destination("https://e.com/file.bin", dir.join("file.bin"));
+        let second = m.start_with_destination("https://e.com/file.bin", dir.join("file (1).bin"));
+        assert_ne!(first, second);
+        assert_eq!(
+            m.find_in_progress_by_destination(&dir.join("file (1).bin"))
+                .unwrap()
+                .id,
+            second
+        );
+        assert!(m.complete(second, Some(dir.join("file (1).bin"))));
+        assert_eq!(m.get(first).unwrap().status, DownloadStatus::InProgress);
+        assert_eq!(m.get(second).unwrap().status, DownloadStatus::Completed);
+        assert!(m.complete(first, Some(dir.join("file.bin"))));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

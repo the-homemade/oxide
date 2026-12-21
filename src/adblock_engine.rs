@@ -649,7 +649,7 @@ mod tests {
     #[test]
     fn cache_dir_roundtrip_and_update_due() {
         let dir = std::env::temp_dir().join(format!("oxide-adblock-test-{}", uuid::Uuid::new_v4()));
-        write_cache(&dir, &"! [Adblock Plus 2.0]\n||cached-ads.test^\n", "").unwrap();
+        write_cache(&dir, "! [Adblock Plus 2.0]\n||cached-ads.test^\n", "").unwrap();
         let mut e = AdblockEngine::with_cache_dir(Some(dir.clone()), true, &["Allowed.test".into()]);
         assert_eq!(e.list_source(), ListSource::Downloaded);
         assert!(e.matches("https://cached-ads.test/a", PAGE, "script"));

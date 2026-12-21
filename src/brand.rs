@@ -17,6 +17,7 @@ pub const BRAND_TAG: &str = "{th}";
 pub const BRAND_TAG_FONT: &str = "VCR OSD Mono";
 
 /// Path of the logo asset, relative to the project / install root.
+#[allow(dead_code)]
 pub const BRAND_LOGO_ASSET: &str = "assets/logo.svg";
 
 /// Custom URL scheme used for the internal UI (`oxide://...`).

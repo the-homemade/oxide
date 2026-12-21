@@ -88,6 +88,7 @@ use std::fmt;
 
 /// Security indicator for the address bar lock icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SecurityState {
     /// HTTPS page.
     Secure,
@@ -222,12 +223,45 @@ fn has_explicit_scheme(input: &str) -> Option<String> {
         return Some(scheme);
     }
     // Schemes that don't use "//".
-    if matches!(scheme.as_str(), "about" | "data" | "blob" | "mailto" | "javascript" | "view-source")
-        || scheme == SCHEME
+    if matches!(
+        scheme.as_str(),
+        "about" | "data" | "blob" | "mailto" | "javascript" | "view-source"
+    ) || scheme == SCHEME
     {
         return Some(scheme);
     }
     None
+}
+
+/// Schemes the address bar may navigate to directly.
+pub fn is_allowed_navigation_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "about" | "file"
+    ) || scheme.eq_ignore_ascii_case(SCHEME)
+}
+
+/// True if `url` is safe to persist in history or as a New Tab shortcut.
+/// `javascript:` and `data:` URLs are never stored.
+pub fn is_storable_user_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_internal_url(trimmed) {
+        return true;
+    }
+    match Url::parse(trimmed) {
+        Ok(u) => matches!(u.scheme(), "http" | "https" | "about" | "file"),
+        Err(_) => false,
+    }
+}
+
+fn search_fallback(input: &str, search_engine: &SearchEngine) -> ResolvedInput {
+    ResolvedInput {
+        url: search_engine.search_url(input),
+        kind: InputKind::Search,
+    }
 }
 
 /// Upgrades `http://` to `https://` unless the host is local (localhost, *.localhost,
@@ -250,8 +284,9 @@ pub fn upgrade_to_https(url: &str) -> String {
 
 /// Resolves address-bar text into a URL string.
 ///
-/// * `oxide://...` and other explicit schemes (`http://`, `https://`, `file://`,
-///   `about:`, `data:`, ...) are kept as-is.
+/// * `oxide://...` and allowlisted schemes (`http://`, `https://`, `file://`,
+///   `about:`) are kept as-is. `javascript:`, `data:`, `view-source:` and other
+///   unknown schemes are treated as search queries.
 /// * Bare hosts (`example.com`, `rust-lang.org/learn`, `localhost:3000`,
 ///   `192.168.1.1`) get `https://` prepended, or `http://` for local/LAN hosts
 ///   (localhost, IPs) when `https_only` is false.
@@ -285,8 +320,11 @@ pub fn resolve_input_detailed(
                 kind: InputKind::Internal,
             };
         }
+        if !is_allowed_navigation_scheme(&scheme) {
+            return search_fallback(trimmed, search_engine);
+        }
         let mut url = trimmed.to_string();
-        if scheme == "http" || scheme == "https" {
+        if scheme == "http" || scheme == "https" || scheme == "file" {
             // Normalize through the URL parser when possible.
             if let Ok(p) = Url::parse(trimmed) {
                 url = p.to_string();
@@ -369,7 +407,31 @@ mod tests {
         assert_eq!(r("http://example.com/path?q=1"), "http://example.com/path?q=1");
         assert_eq!(r("file:///tmp/a.html"), "file:///tmp/a.html");
         assert_eq!(r("about:blank"), "about:blank");
-        assert_eq!(r("data:text/plain,hello"), "data:text/plain,hello");
+    }
+
+    #[test]
+    fn unsafe_schemes_become_searches() {
+        for input in [
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+            "data:text/html,<script>alert(1)</script>",
+            "view-source:https://example.com",
+            "blob:https://example.com/abc",
+            "mailto:user@example.com",
+        ] {
+            let resolved = resolve_input_detailed(input, &SearchEngine::DuckDuckGo, false);
+            assert_eq!(resolved.kind, InputKind::Search, "{input}");
+            assert!(resolved.url.starts_with("https://duckduckgo.com/?q="), "{input}");
+            assert!(!resolved.url.to_ascii_lowercase().starts_with("javascript:"));
+            assert!(!resolved.url.to_ascii_lowercase().starts_with("data:"));
+        }
+        assert!(is_allowed_navigation_scheme("https"));
+        assert!(is_allowed_navigation_scheme("oxide"));
+        assert!(!is_allowed_navigation_scheme("javascript"));
+        assert!(!is_storable_user_url("javascript:alert(1)"));
+        assert!(!is_storable_user_url("data:text/html,hi"));
+        assert!(is_storable_user_url("https://example.com/"));
+        assert!(is_storable_user_url("oxide://settings"));
     }
 
     #[test]
@@ -451,6 +513,10 @@ mod tests {
         assert_eq!(security_state("file:///tmp/x"), SecurityState::Local);
         assert_eq!(security_state("about:blank"), SecurityState::Local);
         assert_eq!(security_state("not a url"), SecurityState::Insecure);
+        assert_eq!(
+            serde_json::to_string(&SecurityState::Internal).unwrap(),
+            "\"internal\""
+        );
         assert_eq!(display_host("https://www.example.com/a"), Some("example.com".into()));
         assert_eq!(display_host("oxide://settings"), Some("oxide://settings".into()));
     }

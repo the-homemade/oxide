@@ -100,15 +100,42 @@ pub fn chrome_start_url() -> String {
     format!("{SCHEME}://localhost/ui/index.html")
 }
 
-/// Returns true if \`url\` is served by the internal \`oxide\` protocol.
+/// True on platforms where wry rewrites custom schemes to `http(s)://oxide.localhost/...`.
+pub const fn maps_custom_scheme_to_localhost() -> bool {
+    cfg!(any(windows, target_os = "android"))
+}
+
+/// Host used by the Windows/Android custom-scheme rewrite (`oxide.localhost`).
+pub const INTERNAL_MAPPED_HOST: &str = "oxide.localhost";
+
+/// Returns true if `url` is served by the internal `oxide` protocol.
 ///
-/// On Linux/macOS that is \`oxide://...\`. On Windows (and Android) wry maps custom schemes to
-/// \`http://oxide.<host>/...\` (or https when enabled), so those forms are accepted too.
+/// Linux/macOS chrome and tabs accept only `oxide://...`. On Windows (and Android) wry
+/// maps custom schemes to `http://oxide.localhost/...` (or https), so that exact host is
+/// accepted there as well. Prefix matches such as `http://oxide.evil.example` are rejected
+/// so ordinary tabs can visit legitimate `oxide.*` domains.
 pub fn is_internal_scheme_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with(&format!("{SCHEME}://"))
-        || lower.starts_with(&format!("http://{SCHEME}."))
-        || lower.starts_with(&format!("https://{SCHEME}."))
+    is_internal_scheme_url_for(url, maps_custom_scheme_to_localhost())
+}
+
+/// Same as [`is_internal_scheme_url`], with the platform rewrite rule passed in for tests.
+pub fn is_internal_scheme_url_for(url: &str, allow_localhost_rewrite: bool) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with(&format!("{SCHEME}://")) {
+        return true;
+    }
+    if !allow_localhost_rewrite {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed
+            .host_str()
+            .map(|h| h.eq_ignore_ascii_case(INTERNAL_MAPPED_HOST))
+            .unwrap_or(false)
 }
 
 /// Navigation policy for the chrome webview: only internal pages may load.
@@ -134,10 +161,10 @@ fn internal_path(uri: &str) -> Option<String> {
             }
         }
         "http" | "https" => {
-            let prefix = format!("{SCHEME}.");
-            let rest = host.strip_prefix(&prefix)?;
-            if rest != "localhost" && !rest.is_empty() {
-                path = format!("/{rest}{path}");
+            if !maps_custom_scheme_to_localhost()
+                || !host.eq_ignore_ascii_case(INTERNAL_MAPPED_HOST)
+            {
+                return None;
             }
         }
         _ => return None,
@@ -346,6 +373,7 @@ pub fn set_modifiers(m: tao::keyboard::ModifiersState) {
 }
 
 /// Matches a tao key event (used when the window receives the key).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn shortcut_from_tao(event: &tao::event::KeyEvent) -> Option<Shortcut> {
     use tao::keyboard::Key;
     let key = match event.logical_key {
@@ -381,8 +409,10 @@ pub enum HostEvent {
     OpenInNewTab { window: WindowId, url: String },
     DownloadStarted { window: WindowId, url: String, path: PathBuf },
     DownloadFinished { window: WindowId, url: String, path: Option<PathBuf>, success: bool },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Shortcut { window: WindowId, shortcut: Shortcut },
     /// Windows only: a request was blocked by the ad blocker.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     RequestBlocked { window: WindowId, tab: u64 },
 }
 
@@ -394,6 +424,7 @@ pub type BlockDecider = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 /// Hooks for a tab's network requests.
 #[derive(Clone, Default)]
 pub struct RequestHooks {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub should_block: Option<BlockDecider>,
 }
 
@@ -560,11 +591,12 @@ impl WindowHost {
                 wry::NewWindowResponse::Deny
             })
             .with_download_started_handler(move |url, path| {
-                let name = path
+                let raw = path
                     .file_name()
-                    .map(|n| n.to_os_string())
+                    .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "download".into());
-                let dest = unique_download_path(&download_dir, &name);
+                let name = crate::downloads::sanitize_filename(&raw);
+                let dest = unique_download_path(&download_dir, std::ffi::OsStr::new(&name));
                 s4(HostEvent::DownloadStarted { window: window_id, url, path: dest.clone() });
                 *path = dest;
                 true
@@ -632,28 +664,11 @@ impl WindowHost {
     }
 }
 
-/// Picks a non-existing path in \`dir\` by adding " (n)" before the extension.
+/// Picks a non-existing path in `dir` after sanitizing `name`. Never returns a path
+/// that already exists; falls back to a timestamp suffix if the numbered names are exhausted.
 pub fn unique_download_path(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
-    let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
-    let p = Path::new(name);
-    let stem = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let ext = p
-        .extension()
-        .map(|s| format!(".{}", s.to_string_lossy()))
-        .unwrap_or_default();
-    for n in 1..10_000 {
-        let c = dir.join(format!("{stem} ({n}){ext}"));
-        if !c.exists() {
-            return c;
-        }
-    }
-    candidate
+    let sanitized = crate::downloads::sanitize_filename(&name.to_string_lossy());
+    crate::downloads::unique_path(dir, &sanitized, &[])
 }
 
 /// JS run in a tab to discover its favicon; the result comes back through
@@ -984,21 +999,54 @@ mod tests {
     #[test]
     fn chrome_navigation_policy() {
         assert!(chrome_navigation_allowed("oxide://localhost/ui/index.html"));
-        assert!(chrome_navigation_allowed("http://oxide.localhost/ui/index.html"));
         assert!(chrome_navigation_allowed("about:blank"));
         assert!(!chrome_navigation_allowed("https://example.com/"));
         assert!(!chrome_navigation_allowed("file:///etc/passwd"));
         assert!(!chrome_navigation_allowed("http://example.org/"));
         assert!(!chrome_navigation_allowed("javascript:alert(1)"));
         assert!(!chrome_navigation_allowed("data:text/html,hi"));
+        assert!(!chrome_navigation_allowed("http://oxide.evil.example/ui/index.html"));
+        assert!(!chrome_navigation_allowed("https://oxide.localhost.attacker.test/"));
+        if maps_custom_scheme_to_localhost() {
+            assert!(chrome_navigation_allowed("http://oxide.localhost/ui/index.html"));
+            assert!(chrome_navigation_allowed("https://oxide.localhost/ui/index.html"));
+        } else {
+            assert!(!chrome_navigation_allowed("http://oxide.localhost/ui/index.html"));
+            assert!(!chrome_navigation_allowed("https://oxide.localhost/ui/index.html"));
+        }
+    }
+
+    #[test]
+    fn internal_scheme_url_requires_exact_mapped_host() {
+        assert!(is_internal_scheme_url_for("oxide://settings", false));
+        assert!(is_internal_scheme_url_for("oxide://localhost/ui/index.html", false));
+        assert!(!is_internal_scheme_url_for("http://oxide.localhost/ui/index.html", false));
+        assert!(!is_internal_scheme_url_for("https://oxide.localhost/x", false));
+        assert!(!is_internal_scheme_url_for("http://oxide.example/", false));
+        assert!(!is_internal_scheme_url_for("https://oxide.computer/", false));
+
+        assert!(is_internal_scheme_url_for("http://oxide.localhost/ui/index.html", true));
+        assert!(is_internal_scheme_url_for("https://oxide.localhost/assets/logo.svg", true));
+        assert!(!is_internal_scheme_url_for("http://oxide.localhost.evil.test/", true));
+        assert!(!is_internal_scheme_url_for("http://oxide.settings/", true));
+        assert!(!is_internal_scheme_url_for("http://not-oxide.localhost/", true));
+        assert!(!is_internal_scheme_url_for("http://oxide.example/", true));
     }
 
     #[test]
     fn internal_paths_are_extracted() {
         assert_eq!(internal_path("oxide://localhost/ui/index.html").as_deref(), Some("/ui/index.html"));
-        assert_eq!(internal_path("http://oxide.localhost/assets/logo.svg").as_deref(), Some("/assets/logo.svg"));
         assert_eq!(internal_path("oxide://settings").as_deref(), Some("/settings"));
         assert_eq!(internal_path("https://example.com/x"), None);
+        assert_eq!(internal_path("http://oxide.evil.example/ui/index.html"), None);
+        if maps_custom_scheme_to_localhost() {
+            assert_eq!(
+                internal_path("http://oxide.localhost/assets/logo.svg").as_deref(),
+                Some("/assets/logo.svg")
+            );
+        } else {
+            assert_eq!(internal_path("http://oxide.localhost/assets/logo.svg"), None);
+        }
     }
 
     #[test]
@@ -1044,6 +1092,9 @@ mod tests {
         std::fs::write(dir.join("a.txt"), b"x").unwrap();
         let p = unique_download_path(&dir, std::ffi::OsStr::new("a.txt"));
         assert_eq!(p.file_name().unwrap(), "a (1).txt");
+        let sneaky = unique_download_path(&dir, std::ffi::OsStr::new("../../etc/passwd"));
+        assert_eq!(sneaky.file_name().unwrap(), "passwd");
+        assert_eq!(sneaky.parent().unwrap(), dir.as_path());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

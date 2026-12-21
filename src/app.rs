@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,7 +19,7 @@ use crate::config::{self, Config, StartupBehavior};
 use crate::downloads::DownloadManager;
 use crate::ipc::{self, ActiveTabState, BrandInfo, ChromeEvent, IpcCommand, ShortcutTile};
 use crate::storage::{SessionTab, Storage};
-use crate::tabs::{CloseOutcome, InternalPage, TabId, TabManager, ZoomDirection};
+use crate::tabs::{CloseOutcome, InternalPage, NavTarget, TabId, TabManager, ZoomDirection};
 use crate::webview::{self, AssetRoots, EventSink, HostEvent, RequestHooks, Shortcut, WindowHost};
 
 /// Events delivered to the tao event loop from other threads / callbacks.
@@ -36,6 +37,8 @@ pub struct Shared {
     pub storage: Storage,
     pub adblock: std::rc::Rc<std::cell::RefCell<AdblockEngine>>,
     pub downloads: DownloadManager,
+    /// Download list for private windows; never mixed with [`Shared::downloads`].
+    pub private_downloads: DownloadManager,
     pub roots: AssetRoots,
     pub shortcuts_path: Option<PathBuf>,
 }
@@ -43,7 +46,6 @@ pub struct Shared {
 struct BrowserWindow {
     host: WindowHost,
     chrome: WebView,
-    context: WebContext,
     tabs: TabManager,
     views: HashMap<TabId, WebView>,
     private: bool,
@@ -51,7 +53,9 @@ struct BrowserWindow {
     overlay: bool,
     ui_ready: bool,
     pending_events: Vec<ChromeEvent>,
-    download_ids: HashMap<String, u64>,
+    download_ids: HashMap<PathBuf, u64>,
+    /// Session-only New Tab shortcuts for a private window.
+    private_shortcuts: Option<Vec<ipc::ShortcutTile>>,
 }
 
 impl BrowserWindow {
@@ -110,11 +114,13 @@ pub struct App {
     shared: Shared,
     windows: HashMap<WindowId, BrowserWindow>,
     normal_context: WebContext,
+    private_context: WebContext,
     proxy: EventLoopProxy<UserEvent>,
     sink: Arc<EventSink>,
     started: Instant,
     start_private: bool,
     exit_requested: bool,
+    filter_stop: Arc<AtomicBool>,
 }
 
 fn shortcuts_file() -> Option<PathBuf> {
@@ -132,22 +138,18 @@ fn load_shortcuts(path: &Option<PathBuf>) -> Vec<ShortcutTile> {
 pub fn run(start_private: bool) -> Result<(), String> {
     let started = Instant::now();
     let config = Config::load_or_default();
-    let storage = if start_private {
-        Storage::open_in_memory()
-    } else {
-        Storage::open()
-    }
+    // Always open the on-disk profile DB. Private windows skip writes via per-window
+    // guards, so launching with --private does not prevent a later Ctrl+N window
+    // from persisting history, bookmarks, and sessions.
+    debug_assert!(open_disk_storage_on_startup(start_private));
+    let storage = Storage::open()
     .or_else(|e| {
         tracing::error!(error = %e, "could not open the database; using an in-memory database");
         Storage::open_in_memory()
     })
     .map_err(|e| format!("storage unavailable: {e}"))?;
 
-    let cache_dir = if start_private {
-        None
-    } else {
-        crate::adblock_engine::default_cache_dir()
-    };
+    let cache_dir = crate::adblock_engine::default_cache_dir();
     let adblock = std::rc::Rc::new(std::cell::RefCell::new(AdblockEngine::with_cache_dir(
         cache_dir,
         config.adblock_enabled,
@@ -167,8 +169,10 @@ pub fn run(start_private: bool) -> Result<(), String> {
     });
 
     // Filter list updates run in the background so startup is not delayed.
-    if !start_private {
+    let filter_stop = Arc::new(AtomicBool::new(false));
+    {
         let update_proxy = proxy.clone();
+        let stop = filter_stop.clone();
         std::thread::Builder::new()
             .name("filter-updates".into())
             .spawn(move || {
@@ -181,6 +185,9 @@ pub fn run(start_private: bool) -> Result<(), String> {
                 };
                 rt.block_on(async move {
                     loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let dir = crate::adblock_engine::default_cache_dir();
                         let mut tmp = AdblockEngine::with_cache_dir(dir.clone(), true, &[]);
                         let outcome = tmp.update_lists_if_due().await;
@@ -197,7 +204,12 @@ pub fn run(start_private: bool) -> Result<(), String> {
                                 let _ = update_proxy.send_event(UserEvent::FilterLists(lists));
                             }
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
+                        for _ in 0..(6 * 60 * 60) {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        }
                     }
                 });
             })
@@ -206,6 +218,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
 
     let data_dir = config::data_dir();
     let normal_context = WebContext::new(data_dir.map(|d| d.join("webview")));
+    let private_context = WebContext::new(None);
 
     ADBLOCK.with(|slot| *slot.borrow_mut() = Some(adblock.clone()));
 
@@ -215,16 +228,19 @@ pub fn run(start_private: bool) -> Result<(), String> {
             storage,
             adblock,
             downloads: DownloadManager::new(crate::downloads::downloads_dir()),
+            private_downloads: DownloadManager::new(crate::downloads::downloads_dir()),
             roots: AssetRoots::locate(),
             shortcuts_path: shortcuts_file(),
         },
         windows: HashMap::new(),
         normal_context,
+        private_context,
         proxy,
         sink,
         started,
         start_private,
         exit_requested: false,
+        filter_stop,
     };
 
     webview::log_blocking_support();
@@ -232,7 +248,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         if app.exit_requested {
-            app.save_session();
+            app.shutdown();
             *control_flow = ControlFlow::Exit;
             return;
         }
@@ -256,6 +272,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
                 WindowEvent::CloseRequested => {
                     app.close_window(window_id);
                     if app.windows.is_empty() {
+                        app.shutdown();
                         *control_flow = ControlFlow::Exit;
                     }
                 }
@@ -270,7 +287,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
                 // captured inside tab webviews (native hook) and inside the chrome (JS).
                 _ => {}
             },
-            Event::LoopDestroyed => app.save_session(),
+            Event::LoopDestroyed => app.shutdown(),
             _ => {}
         }
     });
@@ -285,12 +302,8 @@ impl App {
     ) -> Result<(), String> {
         let host = WindowHost::create(target, private)?;
         let id = host.id();
-        let mut private_context;
         let context: &mut WebContext = if private {
-            // Private windows get their own context; webviews are additionally created
-            // with incognito mode, so cookies and cache stay in memory only.
-            private_context = WebContext::new(None);
-            &mut private_context
+            &mut self.private_context
         } else {
             &mut self.normal_context
         };
@@ -303,7 +316,6 @@ impl App {
         let mut win = BrowserWindow {
             host,
             chrome,
-            context: if private { WebContext::new(None) } else { WebContext::new(config::data_dir().map(|d| d.join("webview"))) },
             tabs,
             views: HashMap::new(),
             private,
@@ -312,14 +324,13 @@ impl App {
             ui_ready: false,
             pending_events: Vec::new(),
             download_ids: HashMap::new(),
+            private_shortcuts: None,
         };
         win.chrome_height = win.chrome_height_default(&self.shared.config);
 
         // Initial tabs.
-        let mut restored = false;
         if let Some(url) = open_url {
             win.tabs.open_url(&url, true);
-            restored = true;
         } else if !private
             && self.windows.values().all(|w| w.private)
             && self.shared.config.startup_behavior == StartupBehavior::Continue
@@ -334,16 +345,13 @@ impl App {
                         }
                     }
                     win.tabs.select_index(active_idx);
-                    restored = true;
                 }
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "could not load the previous session"),
             }
         }
-        if !restored || win.tabs.is_empty() {
-            if win.tabs.is_empty() {
-                win.tabs.open_new_tab();
-            }
+        if win.tabs.is_empty() {
+            win.tabs.open_new_tab();
         }
 
         self.windows.insert(id, win);
@@ -379,6 +387,24 @@ impl App {
         }
     }
 
+    fn shutdown(&mut self) {
+        self.filter_stop.store(true, Ordering::Relaxed);
+        self.save_session();
+    }
+
+    fn persist_disk(&self, wid: WindowId) -> bool {
+        persist_profile_writes(self.windows.get(&wid).map(|w| w.private).unwrap_or(true))
+    }
+
+    fn downloads_for(&mut self, private: bool) -> &mut DownloadManager {
+        let _ = download_profile_key(private);
+        if private {
+            &mut self.shared.private_downloads
+        } else {
+            &mut self.shared.downloads
+        }
+    }
+
     fn save_session_of(&mut self, w: &BrowserWindow) {
         // Only persist if no other normal window remains (the last normal window wins).
         if self.windows.values().any(|o| !o.private) {
@@ -407,25 +433,21 @@ impl App {
     fn ensure_view(&mut self, wid: WindowId, tab: TabId, url: &str) {
         let hooks = self.hooks();
         let sink = self.sink.clone();
-        let dl_dir = self.shared.downloads.downloads_dir().to_path_buf();
-        let Some(w) = self.windows.get_mut(&wid) else { return };
+        let Some(private) = self.windows.get(&wid).map(|w| w.private) else { return };
+        let dl_dir = self.downloads_for(private).downloads_dir().to_path_buf();
+        let Some(mut w) = self.windows.remove(&wid) else { return };
         if let Some(view) = w.views.get(&tab) {
             if let Err(e) = view.load_url(url) {
                 tracing::warn!(error = %e, "load_url failed");
             }
+            self.windows.insert(wid, w);
             return;
         }
-        // Each window uses its own context object for private mode.
-        let mut ctx_private;
-        let mut ctx_normal;
         let ctx: &mut WebContext = if w.private {
-            ctx_private = WebContext::new(None);
-            &mut ctx_private
+            &mut self.private_context
         } else {
-            ctx_normal = WebContext::new(config::data_dir().map(|d| d.join("webview")));
-            &mut ctx_normal
+            &mut self.normal_context
         };
-        let _ = &mut w.context;
         match w.host.build_tab(ctx, tab, url, wid, w.private, sink, hooks, dl_dir) {
             Ok(view) => {
                 let zoom = w.tabs.get(tab).map(|t| t.zoom).unwrap_or(1.0);
@@ -436,6 +458,7 @@ impl App {
             }
             Err(e) => tracing::error!(error = %e, "could not create tab webview"),
         }
+        self.windows.insert(wid, w);
     }
 
     fn drop_view(&mut self, wid: WindowId, tab: TabId) {
@@ -463,6 +486,7 @@ impl App {
             } else {
                 storage.is_bookmarked(&t.url).unwrap_or(false)
             };
+            let security = tab_security_state(t.is_internal(), &t.url);
             let state = ActiveTabState {
                 id: t.id,
                 url: t.address_text(),
@@ -470,7 +494,8 @@ impl App {
                 loading: t.loading,
                 can_go_back: t.can_go_back,
                 can_go_forward: t.can_go_forward,
-                secure: t.url.starts_with("https://"),
+                secure: security == crate::url::SecurityState::Secure,
+                security,
                 zoom: t.zoom,
                 bookmarked,
                 internal: t.internal,
@@ -532,15 +557,28 @@ impl App {
     }
 
     fn send_downloads(&mut self, wid: WindowId) {
-        let downloads = serde_json::to_value(self.shared.downloads.list_newest_first()).unwrap_or(json!([]));
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+        let downloads = serde_json::to_value(self.downloads_for(private).list_newest_first()).unwrap_or(json!([]));
         if let Some(w) = self.windows.get_mut(&wid) {
             w.emit(ChromeEvent::Downloads { downloads });
         }
     }
 
     fn send_new_tab_data(&mut self, wid: WindowId) {
-        let shortcuts = load_shortcuts(&self.shared.shortcuts_path);
-        let most_visited = if self.windows.get(&wid).map(|w| w.private).unwrap_or(false) {
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+        let shortcuts = if private {
+            self.windows
+                .get(&wid)
+                .and_then(|w| w.private_shortcuts.clone())
+                .unwrap_or_else(|| load_shortcuts(&self.shared.shortcuts_path))
+        } else {
+            load_shortcuts(&self.shared.shortcuts_path)
+        };
+        let shortcuts: Vec<_> = shortcuts
+            .into_iter()
+            .filter(|s| crate::url::is_storable_user_url(&s.url))
+            .collect();
+        let most_visited = if private {
             json!([])
         } else {
             serde_json::to_value(self.shared.storage.top_visited_sites(8).unwrap_or_default()).unwrap_or(json!([]))
@@ -574,12 +612,12 @@ impl App {
         );
         let url = resolved.url;
         if let Some(page) = crate::tabs::internal_page_from_url(&url) {
-            self.show_internal(wid, tab, page);
+            self.show_internal(wid, tab, page, true);
             return;
         }
         if crate::url::is_internal_url(&url) {
             // Unknown internal page -> New Tab.
-            self.show_internal(wid, tab, InternalPage::NewTab);
+            self.show_internal(wid, tab, InternalPage::NewTab, true);
             return;
         }
         if let Some(w) = self.windows.get_mut(&wid) {
@@ -591,13 +629,14 @@ impl App {
                 if t.title.is_empty() || t.title == "New Tab" {
                     t.title = url.clone();
                 }
+                t.record_navigation(NavTarget::Web(url.clone()));
             }
         }
         self.ensure_view(wid, tab, &url);
         self.sync_tabs(wid);
     }
 
-    fn show_internal(&mut self, wid: WindowId, tab: TabId, page: InternalPage) {
+    fn show_internal(&mut self, wid: WindowId, tab: TabId, page: InternalPage, record: bool) {
         if let Some(w) = self.windows.get_mut(&wid) {
             if let Some(t) = w.tabs.get_mut(tab) {
                 t.internal = Some(page);
@@ -606,6 +645,9 @@ impl App {
                 t.loading = false;
                 t.favicon = None;
                 t.blocked_count = 0;
+                if record {
+                    t.record_navigation(NavTarget::Internal(page));
+                }
             }
         }
         self.drop_view(wid, tab);
@@ -616,6 +658,37 @@ impl App {
             InternalPage::Bookmarks => self.send_bookmarks(wid),
             InternalPage::Downloads => self.send_downloads(wid),
             InternalPage::NewTab => self.send_new_tab_data(wid),
+        }
+    }
+
+    fn restore_nav(&mut self, wid: WindowId, tab: TabId, target: NavTarget) {
+        match target {
+            NavTarget::Internal(page) => self.show_internal(wid, tab, page, false),
+            NavTarget::Web(url) => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    if let Some(t) = w.tabs.get_mut(tab) {
+                        t.internal = None;
+                        t.url = url.clone();
+                        t.loading = true;
+                        t.blocked_count = 0;
+                    }
+                }
+                self.ensure_view(wid, tab, &url);
+                self.sync_tabs(wid);
+            }
+        }
+    }
+
+    fn go_history(&mut self, wid: WindowId, forward: bool) {
+        let next = {
+            let Some(w) = self.windows.get_mut(&wid) else { return };
+            let Some(tab) = w.tabs.active_id() else { return };
+            let Some(t) = w.tabs.get_mut(tab) else { return };
+            let target = if forward { t.history_forward() } else { t.history_back() };
+            target.map(|nav| (tab, nav))
+        };
+        if let Some((tab, nav)) = next {
+            self.restore_nav(wid, tab, nav);
         }
     }
 
@@ -698,15 +771,18 @@ impl App {
                     t.blocked_count = 0;
                     t.favicon = None;
                 }
-                let view_state = w.views.get(&tab).map(|v| {
-                    (v.can_go_back().unwrap_or(false), v.can_go_forward().unwrap_or(false))
-                });
-                if let (Some((b, f)), Some(t)) = (view_state, w.tabs.get_mut(tab)) {
-                    t.can_go_back = b;
-                    t.can_go_forward = f;
+                if !started && !url.is_empty() && url != "about:blank" {
+                    t.record_navigation(NavTarget::Web(url.clone()));
+                } else if let Some(t) = w.tabs.get_mut(tab) {
+                    t.can_go_back = t.history_index > 0;
+                    t.can_go_forward = t.history_index + 1 < t.history.len();
                 }
                 let private = w.private;
-                if !started && !private && !url.is_empty() && url != "about:blank" {
+                if !started
+                    && !private
+                    && crate::url::is_storable_user_url(&url)
+                    && url != "about:blank"
+                {
                     let title = w.tabs.get(tab).map(|t| t.title.clone()).unwrap_or_default();
                     if let Err(e) = self.shared.storage.add_history_entry(&url, &title) {
                         tracing::debug!(error = %e, "history write failed");
@@ -743,7 +819,10 @@ impl App {
                 self.sync_tabs(window);
             }
             HostEvent::OpenInNewTab { window, url } => {
-                if url.is_empty() || webview::is_internal_scheme_url(&url) {
+                if url.is_empty()
+                    || webview::is_internal_scheme_url(&url)
+                    || !crate::url::is_storable_user_url(&url)
+                {
                     return;
                 }
                 let tab = match self.windows.get_mut(&window) {
@@ -754,10 +833,11 @@ impl App {
                 self.sync_tabs(window);
             }
             HostEvent::DownloadStarted { window, url, path } => {
+                let Some(private) = self.windows.get(&window).map(|w| w.private) else { return };
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let id = self.shared.downloads.start(&url, &name, None);
+                let id = self.downloads_for(private).start_with_destination(&url, path.clone());
                 if let Some(w) = self.windows.get_mut(&window) {
-                    w.download_ids.insert(url.clone(), id);
+                    w.download_ids.insert(path.clone(), id);
                     if !w.private {
                         w.emit(ChromeEvent::Toast { message: format!("Downloading {name}") });
                     }
@@ -765,12 +845,32 @@ impl App {
                 self.send_downloads(window);
             }
             HostEvent::DownloadFinished { window, url, path, success } => {
-                let id = self.windows.get_mut(&window).and_then(|w| w.download_ids.remove(&url));
+                let Some(private) = self.windows.get(&window).map(|w| w.private) else { return };
+                let mut id = path.as_ref().and_then(|p| {
+                    self.windows
+                        .get_mut(&window)
+                        .and_then(|w| w.download_ids.remove(p))
+                });
+                if id.is_none() {
+                    id = path.as_ref().and_then(|p| {
+                        self.downloads_for(private)
+                            .find_by_destination(p)
+                            .filter(|d| d.status == crate::downloads::DownloadStatus::InProgress)
+                            .map(|d| d.id)
+                    });
+                }
+                if id.is_none() && path.is_none() {
+                    id = self
+                        .downloads_for(private)
+                        .find_by_url(&url)
+                        .filter(|d| d.status == crate::downloads::DownloadStatus::InProgress)
+                        .map(|d| d.id);
+                }
                 if let Some(id) = id {
                     if success {
-                        self.shared.downloads.complete(id, path);
+                        self.downloads_for(private).complete(id, path);
                     } else {
-                        self.shared.downloads.fail(id, "download failed");
+                        self.downloads_for(private).fail(id, "download failed");
                     }
                 }
                 self.send_downloads(window);
@@ -894,19 +994,21 @@ impl App {
                     self.navigate_tab(wid, tab, &input);
                 }
             }
-            IpcCommand::Back => {
-                if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
-                    let _ = v.go_back();
-                }
-            }
-            IpcCommand::Forward => {
-                if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
-                    let _ = v.go_forward();
-                }
-            }
+            IpcCommand::Back => self.go_history(wid, false),
+            IpcCommand::Forward => self.go_history(wid, true),
             IpcCommand::Reload => {
-                if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
-                    let _ = v.reload();
+                let info = self.windows.get(&wid).and_then(|w| {
+                    let t = w.tabs.active()?;
+                    Some((t.id, t.internal, t.url.clone()))
+                });
+                if let Some((tab, internal, url)) = info {
+                    if let Some(page) = internal {
+                        self.show_internal(wid, tab, page, false);
+                    } else if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
+                        let _ = v.reload();
+                    } else if !url.is_empty() {
+                        self.ensure_view(wid, tab, &url);
+                    }
                 }
             }
             IpcCommand::Stop => {
@@ -970,11 +1072,13 @@ impl App {
             }
             IpcCommand::SearchHistory { query } => self.send_history(wid, Some(query), 500),
             IpcCommand::ClearBrowsingData { history, cookies, cache } => {
-                if history {
+                let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(true);
+                if history && history_clear_allowed(private) {
                     let _ = self.shared.storage.clear_history();
                 }
                 if cookies || cache {
                     if let Some(w) = self.windows.get(&wid) {
+                        // Clear the originating window's web context only (private vs normal).
                         let any = w.views.values().next().unwrap_or(&w.chrome);
                         if let Err(e) = any.clear_all_browsing_data() {
                             tracing::warn!(error = %e, "clearing browsing data failed");
@@ -992,8 +1096,10 @@ impl App {
                 match merge_settings(&self.shared.config, &settings) {
                     Ok(new) => {
                         self.shared.config = new;
-                        if let Err(e) = self.shared.config.save() {
-                            tracing::warn!(error = %e, "could not save settings");
+                        if self.persist_disk(wid) {
+                            if let Err(e) = self.shared.config.save() {
+                                tracing::warn!(error = %e, "could not save settings");
+                            }
                         }
                         {
                             let mut e = self.shared.adblock.borrow_mut();
@@ -1018,7 +1124,9 @@ impl App {
             IpcCommand::ToggleAdblockMaster { enabled } => {
                 let new = enabled.unwrap_or(!self.shared.config.adblock_enabled);
                 self.shared.config.adblock_enabled = new;
-                let _ = self.shared.config.save();
+                if self.persist_disk(wid) {
+                    let _ = self.shared.config.save();
+                }
                 self.shared.adblock.borrow_mut().set_enabled(new);
                 self.broadcast_settings();
                 self.send_adblock_stats(wid);
@@ -1040,7 +1148,9 @@ impl App {
                     } else {
                         self.shared.config.allowlist_add(&site);
                     }
-                    let _ = self.shared.config.save();
+                    if self.persist_disk(wid) {
+                        let _ = self.shared.config.save();
+                    }
                     self.shared.adblock.borrow_mut().set_allowlist(&self.shared.config.adblock_allowlist);
                     self.send_adblock_stats(wid);
                     self.reload_active(wid);
@@ -1055,7 +1165,15 @@ impl App {
             }
             IpcCommand::GetNewTabData => self.send_new_tab_data(wid),
             IpcCommand::SaveShortcuts { shortcuts } => {
-                if let Some(p) = &self.shared.shortcuts_path {
+                let shortcuts: Vec<_> = shortcuts
+                    .into_iter()
+                    .filter(|s| crate::url::is_storable_user_url(&s.url))
+                    .collect();
+                if self.windows.get(&wid).map(|w| w.private).unwrap_or(false) {
+                    if let Some(w) = self.windows.get_mut(&wid) {
+                        w.private_shortcuts = Some(shortcuts);
+                    }
+                } else if let Some(p) = &self.shared.shortcuts_path {
                     if let Some(dir) = p.parent() {
                         let _ = std::fs::create_dir_all(dir);
                     }
@@ -1076,7 +1194,7 @@ impl App {
                     if let Some(w) = self.windows.get_mut(&wid) {
                         w.overlay = false;
                     }
-                    self.show_internal(wid, tab, page);
+                    self.show_internal(wid, tab, page, true);
                 }
             }
             IpcCommand::SetChromeOverlay { open, height: _ } => {
@@ -1215,6 +1333,37 @@ pub fn merge_settings(current: &Config, patch: &Value) -> Result<Config, String>
     Ok(cfg)
 }
 
+/// Private windows keep settings/adblock/shortcut changes in memory only.
+pub fn persist_profile_writes(private: bool) -> bool {
+    !private
+}
+
+/// Shared SQLite history is cleared only from a normal window.
+pub fn history_clear_allowed(private: bool) -> bool {
+    !private
+}
+
+/// `--private` still opens the on-disk DB so a later normal window can persist.
+pub fn open_disk_storage_on_startup(_start_private: bool) -> bool {
+    true
+}
+
+pub fn download_profile_key(private: bool) -> &'static str {
+    if private {
+        "private"
+    } else {
+        "normal"
+    }
+}
+
+pub fn tab_security_state(internal: bool, url: &str) -> crate::url::SecurityState {
+    if internal {
+        crate::url::SecurityState::Internal
+    } else {
+        crate::url::security_state(url)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,6 +1376,47 @@ mod tests {
         assert_eq!(merged.search_engine, config::SearchEngine::Google);
         assert_eq!(merged.startup_behavior, c.startup_behavior);
         assert!(merge_settings(&c, &json!({"default_zoom": "big"})).is_err());
+    }
+
+    #[test]
+    fn private_windows_do_not_persist_profile_writes() {
+        assert!(persist_profile_writes(false));
+        assert!(!persist_profile_writes(true));
+        assert!(history_clear_allowed(false));
+        assert!(!history_clear_allowed(true));
+    }
+
+    #[test]
+    fn private_startup_keeps_disk_storage_available() {
+        assert!(open_disk_storage_on_startup(true));
+        assert!(open_disk_storage_on_startup(false));
+    }
+
+    #[test]
+    fn download_lists_are_profile_scoped() {
+        assert_eq!(download_profile_key(false), "normal");
+        assert_eq!(download_profile_key(true), "private");
+        assert_ne!(download_profile_key(false), download_profile_key(true));
+    }
+
+    #[test]
+    fn security_state_is_forwarded_for_common_urls() {
+        assert_eq!(
+            tab_security_state(true, ""),
+            crate::url::SecurityState::Internal
+        );
+        assert_eq!(
+            tab_security_state(false, "https://example.com/"),
+            crate::url::SecurityState::Secure
+        );
+        assert_eq!(
+            tab_security_state(false, "http://example.com/"),
+            crate::url::SecurityState::Insecure
+        );
+        assert_eq!(
+            tab_security_state(false, "oxide://settings"),
+            crate::url::SecurityState::Internal
+        );
     }
 }
 

@@ -47,11 +47,19 @@ Downloads go to the system Downloads folder.
 
 | File | Purpose |
 |---|---|
+| `src/app.rs` | Window/tab coordinator, IPC routing, private-window policy, session restore |
+| `src/webview.rs` | `tao` + `wry` windows, chrome/tab webviews, `oxide://` protocol, download hooks |
+| `src/ipc.rs` | Typed chrome ↔ Rust IPC commands and events |
+| `src/tabs.rs` | Tab strip state, per-tab back/forward history, internal pages |
 | `src/config.rs` | TOML settings, search engines, ad-block allowlist helpers, OS paths |
 | `src/storage.rs` | SQLite bookmarks, history, top sites, session restore |
-| `src/url.rs` | Address-bar resolution (URL vs search), `oxide://` pages, security state |
+| `src/url.rs` | Address-bar resolution (URL vs search), scheme allowlist, `oxide://` pages, security state |
 | `src/adblock_engine.rs` | `adblock`-crate engine, list updater, allowlist, daily counter |
 | `src/downloads.rs` | Download tracking, filename sanitizing, collision-free paths |
+
+### Chrome / tab security boundary
+
+The chrome webview is the only view with an IPC handler. It loads the UI through the `oxide://` protocol, which serves files from `ui/` and `assets/` only. Chrome navigation is limited to that protocol (`oxide://` on Linux/macOS; on Windows/Android the exact rewritten host `oxide.localhost` is also accepted). Tab webviews have **no** IPC handler and cannot navigate into the internal UI origin, so a page cannot call browser commands or impersonate Settings/History. Address-bar navigation allowlists `http`, `https`, `oxide`, `about`, and `file`; `javascript:`, `data:`, and `view-source:` are treated as searches and are never stored in history or New Tab shortcuts.
 
 ## Manual test checklist
 

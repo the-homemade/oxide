@@ -90,6 +90,13 @@ pub struct TabGroup {
     pub collapsed: bool,
 }
 
+/// One entry in a tab's navigation history (internal pages and web URLs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavTarget {
+    Internal(InternalPage),
+    Web(String),
+}
+
 /// One browser tab.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tab {
@@ -110,6 +117,11 @@ pub struct Tab {
     pub blocked_count: u32,
     /// Pinned tabs are kept at the left of the strip.
     pub pinned: bool,
+    /// Per-tab back/forward list covering both `oxide://` pages and web URLs.
+    #[serde(skip)]
+    pub history: Vec<NavTarget>,
+    #[serde(skip)]
+    pub history_index: usize,
 }
 
 impl Tab {
@@ -129,7 +141,53 @@ impl Tab {
             internal,
             blocked_count: 0,
             pinned: false,
+            history: vec![match internal {
+                Some(page) => NavTarget::Internal(page),
+                None => NavTarget::Web(String::new()),
+            }],
+            history_index: 0,
         }
+    }
+
+    fn sync_nav_flags(&mut self) {
+        self.can_go_back = self.history_index > 0;
+        self.can_go_forward = self.history_index + 1 < self.history.len();
+    }
+
+    /// Records a visit unless it is the same as the current history entry (reload / restore).
+    pub fn record_navigation(&mut self, target: NavTarget) {
+        if self.history.get(self.history_index) == Some(&target) {
+            self.sync_nav_flags();
+            return;
+        }
+        if self.history_index + 1 < self.history.len() {
+            self.history.truncate(self.history_index + 1);
+        }
+        self.history.push(target);
+        self.history_index = self.history.len() - 1;
+        self.sync_nav_flags();
+    }
+
+    pub fn history_back(&mut self) -> Option<NavTarget> {
+        if self.history_index == 0 {
+            return None;
+        }
+        self.history_index -= 1;
+        self.sync_nav_flags();
+        self.history.get(self.history_index).cloned()
+    }
+
+    pub fn history_forward(&mut self) -> Option<NavTarget> {
+        if self.history_index + 1 >= self.history.len() {
+            return None;
+        }
+        self.history_index += 1;
+        self.sync_nav_flags();
+        self.history.get(self.history_index).cloned()
+    }
+
+    pub fn current_nav(&self) -> Option<NavTarget> {
+        self.history.get(self.history_index).cloned()
     }
 
     /// True when the tab shows a built-in page (New Tab, Settings, ...).
@@ -157,6 +215,8 @@ pub struct ClosedTab {
     pub zoom: f64,
     /// Index the tab had when it was closed.
     pub index: usize,
+    pub history: Vec<NavTarget>,
+    pub history_index: usize,
 }
 
 /// Result of closing a tab.
@@ -287,6 +347,9 @@ impl TabManager {
         tab.title = url.to_string();
         tab.loading = true;
         tab.zoom = self.default_zoom;
+        tab.history = vec![NavTarget::Web(url.to_string())];
+        tab.history_index = 0;
+        tab.sync_nav_flags();
         let at = self
             .active
             .and_then(|a| self.index_of(a))
@@ -308,8 +371,10 @@ impl TabManager {
         if internal.is_none() {
             tab.url = url.to_string();
             tab.title = if title.is_empty() { url.to_string() } else { title.to_string() };
+            tab.history = vec![NavTarget::Web(url.to_string())];
         }
         tab.zoom = self.default_zoom;
+        tab.sync_nav_flags();
         self.tabs.push(tab);
         if self.active.is_none() {
             self.active = Some(id);
@@ -331,6 +396,8 @@ impl TabManager {
             group: tab.group,
             zoom: tab.zoom,
             index,
+            history: tab.history.clone(),
+            history_index: tab.history_index,
         });
         if self.closed.len() > self.max_closed {
             self.closed.remove(0);
@@ -362,6 +429,11 @@ impl TabManager {
         tab.zoom = closed.zoom;
         tab.group = closed.group.filter(|g| self.groups.iter().any(|x| x.id == *g));
         tab.loading = tab.internal.is_none() && !tab.url.is_empty();
+        if !closed.history.is_empty() {
+            tab.history = closed.history;
+            tab.history_index = closed.history_index.min(tab.history.len().saturating_sub(1));
+        }
+        tab.sync_nav_flags();
         let at = closed.index.min(self.tabs.len());
         self.tabs.insert(at, tab);
         self.active = Some(id);
@@ -506,16 +578,33 @@ impl TabManager {
 pub fn internal_page_from_url(url: &str) -> Option<InternalPage> {
     let lower = url.trim().to_ascii_lowercase();
     let scheme = crate::brand::SCHEME;
-    let rest = lower
-        .strip_prefix(&format!("{scheme}://"))
-        .or_else(|| lower.strip_prefix(&format!("http://{scheme}.")))
-        .or_else(|| lower.strip_prefix(&format!("https://{scheme}.")))?;
-    let rest = rest.trim_start_matches('/');
-    let name = rest.split(['/', '?', '#']).next().unwrap_or("");
-    match name {
-        "ui" | "assets" => None,
-        other => InternalPage::parse(other),
+    if let Some(rest) = lower.strip_prefix(&format!("{scheme}://")) {
+        let rest = rest.trim_start_matches('/');
+        let name = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return match name {
+            "ui" | "assets" | "localhost" => None,
+            other => InternalPage::parse(other),
+        };
     }
+    if crate::webview::maps_custom_scheme_to_localhost() {
+        if let Ok(parsed) = url::Url::parse(url.trim()) {
+            if matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str() == Some(crate::webview::INTERNAL_MAPPED_HOST)
+            {
+                let name = parsed
+                    .path()
+                    .trim_start_matches('/')
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("");
+                return match name {
+                    "ui" | "assets" | "" => None,
+                    other => InternalPage::parse(other),
+                };
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -638,10 +727,47 @@ mod tests {
     #[test]
     fn internal_urls_are_recognised() {
         assert_eq!(internal_page_from_url("oxide://settings"), Some(InternalPage::Settings));
-        assert_eq!(internal_page_from_url("http://oxide.settings/"), Some(InternalPage::Settings));
         assert_eq!(internal_page_from_url("oxide://newtab"), Some(InternalPage::NewTab));
         assert_eq!(internal_page_from_url("oxide://ui/index.html"), None);
         assert_eq!(internal_page_from_url("https://example.com"), None);
+        assert_eq!(internal_page_from_url("http://oxide.settings/"), None);
+        assert_eq!(internal_page_from_url("https://oxide.computer/"), None);
+        if crate::webview::maps_custom_scheme_to_localhost() {
+            assert_eq!(
+                internal_page_from_url("http://oxide.localhost/settings"),
+                Some(InternalPage::Settings)
+            );
+        } else {
+            assert_eq!(internal_page_from_url("http://oxide.localhost/settings"), None);
+        }
+    }
+
+    #[test]
+    fn navigation_history_covers_internal_and_web_pages() {
+        let mut m = TabManager::new(false);
+        let id = m.open_new_tab();
+        {
+            let t = m.get_mut(id).unwrap();
+            assert!(!t.can_go_back);
+            t.record_navigation(NavTarget::Internal(InternalPage::Settings));
+            t.internal = Some(InternalPage::Settings);
+            t.record_navigation(NavTarget::Web("https://example.com/".into()));
+            t.internal = None;
+            t.url = "https://example.com/".into();
+            assert!(t.can_go_back);
+            assert!(!t.can_go_forward);
+        }
+        {
+            let t = m.get_mut(id).unwrap();
+            assert_eq!(t.history_back(), Some(NavTarget::Internal(InternalPage::Settings)));
+            assert!(t.can_go_forward);
+            assert_eq!(t.history_back(), Some(NavTarget::Internal(InternalPage::NewTab)));
+            assert!(!t.can_go_back);
+            assert_eq!(t.history_forward(), Some(NavTarget::Internal(InternalPage::Settings)));
+            t.record_navigation(NavTarget::Internal(InternalPage::History));
+            assert!(!t.can_go_forward);
+            assert_eq!(t.current_nav(), Some(NavTarget::Internal(InternalPage::History)));
+        }
     }
 
     #[test]
