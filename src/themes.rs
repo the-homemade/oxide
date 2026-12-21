@@ -157,6 +157,26 @@ impl ThemeColors {
     }
 }
 
+/// Default native background matching Warm Autumn `--bg` (`#1E1510`).
+pub const DEFAULT_BG_RGBA: (u8, u8, u8, u8) = (0x1E, 0x15, 0x10, 0xFF);
+
+/// Parses `#RRGGBB` into an opaque RGBA tuple for native window/webview backgrounds.
+pub fn hex_to_rgba(hex: &str) -> Option<(u8, u8, u8, u8)> {
+    let normalized = normalize_hex_color(hex).ok()?;
+    let n = u32::from_str_radix(normalized.trim_start_matches('#'), 16).ok()?;
+    Some((
+        ((n >> 16) & 0xff) as u8,
+        ((n >> 8) & 0xff) as u8,
+        (n & 0xff) as u8,
+        0xFF,
+    ))
+}
+
+/// Native background color for a theme's `--bg`, falling back to Warm Autumn.
+pub fn theme_bg_rgba(theme: &Theme) -> (u8, u8, u8, u8) {
+    hex_to_rgba(&theme.colors.bg).unwrap_or(DEFAULT_BG_RGBA)
+}
+
 /// A complete, validated theme (built-in or custom).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1012,6 +1032,19 @@ mod tests {
         assert_eq!(dir_mode, 0o755);
         assert_eq!(file_mode, 0o600);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hex_to_rgba_parses_theme_backgrounds() {
+        assert_eq!(hex_to_rgba("#1E1510"), Some((0x1E, 0x15, 0x10, 0xFF)));
+        assert_eq!(hex_to_rgba(" #1e1510 "), Some((0x1E, 0x15, 0x10, 0xFF)));
+        assert!(hex_to_rgba("1e1510").is_none());
+        assert_eq!(theme_bg_rgba(&default_theme()), DEFAULT_BG_RGBA);
+        assert!(hex_to_rgba("not-a-color").is_none());
+        let parchment = builtin_by_id("parchment-light").expect("parchment");
+        let rgba = theme_bg_rgba(&parchment);
+        assert_eq!(rgba.3, 0xFF);
+        assert_ne!(rgba, DEFAULT_BG_RGBA);
     }
 
     #[test]

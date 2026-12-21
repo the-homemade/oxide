@@ -87,9 +87,10 @@ html, body {
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
 }
-/* When the active tab shows a normal web page, the chrome webview only covers
-   the top chrome; keep everything below transparent as a safety net. */
-html.web-page, html.web-page body { background: transparent; }
+/* Chrome stays full-window under the tab webview. Keep an opaque theme background
+   so Windows WebView2 never flashes white in uncovered or inset regions. */
+html.web-page, html.web-page body,
+html.overlay-open, html.overlay-open body { background: var(--bg); }
 
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; border: 0; background: none; padding: 0; }

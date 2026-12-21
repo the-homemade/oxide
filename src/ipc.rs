@@ -181,13 +181,18 @@ pub enum IpcCommand {
     OpenInternalPage { page: InternalPage },
 
     // ---- shell extensions (not required by the MVP list, but used by the window layer) ----
-    /// The chrome tells Rust when a popover/menu/modal is open so the chrome webview can
-    /// expand over the page area and draw it on top.
+    /// The chrome tells Rust when a popover/menu/modal is open so native layout can
+    /// keep the overlay visible. Toolbar popovers send `full: false` plus the popover
+    /// bottom in CSS pixels; Command Palette, Theme Editor, and modals send `full: true`.
     SetChromeOverlay {
         open: bool,
-        /// Optional explicit chrome height in CSS pixels while open.
+        /// Bottom of a toolbar popover/menu in CSS pixels from the top of the window.
         #[serde(default)]
         height: Option<u32>,
+        /// When true, hide tab webviews (palette, theme editor, modal). When false,
+        /// keep the live page visible and inset it below `height`.
+        #[serde(default)]
+        full: Option<bool>,
     },
     /// The chrome reports its layout so native tab webviews line up with the content area.
     SetChromeLayout {
@@ -1087,6 +1092,20 @@ mod tests {
             parse_ipc(r#"{"cmd":"SetChromeLayout","top_height":92,"sidebar_width":232}"#),
             Ok(IpcCommand::SetChromeLayout { top_height: 92.0, sidebar_width: Some(232.0) })
         ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true}"#),
+            Ok(IpcCommand::SetChromeOverlay { open: true, height: None, full: None })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true,"full":false,"height":248}"#),
+            Ok(IpcCommand::SetChromeOverlay { open: true, height: Some(248), full: Some(false) })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true,"full":true}"#),
+            Ok(IpcCommand::SetChromeOverlay { open: true, height: None, full: Some(true) })
+        ));
+        assert!(parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true,"height":10001}"#).is_err());
+        assert!(parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true,"extra":1}"#).is_err());
         assert!(matches!(
             parse_ipc(r#"{"cmd":"SetReaderPrefs","font":"sans","delta":1}"#),
             Ok(IpcCommand::SetReaderPrefs { .. })
