@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::reader::{ReaderArticle, ReaderPrefs};
-use crate::tabs::{InternalPage, SplitPane, Tab, TabGroup, TabId, ZoomDirection};
+use crate::tabs::{CloseTabsDirection, InternalPage, SplitPane, Tab, TabGroup, TabId, ZoomDirection};
 use crate::themes::{ThemeCatalog, ThemeDraft, MAX_ID_LEN, MAX_TOB_BYTES};
 
 /// Largest IPC message accepted from the chrome UI (256 KiB).
@@ -78,6 +78,11 @@ pub enum IpcCommand {
     CloseTab {
         #[serde(default)]
         id: Option<TabId>,
+    },
+    /// Close every tab strictly before or after `id`, keeping `id` open.
+    CloseTabsDirection {
+        id: TabId,
+        direction: CloseTabsDirection,
     },
     ReopenClosedTab,
     /// Activate a tab by id.
@@ -920,6 +925,20 @@ mod tests {
             (r#"{"cmd":"NewTab"}"#, IpcCommand::NewTab { url: None }),
             (r#"{"cmd":"CloseTab"}"#, IpcCommand::CloseTab { id: None }),
             (r#"{"cmd":"CloseTab","id":4}"#, IpcCommand::CloseTab { id: Some(4) }),
+            (
+                r#"{"cmd":"CloseTabsDirection","id":3,"direction":"before"}"#,
+                IpcCommand::CloseTabsDirection {
+                    id: 3,
+                    direction: CloseTabsDirection::Before,
+                },
+            ),
+            (
+                r#"{"cmd":"CloseTabsDirection","id":3,"direction":"after"}"#,
+                IpcCommand::CloseTabsDirection {
+                    id: 3,
+                    direction: CloseTabsDirection::After,
+                },
+            ),
             (r#"{"cmd":"ReopenClosedTab"}"#, IpcCommand::ReopenClosedTab),
             (r#"{"cmd":"SelectTab","id":2}"#, IpcCommand::SelectTab { id: 2 }),
             (
@@ -1107,6 +1126,9 @@ mod tests {
             r#"{"cmd":"FocusSplitPane","pane":"middle"}"#,
             r#"{"cmd":"SetReaderPrefs","font":"comic"}"#,
             r#"{"cmd":"SetReaderPrefs","font_size":9}"#,
+            r#"{"cmd":"CloseTabsDirection","id":1}"#,
+            r#"{"cmd":"CloseTabsDirection","id":1,"direction":"left"}"#,
+            r#"{"cmd":"CloseTabsDirection","direction":"before"}"#,
         ] {
             assert!(parse_ipc(raw).is_err(), "should reject {raw:?}");
             assert!(parse_ipc_or_warn(raw).is_none());

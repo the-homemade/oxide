@@ -23,9 +23,10 @@ Flat objects tagged with `"cmd"`. Rust uses `deny_unknown_fields`, so the UI nev
 | `ToggleTabGroupCollapsed` | `id`, `collapsed?` | collapse or expand a group |
 | `CloseTabGroup` | `id` | close every tab in the group |
 | `SetTabGroup` | `id`, `group?` | assign a tab to a group (`null` ungroups) |
-| `SetChromeOverlay` | `open` | a popover, menu, context menu, modal or the find bar opens/closes |
+| `SetChromeOverlay` | `open` | a popover, menu, context menu (including the Delete Multiple Tabs flyout), modal or the find bar opens/closes |
 | `NewTab` | `url?` | + button, Ctrl+T, menu, "open in new tab" |
 | `CloseTab` | `id?` | tab × / middle click / Ctrl+W |
+| `CloseTabsDirection` | `id`, `direction` (`before`/`after`) | tab context menu → Delete Multiple Tabs; keeps `id` open |
 | `ReopenClosedTab` | – | Ctrl+Shift+T |
 | `SelectTab` | `id` | tab click, Ctrl+1..9, Ctrl+Tab |
 | `ReorderTab` | `id`, `to_index` | drag-to-reorder |

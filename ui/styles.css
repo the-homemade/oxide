@@ -666,9 +666,30 @@ kbd, .keys kbd {
 .menu-item kbd { border: 0; background: none; padding: 0; font-size: 11px; }
 .menu-item:hover, .menu-item:focus-visible { background: var(--surface-2); outline: none; }
 .menu-item.danger:hover { color: var(--danger); }
+.menu-item.has-submenu { position: relative; }
+.menu-item.has-submenu.open, .menu-item.has-submenu:hover, .menu-item.has-submenu:focus-visible { background: var(--surface-2); }
+.menu-item .menu-chevron { width: 12px; height: 12px; margin-left: auto; color: var(--muted); flex: 0 0 auto; opacity: .75; }
+.menu-item:disabled, .menu-item.disabled {
+  opacity: .42;
+  pointer-events: none;
+  cursor: default;
+}
 .menu-sep { height: 1px; background: var(--border-soft); margin: 5px 6px; }
 .menu-label { padding: 6px 10px 4px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
 .ctx { min-width: 200px; }
+.ctx-submenu {
+  min-width: 210px;
+  z-index: 51;
+}
+.ctx-submenu::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 12px;
+}
+.ctx-submenu:not(.flip-left)::before { left: -12px; }
+.ctx-submenu.flip-left::before { right: -12px; }
 .color-row { display: flex; gap: 8px; padding: 6px 10px 8px; }
 .color-dot { width: 20px; height: 20px; border-radius: 50%; background: var(--sw); }
 .color-dot.active { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--sw); }
