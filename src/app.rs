@@ -1090,7 +1090,7 @@ impl App {
             self.send_settings(wid);
             self.send_themes(wid);
         }
-        self.sync_native_background(wid);
+        self.sync_all_native_backgrounds();
     }
 
     fn reject_private_theme_edit(&mut self, wid: WindowId) -> bool {
@@ -1114,7 +1114,7 @@ impl App {
                 }
                 self.broadcast_settings();
                 self.broadcast_themes();
-                self.sync_native_background(wid);
+                self.sync_all_native_backgrounds();
                 if let Some(w) = self.windows.get_mut(&wid) {
                     w.emit(ChromeEvent::ThemeSaved { theme: theme.clone() });
                     w.emit(ChromeEvent::Toast { message: format!("Saved theme “{}”", theme.name) });
@@ -1207,7 +1207,7 @@ impl App {
                 }
                 self.broadcast_settings();
                 self.broadcast_themes();
-                self.sync_native_background(wid);
+                self.sync_all_native_backgrounds();
                 if let Some(w) = self.windows.get_mut(&wid) {
                     w.emit(ChromeEvent::Toast {
                         message: format!("Imported theme “{}”", theme.name),
@@ -1998,6 +1998,9 @@ impl App {
                             self.broadcast_settings();
                         }
                         self.send_adblock_stats(wid);
+                        if current.active_theme != new.active_theme {
+                            self.sync_all_native_backgrounds();
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "rejected settings update");
@@ -2135,6 +2138,7 @@ impl App {
             }
             IpcCommand::SetChromeOverlay { open, height, full } => {
                 if let Some(w) = self.windows.get_mut(&wid) {
+                    let was_open = w.overlay;
                     w.overlay = open;
                     if open {
                         // Missing `full` with no height is treated as a full overlay so
@@ -2146,7 +2150,9 @@ impl App {
                         } else {
                             height.unwrap_or(0) as f64
                         };
-                        w.overlay_opened_at = Some(Instant::now());
+                        if overlay_opens_fresh(was_open, open) {
+                            w.overlay_opened_at = Some(Instant::now());
+                        }
                     } else {
                         w.overlay_full = false;
                         w.overlay_bottom = 0.0;
@@ -2154,7 +2160,7 @@ impl App {
                     }
                     let cfg = w.config(&self.shared.config).clone();
                     w.relayout(&cfg);
-                    if open {
+                    if overlay_opens_fresh(was_open, open) {
                         let _ = w.chrome.focus();
                     }
                 }
@@ -3322,6 +3328,13 @@ pub fn vault_access_allowed(private: bool) -> bool {
     !vault::private_window_blocks_vault(private)
 }
 
+/// True only on the closed → open overlay transition.
+/// Height/mode updates on an already-open overlay must not reset the dismiss grace timer
+/// or steal focus back to chrome.
+pub fn overlay_opens_fresh(was_open: bool, now_open: bool) -> bool {
+    now_open && !was_open
+}
+
 fn parse_script_json(result: &str) -> Value {
     match serde_json::from_str::<Value>(result) {
         Ok(Value::String(s)) => serde_json::from_str(&s).unwrap_or(json!({})),
@@ -3392,6 +3405,14 @@ pub fn tab_security_state(internal: bool, url: &str) -> crate::url::SecurityStat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_grace_and_focus_only_on_closed_to_open() {
+        assert!(overlay_opens_fresh(false, true));
+        assert!(!overlay_opens_fresh(true, true));
+        assert!(!overlay_opens_fresh(true, false));
+        assert!(!overlay_opens_fresh(false, false));
+    }
 
     #[test]
     fn merge_partial_settings() {

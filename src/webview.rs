@@ -761,10 +761,13 @@ impl WindowHost {
             computed.top_height = chrome_height;
         }
         layout::apply_content_origin(&mut computed, &input, h);
-        // Hide a pane's native webview only for built-in pages or a full-window overlay.
-        // Toolbar popovers keep the live page visible and inset it below the popover.
+        // Hide a pane's native webview for built-in pages, a full-window overlay, or a
+        // toolbar popover that would leave less than 24px of live page.
         // Reader View is per-pane: the other split pane must stay visible.
-        let content_visible = input.show_content && !layout::hides_tab_webviews(&input);
+        let tiny_inset = layout::popover_insets_tabs(&input)
+            && layout::inset_content_too_short(computed.primary.height);
+        let content_visible =
+            input.show_content && !layout::hides_tab_webviews(&input) && !tiny_inset;
         let _ = reader_active;
         // Chrome stays full-window on every layout so WebView2 never has to grow the
         // chrome HWND when a popover opens (that resize flashes white and clips menus).

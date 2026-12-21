@@ -23,6 +23,8 @@ pub const VERTICAL_SIDEBAR_WIDTH: f64 = 232.0;
 pub const VERTICAL_RAIL_WIDTH: f64 = 52.0;
 /// Draggable split divider width in CSS px.
 pub const SPLIT_DIVIDER_WIDTH: f64 = 6.0;
+/// Smallest live-page strip worth keeping under a toolbar popover.
+pub const MIN_INSET_CONTENT_HEIGHT: f64 = 24.0;
 /// Active-pane indicator thickness in CSS px.
 pub const SPLIT_INDICATOR_HEIGHT: f64 = 2.0;
 /// Smallest allowed split ratio (primary pane share).
@@ -183,9 +185,34 @@ pub fn chrome_covers_full_window(_input: &LayoutInput) -> bool {
     true
 }
 
-/// True when native tab webviews must be hidden so a full-window chrome overlay can paint.
+/// True when remaining live-page height is too small to keep a tab webview visible.
+pub fn inset_content_too_short(remaining_height: f64) -> bool {
+    remaining_height < MIN_INSET_CONTENT_HEIGHT
+}
+
+/// Remaining live-page height after applying a toolbar-popover inset.
+pub fn remaining_inset_content_height(input: &LayoutInput) -> f64 {
+    let h = input.window_height.max(1.0);
+    let top = chrome_top_height(
+        input.tab_layout,
+        input.bookmarks_bar,
+        input.find_open,
+        input.split,
+        input.reader_bar,
+    )
+    .min(h - 1.0)
+    .max(1.0);
+    let y = content_origin_y(top, input);
+    (h - y).max(1.0)
+}
+
+/// True when native tab webviews must be hidden so a full-window chrome overlay can paint,
+/// or when a toolbar popover would leave only a tiny sliver of the live page.
 pub fn hides_tab_webviews(input: &LayoutInput) -> bool {
-    input.overlay && input.overlay_full
+    if input.overlay && input.overlay_full {
+        return true;
+    }
+    popover_insets_tabs(input) && inset_content_too_short(remaining_inset_content_height(input))
 }
 
 /// True when a toolbar popover should inset tab webviews instead of hiding them.
@@ -552,6 +579,7 @@ mod tests {
         let r = compute_layout(input);
         assert_eq!(r.primary.y, 399.0);
         assert_eq!(r.primary.height, 1.0);
+        assert!(hides_tab_webviews(&input));
         let no_inset = content_origin_y(
             92.0,
             &LayoutInput {
@@ -562,6 +590,40 @@ mod tests {
             },
         );
         assert_eq!(no_inset, 92.0);
+    }
+
+    #[test]
+    fn tall_popover_hides_tab_when_remaining_page_is_under_24px() {
+        let short = LayoutInput {
+            overlay: true,
+            overlay_full: false,
+            overlay_bottom: 820.0 - 23.0,
+            bookmarks_bar: false,
+            show_content: true,
+            window_height: 820.0,
+            ..LayoutInput::default()
+        };
+        assert_eq!(remaining_inset_content_height(&short), 23.0);
+        assert!(inset_content_too_short(23.0));
+        assert!(hides_tab_webviews(&short));
+
+        let keep = LayoutInput {
+            overlay_bottom: 820.0 - 24.0,
+            ..short
+        };
+        assert_eq!(remaining_inset_content_height(&keep), 24.0);
+        assert!(!inset_content_too_short(24.0));
+        assert!(!hides_tab_webviews(&keep));
+        let kept = compute_layout(keep);
+        assert_eq!(kept.primary.height, 24.0);
+        assert!(!hides_tab_webviews(&LayoutInput {
+            overlay: true,
+            overlay_full: false,
+            overlay_bottom: TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + 220.0,
+            bookmarks_bar: false,
+            show_content: true,
+            ..LayoutInput::default()
+        }));
     }
 
     #[test]
