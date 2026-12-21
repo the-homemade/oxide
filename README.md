@@ -39,9 +39,24 @@ Downloads go to the system Downloads folder.
 |---|---|---|---|
 | Windows 10/11 | WebView2 (Chromium) | **Primary target** | Needs the WebView2 Runtime. It comes preinstalled on Windows 11 and on most up-to-date Windows 10 machines. WebView2 is the only desktop backend where the app can hook every sub-resource request, through the WebView2 `WebResourceRequested` event (`webview2-com` is already a Windows dependency). That hook is what network-level ad blocking needs. |
 | macOS | WKWebView | Secondary, not yet verified | `wry` 0.57 has no API for intercepting sub-resource requests on macOS. Network blocking would need native `WKContentRuleList` integration outside `wry`. Cosmetic (CSS) hiding can still work through injected scripts. |
-| Linux | WebKitGTK 4.1 (via `wry`/`webkit2gtk`) | Secondary, not yet verified | Needs the system libraries `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev` and their runtime packages. `wry` 0.57 has no sub-resource interception API on Linux. WebKitGTK's own content filters are not exposed by `wry`. On Linux, `wry` builds the webview as a GTK child, so the window setup has to use the GTK integration. Wayland support depends on that setup. |
+| Linux | WebKitGTK 4.1 (via `wry`/`webkit2gtk`) | Secondary, not yet verified | Needs the system libraries `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev` and their runtime packages. `wry` 0.57 has no sub-resource interception API on Linux. WebKitGTK's own content filters are not exposed by `wry`. On Linux, `wry` builds the webview as a GTK child, so the window setup has to use the GTK integration. Wayland support depends on that setup. `wry`'s `with_download_started_handler` may not fire on Linux/WebKitGTK, so browser-initiated downloads can land in the working directory instead of `~/Downloads` and `oxide://downloads`. Windows WebView2 remains the primary target. |
 
 **About ad blocking:** `wry` 0.57 does not offer a general "intercept every request" callback on any desktop platform. `src/adblock_engine.rs` decides whether a request should be blocked, but it can only cancel requests where the app installs a platform hook (WebView2 on Windows). On macOS and Linux, only cosmetic filtering can be relied on unless such a hook is added. The UI's `AdblockStats.request_blocking_supported` flag should report this truthfully for each platform.
+
+**About downloads on Linux:** Oxide points native downloads at `~/Downloads` through `wry`'s `with_download_started_handler`. That callback may not fire on Linux/WebKitGTK, so a browser-initiated download can be written to the process working directory and never show up in `~/Downloads` or on `oxide://downloads`. Windows WebView2 remains the primary target, and download handling is verified there.
+
+## CI & Releases
+
+GitHub Actions runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on pushes to `main` and on pull requests that target `main`. CI checks `ui/chrome.js` with `node --check`, then installs stable Rust (the crate requires 1.89 or newer) and runs `cargo test` plus a build on Ubuntu with GTK3 and WebKitGTK 4.1, and on Windows with a `--release` build to confirm the WebView2 target compiles.
+
+To cut a release, push a `v*` tag such as `v0.1.0`:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) then builds `oxide-browser` in `--release` mode for Windows (`x86_64-pc-windows-msvc`) and Linux (`x86_64-unknown-linux-gnu`). Each archive contains the binary, `README.md`, `LICENSE`, the `ui/` and `assets/` files the browser loads at runtime, and a `SHA256SUMS.txt`. The workflow publishes a GitHub Release with `oxide-browser-<version>-windows-x86_64.zip`, `oxide-browser-<version>-linux-x86_64.tar.gz`, and a combined `SHA256SUMS.txt`. Running the Release workflow from the Actions tab (`workflow_dispatch`) builds the same archives and uploads them as workflow artifacts without creating a GitHub Release.
 
 ## Modules
 
