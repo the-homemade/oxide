@@ -1,7 +1,11 @@
 # Rust
 /target/
 **/*.rs.bk
-Cargo.lock
+
+# SQLite
+*.db
+*.db-wal
+*.db-shm
 
 # IDE
 .vscode/
@@ -15,8 +19,3 @@ Thumbs.db
 
 # Logs
 *.log
-
-# Build artifacts
-*.dll
-*.exe
-*.pdb

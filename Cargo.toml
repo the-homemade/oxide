@@ -1,141 +1,42 @@
-[workspace]
-resolver = "2"
-members = [
-    "oxide-core",
-    "oxide-shell",
-    "oxide-webview",
-    "oxide-ipc",
-    # "oxide-engine-wry",  # Disabled: Send/Sync issues with wry WebView on Windows
-    "oxide-engine-cef",
-    # "oxide-ai",  # Removed: will be reimplemented in Phase 2
-    # "oxide-privacy",  # Disabled: needs updates
-    # "oxide-extensions",  # Disabled: needs updates
-    # "oxide-themes",  # Disabled: needs updates
-    # "oxide-config",  # Disabled: needs updates
-    # "oxide-crypto",  # Disabled: needs updates
-    # "oxide-resources",  # Disabled: needs updates
-]
-
 [package]
-name = "oxide"
+name = "oxide-browser"
 version = "0.1.0"
 edition = "2021"
-description = "Oxide Browser - Privacy-focused, AI-enhanced web browser"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/oxide-browser/oxide"
-
-[[bin]]
-name = "oxide"
-path = "src/main.rs"
+rust-version = "1.85"
+description = "Oxide browser MVP: a fast, cozy desktop browser with built-in ad blocking"
+license = "MIT"
 
 [dependencies]
-oxide-core = { path = "oxide-core" }
-oxide-shell = { path = "oxide-shell" }
-oxide-webview = { path = "oxide-webview" }
-oxide-ipc = { path = "oxide-ipc" }
-# oxide-engine-wry = { path = "oxide-engine-wry" }  # Disabled: Send/Sync issues with wry WebView on Windows
-oxide-engine-cef = { path = "oxide-engine-cef" }
-ulid = { workspace = true }
-# oxide-ai = { path = "oxide-ai" }  # Removed: will be reimplemented in Phase 2
-# oxide-privacy = { path = "oxide-privacy" }  # Disabled: needs updates
-# oxide-extensions = { path = "oxide-extensions" }  # Disabled: needs updates
-# oxide-themes = { path = "oxide-themes" }  # Disabled: needs updates
-# oxide-config = { path = "oxide-config" }  # Disabled: needs updates
-# oxide-crypto = { path = "oxide-crypto" }  # Disabled: needs updates
-# oxide-resources = { path = "oxide-resources" }  # Disabled: needs updates
-
-# Re-export workspace dependencies
-tokio = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-anyhow = { workspace = true }
-thiserror = { workspace = true }
-chrono = { workspace = true }
-
-# DPI awareness for Windows (must be set early)
-windows = { version = "0.61", features = ["Win32_UI_HiDpi", "Win32_Foundation"] }
-
-[workspace.dependencies]
-# Async runtime
-tokio = { version = "1.40", features = ["full", "tracing"] }
-
-# Serialization
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+tao = "0.37"
+wry = "0.57"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
+adblock = "0.13"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "5"
+url = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 
-# Config directories
-dirs = "5.0"
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_WinRT",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }
 
-# Logging
-tracing = { version = "0.1", features = ["std"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
-tracing-appender = "0.2"
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
 
-# Error handling
-anyhow = "1.0"
-thiserror = "1.0"
-
-# IPC / Webview
-wry = { version = "0.56", features = ["devtools"] }
-tao = { version = "0.26" }
-http = "1.0"
-
-# Crypto (audited crates only)
-chacha20poly1305 = "0.10"
-argon2 = { version = "0.5", features = ["zeroize"] }
-x25519-dalek = "2.0"
-rand = { version = "0.8", features = ["std"] }
-zeroize = "1.6"
-subtle = "2.5"
-
-# Keyring for OS keychain
-keyring = "4.2"
-
-# Global hotkeys
-global-hotkey = "0.5"
-
-# System info
-sysinfo = "0.30"
-
-# Ad blocking
-adblock = { version = "0.11", features = ["default"] }
-
-# Database - sqlite feature disabled to avoid rmp-serde conflict
-sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "json", "chrono", "uuid"] }
-# sqlite = { version = "0.37", features = ["bundled"] }
-
-# WebAuthn / Passkeys
-webauthn-rs = "0.6"
-
-# BIP39 for recovery mnemonic
-bip39 = "2.2"
-
-# ID generation
-uuid = { version = "1.8", features = ["v4", "v7", "serde"] }
-ulid = "1.0"
-
-# Regex for ad blocking patterns
-regex = "1.10"
-
-# URL parsing
-url = "2.5"
-
-# CSS/HTML parsing for readability
-tl = "0.7"
-selectors = "0.25"
-html5ever = "0.26"
-markup5ever = "0.11"
-
-# Schemars for JSON schema generation (settings UI)
-schemars = "0.8"
-
-# Async traits
-async-trait = "0.1"
-
-# Date/time
-chrono = { version = "0.4", features = ["serde"] }
-
-# Testing
-tempfile = "3.8"
-
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

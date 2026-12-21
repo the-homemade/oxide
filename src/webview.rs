@@ -1,0 +1,1050 @@
+//! Window and multi-webview plumbing on top of \`tao\` + \`wry\`.
+//!
+//! Layout of one browser window:
+//!
+//! * The chrome webview is the only one with an IPC handler. It loads the UI through the
+//!   \`oxide://\` custom protocol, which serves files from \`ui/\` and \`assets/\` only, adds a
+//!   strict Content-Security-Policy, and its navigation handler refuses every URL that is not
+//!   served by that protocol, so it can never load remote content.
+//! * Each tab gets its own content webview, created **without** an IPC handler, so pages
+//!   cannot call the browser's IPC. The chrome webview fills the whole window underneath;
+//!   the active tab's webview is placed on top of the content area.
+//! * When the active tab shows a built-in page (New Tab, Settings, ...) or the chrome opens a
+//!   popover, all content webviews are hidden and the chrome is visible in full.
+//!
+//! Platform notes:
+//! * Windows: child webviews are attached with \`build_as_child\`.
+//! * Linux: child webviews are put into a \`gtk::Fixed\` inside the tao window's default vbox,
+//!   which works on both X11 and Wayland and lets \`set_bounds\` position them.
+//! * macOS: child webviews are attached with \`build_as_child\` (not a target of the MVP).
+
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use tao::dpi::{LogicalPosition, LogicalSize};
+use tao::event_loop::EventLoopWindowTarget;
+use tao::window::{Window, WindowBuilder, WindowId};
+use wry::http::{header, Request, Response, StatusCode};
+use wry::{Rect, WebContext, WebView, WebViewBuilder};
+
+use crate::brand::{BRAND_NAME, SCHEME};
+
+/// Height of the tab strip in CSS px.
+pub const TAB_STRIP_HEIGHT: f64 = 44.0;
+/// Height of the toolbar in CSS px.
+pub const TOOLBAR_HEIGHT: f64 = 48.0;
+/// Height of the bookmarks bar in CSS px.
+pub const BOOKMARKS_BAR_HEIGHT: f64 = 32.0;
+/// Default chrome height without the bookmarks bar.
+pub const DEFAULT_CHROME_HEIGHT: f64 = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT;
+
+/// Content-Security-Policy sent with every UI response.
+pub const CHROME_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data:; font-src 'self' data:; connect-src 'self'; media-src 'none'; object-src 'none'; \
+frame-src 'none'; base-uri 'none'; form-action 'none'";
+
+// ---------------------------------------------------------------------------------------------
+// Asset roots and the oxide:// protocol
+// ---------------------------------------------------------------------------------------------
+
+/// Where the UI files live on disk.
+#[derive(Debug, Clone)]
+pub struct AssetRoots {
+    pub ui: PathBuf,
+    pub assets: PathBuf,
+}
+
+impl AssetRoots {
+    /// Finds the directory that contains \`ui/index.html\`: \`OXIDE_RESOURCE_DIR\`, then the
+    /// current directory, then the executable's directory (and its parents, for dev builds),
+    /// then the compile-time manifest directory.
+    pub fn locate() -> Self {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(dir) = std::env::var("OXIDE_RESOURCE_DIR") {
+            candidates.push(PathBuf::from(dir));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.to_path_buf());
+                if let Some(parent) = dir.parent() {
+                    candidates.push(parent.to_path_buf());
+                    if let Some(gp) = parent.parent() {
+                        candidates.push(gp.to_path_buf());
+                    }
+                }
+            }
+        }
+        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let root = candidates
+            .iter()
+            .find(|c| c.join("ui").join("index.html").is_file())
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        if !root.join("ui").join("index.html").is_file() {
+            tracing::warn!(root = %root.display(), "ui/index.html not found; the browser UI will be blank");
+        }
+        tracing::debug!(root = %root.display(), "UI resource root");
+        Self {
+            ui: root.join("ui"),
+            assets: root.join("assets"),
+        }
+    }
+}
+
+/// URL the chrome webview loads first.
+pub fn chrome_start_url() -> String {
+    format!("{SCHEME}://localhost/ui/index.html")
+}
+
+/// Returns true if \`url\` is served by the internal \`oxide\` protocol.
+///
+/// On Linux/macOS that is \`oxide://...\`. On Windows (and Android) wry maps custom schemes to
+/// \`http://oxide.<host>/...\` (or https when enabled), so those forms are accepted too.
+pub fn is_internal_scheme_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with(&format!("{SCHEME}://"))
+        || lower.starts_with(&format!("http://{SCHEME}."))
+        || lower.starts_with(&format!("https://{SCHEME}."))
+}
+
+/// Navigation policy for the chrome webview: only internal pages may load.
+pub fn chrome_navigation_allowed(url: &str) -> bool {
+    let ok = is_internal_scheme_url(url) || url.trim().eq_ignore_ascii_case("about:blank");
+    if !ok {
+        tracing::warn!(%url, "blocked navigation in the browser UI webview");
+    }
+    ok
+}
+
+/// Extracts the path component from an internal-protocol request URI.
+fn internal_path(uri: &str) -> Option<String> {
+    let parsed = url::Url::parse(uri).ok()?;
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or("");
+    let mut path = parsed.path().to_string();
+    match scheme {
+        s if s == SCHEME => {
+            // oxide://localhost/ui/index.html -> host "localhost"; oxide://settings -> host "settings"
+            if host != "localhost" && !host.is_empty() {
+                path = format!("/{host}{path}");
+            }
+        }
+        "http" | "https" => {
+            let prefix = format!("{SCHEME}.");
+            let rest = host.strip_prefix(&prefix)?;
+            if rest != "localhost" && !rest.is_empty() {
+                path = format!("/{rest}{path}");
+            }
+        }
+        _ => return None,
+    }
+    Some(percent_decode(&path))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let v = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let Some(v) = v {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn mime_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn response(status: StatusCode, mime: &str, body: Vec<u8>) -> Response<Cow<'static, [u8]>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_SECURITY_POLICY, CHROME_CSP)
+        .header("X-Content-Type-Options", "nosniff")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Cow::Owned(body))
+        .unwrap_or_else(|_| Response::new(Cow::Owned(Vec::new())))
+}
+
+const INTERNAL_PAGES: &[&str] = &["newtab", "settings", "history", "bookmarks", "downloads"];
+
+/// Resolves an internal path to a file inside \`ui/\` or \`assets/\`. Rejects traversal.
+pub fn resolve_internal_file(roots: &AssetRoots, path: &str) -> Option<PathBuf> {
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let trimmed = path.trim_start_matches('/');
+    let first = trimmed.split('/').next().unwrap_or("");
+    let (base, rel): (&PathBuf, &str) = if trimmed.is_empty() || trimmed == "ui" {
+        (&roots.ui, "index.html")
+    } else if let Some(rest) = trimmed.strip_prefix("ui/") {
+        (&roots.ui, if rest.is_empty() { "index.html" } else { rest })
+    } else if let Some(rest) = trimmed.strip_prefix("assets/") {
+        (&roots.assets, rest)
+    } else if INTERNAL_PAGES.contains(&first) {
+        (&roots.ui, "index.html")
+    } else {
+        // Bare file names such as /styles.css resolve inside ui/.
+        (&roots.ui, trimmed)
+    };
+    let rel_path = Path::new(rel);
+    if rel.is_empty()
+        || rel_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let full = base.join(rel_path);
+    // Canonicalize to defeat symlinks pointing outside the roots.
+    let canon = full.canonicalize().ok()?;
+    let base_canon = base.canonicalize().ok()?;
+    if !canon.starts_with(&base_canon) || !canon.is_file() {
+        return None;
+    }
+    Some(canon)
+}
+
+/// Handles one \`oxide://\` request.
+pub fn handle_internal_request(
+    roots: &AssetRoots,
+    request: &Request<Vec<u8>>,
+) -> Response<Cow<'static, [u8]>> {
+    let uri = request.uri().to_string();
+    let Some(path) = internal_path(&uri) else {
+        return response(StatusCode::FORBIDDEN, "text/plain", b"forbidden".to_vec());
+    };
+    match resolve_internal_file(roots, &path) {
+        Some(file) => match std::fs::read(&file) {
+            Ok(bytes) => response(StatusCode::OK, mime_for(&file), bytes),
+            Err(e) => {
+                tracing::warn!(file = %file.display(), error = %e, "failed to read UI asset");
+                response(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec())
+            }
+        },
+        None => {
+            tracing::debug!(%uri, "internal asset not found or refused");
+            response(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keyboard shortcuts
+// ---------------------------------------------------------------------------------------------
+
+/// Browser shortcuts handled by the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    NewTab,
+    CloseTab,
+    ReopenClosedTab,
+    NextTab,
+    PrevTab,
+    /// Ctrl+1 .. Ctrl+9
+    SelectTabNumber(u8),
+    Find,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    FocusAddressBar,
+    Back,
+    Forward,
+    Reload,
+    Bookmark,
+    History,
+    Downloads,
+    NewWindow,
+    NewPrivateWindow,
+}
+
+/// Matches a key press given modifier state and a key name.
+///
+/// \`key\` is the lowercase key name: "t", "1", "tab", "f5", "arrowleft", "+", "=", "-", "0".
+pub fn match_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<Shortcut> {
+    let key = key.to_lowercase();
+    if alt && !ctrl {
+        return match key.as_str() {
+            "arrowleft" | "left" => Some(Shortcut::Back),
+            "arrowright" | "right" => Some(Shortcut::Forward),
+            _ => None,
+        };
+    }
+    if key == "f5" {
+        return Some(Shortcut::Reload);
+    }
+    if !ctrl || alt {
+        return None;
+    }
+    Some(match key.as_str() {
+        "t" if shift => Shortcut::ReopenClosedTab,
+        "t" => Shortcut::NewTab,
+        "w" | "f4" if !shift || key == "w" => Shortcut::CloseTab,
+        "tab" if shift => Shortcut::PrevTab,
+        "tab" => Shortcut::NextTab,
+        "f" => Shortcut::Find,
+        "+" | "=" | "plus" | "equal" => Shortcut::ZoomIn,
+        "-" | "_" | "minus" => Shortcut::ZoomOut,
+        "0" | "kp_0" => Shortcut::ZoomReset,
+        "l" => Shortcut::FocusAddressBar,
+        "r" => Shortcut::Reload,
+        "d" => Shortcut::Bookmark,
+        "h" => Shortcut::History,
+        "j" => Shortcut::Downloads,
+        "n" if shift => Shortcut::NewPrivateWindow,
+        "n" => Shortcut::NewWindow,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && k != "0" => {
+            Shortcut::SelectTabNumber(k.as_bytes()[0] - b'0')
+        }
+        _ => return None,
+    })
+}
+
+thread_local! {
+    static CURRENT_MODIFIERS: std::cell::Cell<tao::keyboard::ModifiersState> =
+        const { std::cell::Cell::new(tao::keyboard::ModifiersState::empty()) };
+}
+
+/// Remembers the current modifier state (tao delivers it separately from key presses).
+pub fn set_modifiers(m: tao::keyboard::ModifiersState) {
+    CURRENT_MODIFIERS.with(|c| c.set(m));
+}
+
+/// Matches a tao key event (used when the window receives the key).
+pub fn shortcut_from_tao(event: &tao::event::KeyEvent) -> Option<Shortcut> {
+    use tao::keyboard::Key;
+    let key = match event.logical_key {
+        Key::Character(c) => c.to_string(),
+        Key::Tab => "tab".to_string(),
+        Key::ArrowLeft => "arrowleft".to_string(),
+        Key::ArrowRight => "arrowright".to_string(),
+        Key::F5 => "f5".to_string(),
+        _ => return None,
+    };
+    let m = CURRENT_MODIFIERS.with(|m| m.get());
+    match_shortcut(
+        m.control_key() || m.super_key(),
+        m.shift_key(),
+        m.alt_key(),
+        &key,
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Events from webviews to the app
+// ---------------------------------------------------------------------------------------------
+
+/// Events the webviews send back to the app.
+#[derive(Debug, Clone)]
+pub enum HostEvent {
+    /// Raw IPC payload from the chrome webview of \`window\`.
+    Ipc { window: WindowId, body: String },
+    PageLoad { window: WindowId, tab: u64, started: bool, url: String },
+    TitleChanged { window: WindowId, tab: u64, title: String },
+    Favicon { window: WindowId, tab: u64, href: String },
+    /// A page asked to open a new window (target=_blank / window.open).
+    OpenInNewTab { window: WindowId, url: String },
+    DownloadStarted { window: WindowId, url: String, path: PathBuf },
+    DownloadFinished { window: WindowId, url: String, path: Option<PathBuf>, success: bool },
+    Shortcut { window: WindowId, shortcut: Shortcut },
+    /// Windows only: a request was blocked by the ad blocker.
+    RequestBlocked { window: WindowId, tab: u64 },
+}
+
+pub type EventSink = dyn Fn(HostEvent) + Send + Sync + 'static;
+
+/// Decides whether a request from a tab should be blocked. Arguments: request URL, source URL.
+pub type BlockDecider = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// Hooks for a tab's network requests.
+#[derive(Clone, Default)]
+pub struct RequestHooks {
+    pub should_block: Option<BlockDecider>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Window host
+// ---------------------------------------------------------------------------------------------
+
+/// Per-window native container.
+pub struct WindowHost {
+    pub window: Window,
+    #[cfg(target_os = "linux")]
+    fixed: gtk::Fixed,
+}
+
+impl WindowHost {
+    pub fn create<T: 'static>(
+        target: &EventLoopWindowTarget<T>,
+        private: bool,
+    ) -> Result<Self, String> {
+        let title = if private {
+            format!("{BRAND_NAME} (Private)")
+        } else {
+            BRAND_NAME.to_string()
+        };
+        let window = WindowBuilder::new()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(1280.0, 820.0))
+            .with_min_inner_size(LogicalSize::new(480.0, 320.0))
+            .build(target)
+            .map_err(|e| format!("could not create window: {e}"))?;
+
+        #[cfg(target_os = "linux")]
+        let fixed = {
+            use gtk::prelude::*;
+            use tao::platform::unix::WindowExtUnix;
+            let fixed = gtk::Fixed::new();
+            match window.default_vbox() {
+                Some(vbox) => vbox.pack_start(&fixed, true, true, 0),
+                None => window.gtk_window().add(&fixed),
+            }
+            fixed.show_all();
+            fixed
+        };
+
+        Ok(Self {
+            window,
+            #[cfg(target_os = "linux")]
+            fixed,
+        })
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    /// Inner size in logical pixels.
+    pub fn logical_inner_size(&self) -> (f64, f64) {
+        let size = self
+            .window
+            .inner_size()
+            .to_logical::<f64>(self.window.scale_factor());
+        (size.width, size.height)
+    }
+
+    fn attach(&self, builder: WebViewBuilder<'_>) -> wry::Result<WebView> {
+        #[cfg(target_os = "linux")]
+        {
+            use wry::WebViewBuilderExtUnix;
+            builder.build_gtk(&self.fixed)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            builder.build_as_child(&self.window)
+        }
+    }
+
+    /// Creates the chrome (browser UI) webview. This is the only webview with an IPC handler.
+    pub fn build_chrome(
+        &self,
+        context: &mut WebContext,
+        roots: AssetRoots,
+        sink: Arc<EventSink>,
+        window_id: WindowId,
+        private: bool,
+    ) -> wry::Result<WebView> {
+        let roots = Arc::new(roots);
+        let builder = WebViewBuilder::new_with_web_context(context)
+            .with_custom_protocol(SCHEME.to_string(), move |_id, request| {
+                handle_internal_request(&roots, &request)
+            })
+            .with_url(chrome_start_url())
+            .with_navigation_handler(|url: String| chrome_navigation_allowed(&url))
+            .with_new_window_req_handler(|url, _| {
+                tracing::warn!(%url, "blocked window.open from the browser UI");
+                wry::NewWindowResponse::Deny
+            })
+            .with_ipc_handler(move |req: Request<String>| {
+                sink(HostEvent::Ipc {
+                    window: window_id,
+                    body: req.body().clone(),
+                });
+            })
+            // The chrome itself is part of the private session too, so nothing it caches is kept.
+            .with_incognito(private)
+            .with_background_color((0x1E, 0x15, 0x10, 0xFF))
+            .with_hotkeys_zoom(false)
+            .with_devtools(cfg!(debug_assertions))
+            .with_clipboard(true)
+            .with_bounds(self.full_rect());
+        // The chrome UI handles most shortcuts itself in JS (ui/chrome.js keydown
+        // listener). Hooking those natively as well would run them twice (e.g. Ctrl+T
+        // opening two tabs), so only shortcuts the UI does not handle are forwarded.
+        let view = self.attach(builder)?;
+        platform::attach_chrome_shortcuts(&view, window_id);
+        Ok(view)
+    }
+
+    /// Creates a content webview for a tab. **No IPC handler is attached.**
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_tab(
+        &self,
+        context: &mut WebContext,
+        tab: u64,
+        url: &str,
+        window_id: WindowId,
+        private: bool,
+        sink: Arc<EventSink>,
+        hooks: RequestHooks,
+        download_dir: PathBuf,
+    ) -> wry::Result<WebView> {
+        let s1 = sink.clone();
+        let s2 = sink.clone();
+        let s3 = sink.clone();
+        let s4 = sink.clone();
+        let s5 = sink.clone();
+        let builder = WebViewBuilder::new_with_web_context(context)
+            .with_url(if url.is_empty() { "about:blank" } else { url })
+            .with_incognito(private)
+            .with_background_color((0x1E, 0x15, 0x10, 0xFF))
+            .with_hotkeys_zoom(true)
+            .with_clipboard(true)
+            .with_devtools(cfg!(debug_assertions))
+            .with_navigation_handler(move |target| {
+                // Pages must not navigate themselves into the internal UI origin.
+                let internal = is_internal_scheme_url(&target);
+                if internal {
+                    tracing::warn!(url = %target, "blocked page navigation to internal UI scheme");
+                }
+                !internal
+            })
+            .with_on_page_load_handler(move |ev, url| {
+                s1(HostEvent::PageLoad {
+                    window: window_id,
+                    tab,
+                    started: matches!(ev, wry::PageLoadEvent::Started),
+                    url,
+                });
+            })
+            .with_document_title_changed_handler(move |title| {
+                s2(HostEvent::TitleChanged { window: window_id, tab, title });
+            })
+            .with_new_window_req_handler(move |url, _| {
+                s3(HostEvent::OpenInNewTab { window: window_id, url });
+                wry::NewWindowResponse::Deny
+            })
+            .with_download_started_handler(move |url, path| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_else(|| "download".into());
+                let dest = unique_download_path(&download_dir, &name);
+                s4(HostEvent::DownloadStarted { window: window_id, url, path: dest.clone() });
+                *path = dest;
+                true
+            })
+            .with_download_completed_handler(move |url, path, success| {
+                s5(HostEvent::DownloadFinished { window: window_id, url, path, success });
+            })
+            .with_visible(false)
+            .with_bounds(self.content_rect(DEFAULT_CHROME_HEIGHT));
+        let view = self.attach(builder)?;
+        platform::attach_shortcuts(&view, window_id);
+        platform::install_request_blocking(&view, tab, window_id, sink, hooks);
+        Ok(view)
+    }
+
+    pub fn full_rect(&self) -> Rect {
+        let (w, h) = self.logical_inner_size();
+        Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(w.max(1.0), h.max(1.0)).into(),
+        }
+    }
+
+    pub fn content_rect(&self, top: f64) -> Rect {
+        let (w, h) = self.logical_inner_size();
+        Rect {
+            position: LogicalPosition::new(0.0, top).into(),
+            size: LogicalSize::new(w.max(1.0), (h - top).max(1.0)).into(),
+        }
+    }
+
+    /// Lays out the chrome and tab webviews.
+    ///
+    /// * \`show_content\`: the active tab shows a web page (otherwise the chrome shows a
+    ///   built-in page and fills the window).
+    /// * \`overlay\`: the chrome has a popover/menu open and must be drawn over the page.
+    pub fn layout(
+        &self,
+        chrome: &WebView,
+        tabs: &[(u64, &WebView)],
+        active: Option<u64>,
+        chrome_height: f64,
+        show_content: bool,
+        overlay: bool,
+    ) {
+        let (w, _) = self.logical_inner_size();
+        let content_visible = show_content && !overlay;
+        let chrome_rect = if content_visible {
+            Rect {
+                position: LogicalPosition::new(0.0, 0.0).into(),
+                size: LogicalSize::new(w.max(1.0), chrome_height.max(1.0)).into(),
+            }
+        } else {
+            self.full_rect()
+        };
+        if let Err(e) = chrome.set_bounds(chrome_rect) {
+            tracing::debug!(error = %e, "chrome set_bounds failed");
+        }
+        let content = self.content_rect(chrome_height);
+        for (id, view) in tabs {
+            let visible = content_visible && Some(*id) == active;
+            let _ = view.set_bounds(content);
+            let _ = view.set_visible(visible);
+        }
+    }
+}
+
+/// Picks a non-existing path in \`dir\` by adding " (n)" before the extension.
+pub fn unique_download_path(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = Path::new(name);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = p
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
+    for n in 1..10_000 {
+        let c = dir.join(format!("{stem} ({n}){ext}"));
+        if !c.exists() {
+            return c;
+        }
+    }
+    candidate
+}
+
+/// JS run in a tab to discover its favicon; the result comes back through
+/// \`evaluate_script_with_callback\` as a JSON string.
+pub const FAVICON_PROBE_JS: &str = "(function(){try{var l=document.querySelector(\"link[rel~='icon'],link[rel='shortcut icon'],link[rel='apple-touch-icon']\");var h=l&&l.href?l.href:(location.origin&&location.origin!=='null'?location.origin+'/favicon.ico':'');return h||'';}catch(e){return '';}})()";
+
+/// Find-in-page script.
+pub fn find_script(query: &str, forward: bool) -> String {
+    let q = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "window.find({q}, false, {}, true, false, true, false);",
+        !forward
+    )
+}
+
+pub const FIND_CLEAR_JS: &str =
+    "(function(){try{var s=window.getSelection();if(s){s.removeAllRanges();}}catch(e){}})();";
+
+pub const STOP_JS: &str = "window.stop();";
+
+/// Cosmetic CSS injection used on every platform after page load.
+pub fn inject_cosmetic_css(view: &WebView, css: &str) {
+    if css.trim().is_empty() {
+        return;
+    }
+    let css_json = serde_json::to_string(css).unwrap_or_else(|_| "\"\"".into());
+    let js = format!(
+        "(function(){{var c={css_json};var s=document.getElementById('__oxide_cosmetic');\
+if(!s){{s=document.createElement('style');s.id='__oxide_cosmetic';\
+(document.head||document.documentElement).appendChild(s);}}s.textContent=c;}})();"
+    );
+    if let Err(e) = view.evaluate_script(&js) {
+        tracing::debug!(error = %e, "cosmetic injection failed");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shortcut delivery from native webviews
+// ---------------------------------------------------------------------------------------------
+
+static SHORTCUT_SENDER: std::sync::OnceLock<Box<dyn Fn(WindowId, Shortcut) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Installs the callback used to deliver shortcuts captured inside webviews to the app.
+pub fn set_shortcut_sender(f: impl Fn(WindowId, Shortcut) + Send + Sync + 'static) {
+    let _ = SHORTCUT_SENDER.set(Box::new(f));
+}
+
+/// True for shortcuts that `ui/chrome.js` handles itself when the chrome has focus.
+fn handled_by_chrome_js(s: Shortcut) -> bool {
+    !matches!(
+        s,
+        Shortcut::ZoomIn
+            | Shortcut::ZoomOut
+            | Shortcut::ZoomReset
+            | Shortcut::NewWindow
+            | Shortcut::NewPrivateWindow
+    )
+}
+
+fn deliver_shortcut(window: WindowId, s: Shortcut) -> bool {
+    match SHORTCUT_SENDER.get() {
+        Some(sender) => {
+            sender(window, s);
+            true
+        }
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Platform hooks
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use gtk::prelude::*;
+    use wry::WebViewExtUnix;
+
+    pub fn attach_chrome_shortcuts(view: &WebView, window: WindowId) {
+        attach(view, window, true);
+    }
+
+    pub fn attach_shortcuts(view: &WebView, window: WindowId) {
+        attach(view, window, false);
+    }
+
+    fn attach(view: &WebView, window: WindowId, chrome: bool) {
+        let widget = view.webview();
+        widget.connect_key_press_event(move |_, event| {
+            use gtk::gdk::ModifierType;
+            let state = event.state();
+            let name = event.keyval().name().map(|n| n.to_string()).unwrap_or_default();
+            let (key, iso_shift) = match name.as_str() {
+                "ISO_Left_Tab" => ("tab".to_string(), true),
+                "Left" => ("arrowleft".to_string(), false),
+                "Right" => ("arrowright".to_string(), false),
+                other => (other.to_string(), false),
+            };
+            let shift = iso_shift || state.contains(ModifierType::SHIFT_MASK);
+            if let Some(shortcut) = match_shortcut(
+                state.contains(ModifierType::CONTROL_MASK),
+                shift,
+                state.contains(ModifierType::MOD1_MASK),
+                &key,
+            ) {
+                if !(chrome && handled_by_chrome_js(shortcut)) && deliver_shortcut(window, shortcut) {
+                    return gtk::glib::Propagation::Stop;
+                }
+            }
+            gtk::glib::Propagation::Proceed
+        });
+    }
+
+    pub fn install_request_blocking(
+        _view: &WebView,
+        _tab: u64,
+        _window_id: WindowId,
+        _sink: Arc<EventSink>,
+        _hooks: RequestHooks,
+    ) {
+        // wry exposes no per-request hook on WebKitGTK; cosmetic filtering is applied after load.
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::*;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2Environment, ICoreWebView2WebResourceRequest,
+        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    };
+    use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, WebResourceRequestedEventHandler};
+    use windows::core::{w, PWSTR};
+    use wry::WebViewExtWindows;
+
+    thread_local! {
+        static ENV: std::cell::RefCell<Option<ICoreWebView2Environment>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub fn attach_chrome_shortcuts(view: &WebView, window: WindowId) {
+        attach_accel(view, window, true);
+    }
+
+    pub fn attach_shortcuts(view: &WebView, window: WindowId) {
+        attach_accel(view, window, false);
+    }
+
+    fn attach_accel(view: &WebView, window: WindowId, chrome: bool) {
+        ENV.with(|e| *e.borrow_mut() = Some(view.environment()));
+        let controller = view.controller();
+        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_c, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+            // SAFETY: COM out-pointer to a local; called on the UI thread by WebView2.
+            unsafe { args.KeyEventKind(&mut kind)? };
+            if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+            {
+                return Ok(());
+            }
+            let mut vk = 0u32;
+            // SAFETY: COM out-pointer to a local.
+            unsafe { args.VirtualKey(&mut vk)? };
+            if let Some(sc) = shortcut_from_vk(vk) {
+                if !(chrome && handled_by_chrome_js(sc)) && deliver_shortcut(window, sc) {
+                    // SAFETY: COM setter on a live args object.
+                    unsafe { args.SetHandled(true)? };
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        // SAFETY: COM event registration on the UI thread; WebView2 keeps the handler alive.
+        if let Err(e) = unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) } {
+            tracing::warn!(error = %e, "could not install accelerator key handler");
+        }
+    }
+
+    fn key_down(vk: u16) -> bool {
+        // SAFETY: GetKeyState is a pure user32 query taking no pointers.
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(vk as i32) < 0 }
+    }
+
+    fn shortcut_from_vk(vk: u32) -> Option<Shortcut> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
+        let ctrl = key_down(VK_CONTROL.0);
+        let shift = key_down(VK_SHIFT.0);
+        let alt = key_down(VK_MENU.0);
+        let key = match vk {
+            0x09 => "tab".to_string(),
+            0x25 => "arrowleft".to_string(),
+            0x27 => "arrowright".to_string(),
+            0x74 => "f5".to_string(),
+            0xBB | 0x6B => "=".to_string(),
+            0xBD | 0x6D => "-".to_string(),
+            0x30..=0x39 => ((b'0' + (vk - 0x30) as u8) as char).to_string(),
+            0x60..=0x69 => ((b'0' + (vk - 0x60) as u8) as char).to_string(),
+            0x41..=0x5A => ((b'a' + (vk - 0x41) as u8) as char).to_string(),
+            _ => return None,
+        };
+        match_shortcut(ctrl, shift, alt, &key)
+    }
+
+    fn read_pwstr(p: PWSTR) -> String {
+        take_pwstr(p)
+    }
+
+    fn request_uri(req: &ICoreWebView2WebResourceRequest) -> Option<String> {
+        let mut p = PWSTR::null();
+        // SAFETY: valid out-pointer; WebView2 allocates with CoTaskMemAlloc and take_pwstr frees it.
+        unsafe { req.Uri(&mut p) }.ok()?;
+        Some(read_pwstr(p))
+    }
+
+    fn page_source(webview: &ICoreWebView2) -> String {
+        let mut p = PWSTR::null();
+        // SAFETY: valid out-pointer; freed by take_pwstr.
+        if unsafe { webview.Source(&mut p) }.is_ok() {
+            read_pwstr(p)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Installs WebView2 \`WebResourceRequested\` interception for ad blocking.
+    pub fn install_request_blocking(
+        view: &WebView,
+        tab: u64,
+        window_id: WindowId,
+        sink: Arc<EventSink>,
+        hooks: RequestHooks,
+    ) {
+        let Some(decider) = hooks.should_block.clone() else {
+            return;
+        };
+        let webview = view.webview();
+        ENV.with(|e| *e.borrow_mut() = Some(view.environment()));
+        let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
+            let Some(args) = args else { return Ok(()) };
+            // SAFETY: COM getter on a live args object supplied by WebView2.
+            let Ok(req) = (unsafe { args.Request() }) else {
+                return Ok(());
+            };
+            let Some(uri) = request_uri(&req) else {
+                return Ok(());
+            };
+            if is_internal_scheme_url(&uri) {
+                return Ok(());
+            }
+            let source = sender.as_ref().map(page_source).unwrap_or_default();
+            if decider(&uri, &source) {
+                let env = ENV.with(|e| e.borrow().clone());
+                if let Some(env) = env {
+                    // SAFETY: COM call creating a response object owned by this thread.
+                    let resp = unsafe {
+                        env.CreateWebResourceResponse(None, 403, w!("Blocked by Oxide"), w!(""))
+                    };
+                    if let Ok(resp) = resp {
+                        // SAFETY: COM setter on a live args object.
+                        unsafe { args.SetResponse(&resp)? };
+                    }
+                }
+                sink(HostEvent::RequestBlocked { window: window_id, tab });
+            }
+            Ok(())
+        }));
+        // SAFETY: COM registration on the UI thread that owns the webview; the handler is kept
+        // alive by WebView2 until the webview is destroyed.
+        let res = unsafe {
+            webview
+                .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
+                .and_then(|_| {
+                    let mut token = 0i64;
+                    webview.add_WebResourceRequested(&handler, &mut token)
+                })
+        };
+        if let Err(e) = res {
+            tracing::warn!(error = %e, "could not install WebView2 request filter");
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+mod platform {
+    use super::*;
+
+    pub fn attach_chrome_shortcuts(_view: &WebView, _window: WindowId) {}
+
+    pub fn attach_shortcuts(_view: &WebView, _window: WindowId) {
+        tracing::debug!("keyboard shortcuts inside webviews are not wired on this OS");
+    }
+
+    pub fn install_request_blocking(
+        _view: &WebView,
+        _tab: u64,
+        _window_id: WindowId,
+        _sink: Arc<EventSink>,
+        _hooks: RequestHooks,
+    ) {
+    }
+}
+
+/// True when requests can be blocked before they load on this platform.
+pub const fn request_blocking_supported() -> bool {
+    cfg!(target_os = "windows")
+}
+
+/// Logs once whether request blocking is available on this platform.
+pub fn log_blocking_support() {
+    if request_blocking_supported() {
+        tracing::info!("ad blocker: request blocking via WebView2 WebResourceRequested is enabled");
+    } else {
+        tracing::warn!(
+            "ad blocker: request blocking before load is only implemented on Windows (WebView2) in the MVP; \
+             on this OS only cosmetic (element-hiding) rules are applied by script injection"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_navigation_policy() {
+        assert!(chrome_navigation_allowed("oxide://localhost/ui/index.html"));
+        assert!(chrome_navigation_allowed("http://oxide.localhost/ui/index.html"));
+        assert!(chrome_navigation_allowed("about:blank"));
+        assert!(!chrome_navigation_allowed("https://example.com/"));
+        assert!(!chrome_navigation_allowed("file:///etc/passwd"));
+        assert!(!chrome_navigation_allowed("http://example.org/"));
+        assert!(!chrome_navigation_allowed("javascript:alert(1)"));
+        assert!(!chrome_navigation_allowed("data:text/html,hi"));
+    }
+
+    #[test]
+    fn internal_paths_are_extracted() {
+        assert_eq!(internal_path("oxide://localhost/ui/index.html").as_deref(), Some("/ui/index.html"));
+        assert_eq!(internal_path("http://oxide.localhost/assets/logo.svg").as_deref(), Some("/assets/logo.svg"));
+        assert_eq!(internal_path("oxide://settings").as_deref(), Some("/settings"));
+        assert_eq!(internal_path("https://example.com/x"), None);
+    }
+
+    #[test]
+    fn serves_ui_and_blocks_traversal() {
+        let roots = AssetRoots::locate();
+        if !roots.ui.join("index.html").is_file() {
+            return;
+        }
+        assert!(resolve_internal_file(&roots, "/ui/index.html").is_some());
+        assert!(resolve_internal_file(&roots, "/settings").is_some());
+        assert!(resolve_internal_file(&roots, "/ui/../../Cargo.toml").is_none());
+        assert!(resolve_internal_file(&roots, "/assets/../Cargo.toml").is_none());
+        assert!(resolve_internal_file(&roots, "/../Cargo.toml").is_none());
+        assert!(resolve_internal_file(&roots, "/ui/..%2f..%2fCargo.toml").is_none());
+    }
+
+    #[test]
+    fn shortcuts() {
+        assert_eq!(match_shortcut(true, false, false, "t"), Some(Shortcut::NewTab));
+        assert_eq!(match_shortcut(true, true, false, "t"), Some(Shortcut::ReopenClosedTab));
+        assert_eq!(match_shortcut(true, true, false, "T"), Some(Shortcut::ReopenClosedTab));
+        assert_eq!(match_shortcut(true, false, false, "w"), Some(Shortcut::CloseTab));
+        assert_eq!(match_shortcut(true, false, false, "Tab"), Some(Shortcut::NextTab));
+        assert_eq!(match_shortcut(true, true, false, "tab"), Some(Shortcut::PrevTab));
+        assert_eq!(match_shortcut(true, false, false, "3"), Some(Shortcut::SelectTabNumber(3)));
+        assert_eq!(match_shortcut(true, false, false, "9"), Some(Shortcut::SelectTabNumber(9)));
+        assert_eq!(match_shortcut(true, true, false, "="), Some(Shortcut::ZoomIn));
+        assert_eq!(match_shortcut(true, false, false, "+"), Some(Shortcut::ZoomIn));
+        assert_eq!(match_shortcut(true, false, false, "-"), Some(Shortcut::ZoomOut));
+        assert_eq!(match_shortcut(true, false, false, "0"), Some(Shortcut::ZoomReset));
+        assert_eq!(match_shortcut(true, false, false, "l"), Some(Shortcut::FocusAddressBar));
+        assert_eq!(match_shortcut(true, false, false, "f"), Some(Shortcut::Find));
+        assert_eq!(match_shortcut(false, false, true, "arrowleft"), Some(Shortcut::Back));
+        assert_eq!(match_shortcut(false, false, true, "ArrowRight"), Some(Shortcut::Forward));
+        assert_eq!(match_shortcut(false, false, false, "F5"), Some(Shortcut::Reload));
+        assert_eq!(match_shortcut(false, false, false, "t"), None);
+    }
+
+    #[test]
+    fn download_names_do_not_overwrite() {
+        let dir = std::env::temp_dir().join(format!("oxide-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let p = unique_download_path(&dir, std::ffi::OsStr::new("a.txt"));
+        assert_eq!(p.file_name().unwrap(), "a (1).txt");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+

@@ -1,352 +1,70 @@
-# oxide browser
+# Oxide Browser
 
-> a privacy-focused web browser built with rust, cef/webview2, and a modern webview ui.
+Oxide is a small desktop web browser written in Rust. It uses [`tao`](https://crates.io/crates/tao) for windows and [`wry`](https://crates.io/crates/wry) to embed each platform's native webview. It does not ship its own rendering engine: pages are rendered by WebView2 on Windows, WKWebView on macOS and WebKitGTK on Linux.
 
-[![rust](https://img.shields.io/badge/rust-1.75+-orange.svg)](https://www.rust-lang.org)
-[![license](https://img.shields.io/badge/license-mit%2Fapache--2.0-blue.svg)](license)
-[![build](https://img.shields.io/badge/build-passing-brightgreen.svg)]()
+Planned MVP features: tabs (including a private window), an address bar that tells URLs from searches, bookmarks with a bookmarks bar, history with "most visited" tiles on New Tab, session restore, built-in ad and tracker blocking (EasyList + EasyPrivacy), downloads, and TOML settings.
 
----
+> **Status:** early MVP. Check the feature list below against what actually builds before relying on any of it.
 
-## features
+## Branding
 
-### phase 1 — core browser
-- **multi-tab browsing** with drag-to-reorder, pinning, muting, groups
-- **address bar** with search suggestions, bookmarks, site info
-- **sidebar** with workspaces, messengers, music, reading list, history, downloads, extensions
-- **new tab page** with quick links, recent history, search
-- **command bar** (ctrl+k) for rapid actions
+The product name is defined in one place, `src/brand.rs` (`BRAND_NAME`, currently `"Oxide"`), together with `BRAND_WORDMARK`, `BRAND_TAG`, `SCHEME` (`oxide`, used for `oxide://` internal pages) and `APP_DIR_NAME`. The small brand tag `{th}` (`BRAND_TAG`) is drawn in the **VCR OSD Mono** font, which is bundled at `assets/fonts/VCR_OSD_Mono.ttf`. The logo is `assets/logo.svg`.
 
-### phase 2 — branding
-- **"th" vcr osd mark** in phosphor green (#00ff41)
-- **warm autumn dark theme** with css custom properties
-- **system font stack** with inter fallback
+## Build & run
 
-### phase 3 — privacy & security (in progress)
-- **ad blocker** — easylist/easyprivacy request interception
-- **vault** — encrypted credential storage (passwords, cards, passkeys)
-- **sync** — end-to-end encrypted cloud sync
-- **panic lock** — emergency hotkey (clears session, locks vault)
-
-### phase 4 — extras (planned)
-- **extensions api** (manifest v3 compatible)
-- **theme engine** with marketplace
-- **mobile companion** (react native)
-
----
-
-## architecture
-
-```
-oxide/
-├── oxide-core/          # core types, config, ipc protocol, engine trait
-├── oxide-shell/         # window management (wry/tao), ipc handler, hotkeys
-├── oxide-engine-cef/    # cef engine implementation (stub)
-├── oxide-engine-wry/    # wry/webview2 engine (disabled: send/sync issues)
-├── oxide-webview/       # browser ui (html/css/js — runs in webview)
-├── oxide-ipc/           # ipc runtime (invoke, events, channels)
-├── oxide-privacy/       # ad blocker, vault, sync, panic lock (phase 3)
-├── oxide-extensions/    # extensions framework (phase 4)
-├── oxide-themes/        # theme engine (phase 4)
-└── oxide-crypto/        # cryptographic primitives
-```
-
-### tech stack
-
-| layer | technology |
-|-------|------------|
-| language | rust 2021 edition |
-| async runtime | tokio |
-| windowing | wry (webview2 on windows) + tao |
-| web engine | cef (primary) / webview2 (fallback) |
-| ui | html5 + css variables + vanilla js (es modules) |
-| config | toml + serde |
-| logging | tracing + tracing-subscriber |
-| crypto | chacha20poly1305, argon2, x25519-dalek |
-
----
-
-## quick start
-
-### prerequisites
-- **rust 1.75+** (`rustup update`)
-- **windows 10/11** (webview2 runtime required)
-- **visual studio build tools** (for cef linking)
-
-### build & run
-```bash
-# clone
-git clone https://github.com/your-org/oxide.git
-cd oxide
-
-# build (debug)
-cargo build --bin oxide
-
-# run
-cargo run --bin oxide
-
-# release build
-cargo build --release --bin oxide
-./target/release/oxide
-```
-
-### configuration
-config file: `%appdata%\oxide\config.toml` (windows) / `~/.config/oxide/config.toml` (linux/macos)
-
-```toml
-# example config.toml
-[window]
-width = 1280
-height = 800
-tab_bar_position = "top"
-
-[theme]
-name = "autumn"
-custom_css = ""
-
-[privacy]
-adblock_enabled = true
-adblock_lists = ["easylist", "easyprivacy"]
-panic_lock_hotkey = "ctrl+shift+x"
-
-[sync]
-enabled = false
-endpoint = "https://sync.oxide-browser.org"
-```
-
----
-
-## theming (css variables)
-
-oxide uses a **css custom property** theme system. the default **autumn dark** theme:
-
-```css
-/* themes/autumn.css */
-:root {
-  /* base */
-  --bg-primary: #1a1612;
-  --bg-secondary: #231d18;
-  --bg-tertiary: #2d251f;
-  --bg-hover: #3a3028;
-  --bg-active: #45382e;
-
-  /* text */
-  --fg-primary: #f5ede3;
-  --fg-secondary: #d4c4b0;
-  --fg-muted: #9a8a7a;
-  --fg-inverse: #1a1612;
-
-  /* accent (phosphor green) */
-  --accent-primary: #00ff41;
-  --accent-secondary: #00cc33;
-  --accent-muted: #004411;
-  --accent-glow: rgba(0, 255, 65, 0.4);
-
-  /* semantic */
-  --border-primary: #3a3028;
-  --border-focus: #00ff41;
-  --danger: #ff3333;
-  --warning: #ffaa00;
-  --success: #00cc66;
-  --info: #0099ff;
-
-  /* shadows & effects */
-  --shadow-sm: 0 1px 2px rgba(0,0,0,0.3);
-  --shadow-md: 0 4px 12px rgba(0,0,0,0.4);
-  --shadow-lg: 0 8px 24px rgba(0,0,0,0.5);
-  --glow-accent: 0 0 12px var(--accent-glow);
-
-  /* typography */
-  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-  --font-mono: "JetBrains Mono", "Fira Code", Consolas, monospace;
-  --font-vcr: "VCR OSD Mono", "VT323", monospace;
-
-  /* spacing */
-  --space-xs: 2px;
-  --space-sm: 4px;
-  --space-md: 8px;
-  --space-lg: 12px;
-  --space-xl: 16px;
-  --space-2xl: 24px;
-
-  /* radius */
-  --radius-sm: 3px;
-  --radius-md: 6px;
-  --radius-lg: 10px;
-  --radius-full: 9999px;
-
-  /* transitions */
-  --transition-fast: 80ms ease;
-  --transition-normal: 160ms ease;
-  --transition-slow: 240ms ease;
-
-  /* z-index */
-  --z-dropdown: 100;
-  --z-modal: 200;
-  --z-toast: 300;
-  --z-tooltip: 400;
-}
-
-/* brand mark — "th" in vcr osd */
-.brand-mark {
-  font-family: var(--font-vcr);
-  font-size: 1.125rem;
-  font-weight: 400;
-  color: var(--accent-primary);
-  text-shadow: var(--glow-accent);
-  letter-spacing: -0.02em;
-  user-select: none;
-}
-```
-
-### adding a custom theme
-1. create `themes/my-theme.css` with your `:root` overrides
-2. add to `index.html`:
-   ```html
-   <link rel="stylesheet" id="theme-stylesheet" href="themes/my-theme.css">
-   ```
-3. switch via settings → appearance → theme
-
----
-
-## keyboard shortcuts
-
-| shortcut | action |
-|----------|--------|
-| `ctrl+t` | new tab |
-| `ctrl+w` | close tab |
-| `ctrl+shift+t` | reopen closed tab |
-| `ctrl+tab` / `ctrl+shift+tab` | next / previous tab |
-| `ctrl+1-9` | switch to tab 1-9 |
-| `ctrl+l` | focus address bar |
-| `ctrl+k` | open command bar |
-| `ctrl+shift+b` | toggle sidebar |
-| `ctrl+h` | open history panel |
-| `ctrl+j` | open downloads panel |
-| `ctrl+shift+x` | **panic lock** (phase 3) |
-| `f5` / `ctrl+r` | reload |
-| `ctrl+shift+i` | devtools |
-
----
-
-## development
-
-### project structure (key files)
-```
-oxide-webview/
-├── index.html           # main html structure
-├── app.js               # app entry point, state, initialization
-├── ipc.js               # ipc bridge (window.__oxide_invoke)
-├── tabs.js              # tab strip management
-├── navigation.js        # address bar, navigation
-├── sidebar.js           # sidebar panels
-├── themes.js            # theme switching
-├── shortcuts.js         # keyboard shortcuts
-├── styles/
-│   ├── main.css         # core styles (css variables)
-│   └── components.css   # component styles
-└── themes/
-    ├── autumn.css       # default warm dark theme
-    └── ...
-```
-
-### ipc protocol (webview ↔ rust)
-```javascript
-// webview → rust (invoke)
-await window.oxide.invoke('TabCreate', { window_id, config });
-await window.oxide.invoke('Navigate', { window_id, tab_id, url: 'https://example.com' });
-
-// rust → webview (events)
-window.__oxide_on('TabCreated', (data) => { ... });
-window.__oxide_on('NavigationComplete', (data) => { ... });
-```
-
-### adding a new ipc command
-1. **define** in `oxide-core/src/ipc.rs` → `IpcCommand` enum
-2. **handle** in `oxide-shell/src/ipc_handler.rs` → `handle_command`
-3. **expose** in `oxide-webview/ipc.js` → `window.oxide.<command>`
-4. **call** from ui: `await window.oxide.invoke('CommandName', { ... })`
-
----
-
-## testing
+Requirements: a current stable Rust toolchain, plus the platform webview described below. The crate declares `rust-version = "1.85"`, but `Cargo.lock` has at times resolved dependencies that need Rust 1.86–1.88 or newer (for example `icu_*`, `idna_adapter` and `field-offset`). If the build fails with "requires rustc …", use a newer stable toolchain or pin those crates to older versions.
 
 ```bash
-# unit tests
-cargo test --workspace
-
-# integration tests (requires running browser)
-cargo test --test integration -- --nocapture
-
-# lint
-cargo clippy --workspace -- -D warnings
-
-# format
-cargo fmt --all --check
+cargo build            # debug build
+cargo build --release  # optimized build
+cargo run              # build and launch
+cargo test             # unit tests
 ```
 
----
+### Where files are stored
 
-## release
+`directories::ProjectDirs` picks the folders, using `APP_DIR_NAME` (`oxide-browser`):
 
-### windows (msi installer)
-```bash
-cargo install cargo-wix
-cargo wix --bin oxide
-```
+| | Settings (`config.toml`) | Data (`oxide.db`, `adblock/`) |
+|---|---|---|
+| Windows | `%APPDATA%\oxide-browser\config\` | `%APPDATA%\oxide-browser\data\` |
+| macOS | `~/Library/Application Support/oxide-browser/` | `~/Library/Application Support/oxide-browser/` |
+| Linux | `$XDG_CONFIG_HOME/oxide-browser/` (usually `~/.config/oxide-browser/`) | `$XDG_DATA_HOME/oxide-browser/` (usually `~/.local/share/oxide-browser/`) |
 
-### portable zip
-```bash
-cargo build --release --bin oxide
-# package target/release/oxide.exe with oxide-webview/ assets
-```
+Downloads go to the system Downloads folder.
 
----
+## OS support
 
-## contributing
+| OS | Webview | Status | Notes and limits |
+|---|---|---|---|
+| Windows 10/11 | WebView2 (Chromium) | **Primary target** | Needs the WebView2 Runtime. It comes preinstalled on Windows 11 and on most up-to-date Windows 10 machines. WebView2 is the only desktop backend where the app can hook every sub-resource request, through the WebView2 `WebResourceRequested` event (`webview2-com` is already a Windows dependency). That hook is what network-level ad blocking needs. |
+| macOS | WKWebView | Secondary, not yet verified | `wry` 0.57 has no API for intercepting sub-resource requests on macOS. Network blocking would need native `WKContentRuleList` integration outside `wry`. Cosmetic (CSS) hiding can still work through injected scripts. |
+| Linux | WebKitGTK 4.1 (via `wry`/`webkit2gtk`) | Secondary, not yet verified | Needs the system libraries `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev` and their runtime packages. `wry` 0.57 has no sub-resource interception API on Linux. WebKitGTK's own content filters are not exposed by `wry`. On Linux, `wry` builds the webview as a GTK child, so the window setup has to use the GTK integration. Wayland support depends on that setup. |
 
-1. fork the repository
-2. create a feature branch: `git checkout -b feature/amazing-feature`
-3. commit changes: `git commit -m 'feat: add amazing feature'`
-4. push: `git push origin feature/amazing-feature`
-5. open a pull request
+**About ad blocking:** `wry` 0.57 does not offer a general "intercept every request" callback on any desktop platform. `src/adblock_engine.rs` decides whether a request should be blocked, but it can only cancel requests where the app installs a platform hook (WebView2 on Windows). On macOS and Linux, only cosmetic filtering can be relied on unless such a hook is added. The UI's `AdblockStats.request_blocking_supported` flag should report this truthfully for each platform.
 
-### commit convention (conventional commits)
-```
-feat:     new feature
-fix:      bug fix
-docs:     documentation only
-style:    formatting, missing semicolons, etc.
-refactor: code change that neither fixes a bug nor adds a feature
-perf:     performance improvement
-test:     adding missing tests
-chore:    maintenance tasks
-```
+## Modules
 
-example: `git commit -m 'feat(privacy): implement ad blocker request interception'`
+| File | Purpose |
+|---|---|
+| `src/config.rs` | TOML settings, search engines, ad-block allowlist helpers, OS paths |
+| `src/storage.rs` | SQLite bookmarks, history, top sites, session restore |
+| `src/url.rs` | Address-bar resolution (URL vs search), `oxide://` pages, security state |
+| `src/adblock_engine.rs` | `adblock`-crate engine, list updater, allowlist, daily counter |
+| `src/downloads.rs` | Download tracking, filename sanitizing, collision-free paths |
 
----
+## Manual test checklist
 
-## license
+- [ ] **Navigation:** `example.com` loads `https://example.com/`. `rust lang` searches with the selected engine. `localhost:3000` works. With HTTPS-only on, `http://example.com` becomes `https://`. The lock icon shows for HTTPS, and `oxide://settings` shows as internal.
+- [ ] **Tabs & private window:** open, close, reorder and switch tabs. Reopen a closed tab. A private window does not write history or session data.
+- [ ] **Bookmarks & bar:** star a page and unstar it. The bookmark appears on the bookmarks bar. Toggle the bar in Settings. Delete a bookmark from the Bookmarks page.
+- [ ] **History & top sites:** visited pages show up in History. Search and clear history both work. New Tab tiles show the most visited sites and never list `oxide://` pages.
+- [ ] **Session restore:** with startup set to "continue", quit with several tabs open and relaunch. The same tabs come back. With "new tab", a fresh New Tab opens.
+- [ ] **Ad block:** the shield shows the blocked count for the page and for today. Turn the master switch off, and ads load again. Turn blocking off for one site, and it stays off after a restart. Disconnect from the network and relaunch: blocking still works from the cache or the built-in rules.
+- [ ] **Downloads:** download a file. It lands in the Downloads folder. Downloading the same file again creates `name (1).ext`. The Downloads page lists it.
+- [ ] **Settings persistence:** change the search engine, accent, zoom, bookmarks bar, ad block and HTTPS-only settings, then restart. All of them are kept.
 
-dual-licensed under **mit or apache-2.0** at your option.
+## Known issues
 
-see [license-mit](license-mit) and [license-apache](license-apache).
-
----
-
-## acknowledgments
-
-- [wry](https://github.com/tauri-apps/wry) — webview abstraction
-- [tao](https://github.com/tauri-apps/tao) — window event loop
-- [cef](https://bitbucket.org/chromiumembedded/cef) — chromium embedded framework
-- [vcr osd mono](https://www.dafont.com/vcr-osd-mono.font) — brand font
-- [phosphor icons](https://phosphoricons.com/) — icon inspiration
-
----
-
-<div align="center">
-  <span class="brand-mark">th</span>
-  <br>
-  <sub>built with rust</sub>
-</div>
+- **Rust version:** see Requirements above. Use a recent stable toolchain.
+- **`AdblockEngine` is not `Send`/`Sync`.** `adblock` 0.13 is built with its default `single-thread` feature. Code that puts it in an `Arc<Mutex<_>>` or moves it to another thread will not compile; keep it on the UI thread, e.g. in an `Rc<RefCell<_>>`. Alternatively, disable that feature in `Cargo.toml`: `adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }`. The crate's README says this makes `Engine` `Send + Sync`.
