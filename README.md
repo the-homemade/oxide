@@ -2,7 +2,13 @@
 
 Oxide is a small desktop web browser written in Rust. It uses [`tao`](https://crates.io/crates/tao) for windows and [`wry`](https://crates.io/crates/wry) to embed each platform's native webview. It does not ship its own rendering engine: pages are rendered by WebView2 on Windows, WKWebView on macOS and WebKitGTK on Linux.
 
-Planned MVP features: tabs (including a private window), an address bar that tells URLs from searches, bookmarks with a bookmarks bar, history with "most visited" tiles on New Tab, session restore, built-in ad and tracker blocking (EasyList + EasyPrivacy), downloads, and TOML settings.
+MVP features: tabs (including a private window), an address bar that tells URLs from searches, bookmarks with a bookmarks bar, history with "most visited" tiles on New Tab, session restore, built-in ad and tracker blocking (EasyList + EasyPrivacy), downloads, and TOML settings.
+
+Power-user layout features (no AI, no telemetry):
+
+- **Vertical Tabs** — switch the tab strip to a 232 px left sidebar (collapsible to a 52 px icon rail). Toggle in Settings → Appearance, the toolbar / `...` menu, or `Ctrl+Shift+V`.
+- **Split View** — show two tabs side by side, with a draggable divider, pane focus, Swap Panes, and Close Split. Toggle with the split toolbar button, the `...` menu, or `Ctrl+Shift+S`.
+- **Reader View** — distraction-free article view for `http://` / `https://` pages, with font, size, and column-width controls. Toggle with the book icon in the address bar or `Ctrl+Alt+R`.
 
 > **Status:** early MVP. Check the feature list below against what actually builds before relying on any of it.
 
@@ -32,6 +38,21 @@ cargo test             # unit tests
 | Linux | `$XDG_CONFIG_HOME/oxide-browser/` (usually `~/.config/oxide-browser/`) | `$XDG_DATA_HOME/oxide-browser/` (usually `~/.local/share/oxide-browser/`) |
 
 Downloads go to the system Downloads folder.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+T` | New tab |
+| `Ctrl+W` | Close tab |
+| `Ctrl+Shift+T` | Reopen closed tab |
+| `Ctrl+Shift+V` | Toggle Vertical Tabs |
+| `Ctrl+Shift+S` | Toggle Split View |
+| `Ctrl+Alt+R` | Toggle Reader View |
+| `Ctrl+Shift+B` | Show / hide bookmarks bar |
+| `Ctrl+L` | Focus address bar |
+| `Ctrl+F` | Find in page |
+| `Ctrl+,` | Settings |
 
 ## OS support
 
@@ -65,8 +86,10 @@ git push origin v0.1.0
 | `src/app.rs` | Window/tab coordinator, IPC routing, private-window policy, session restore |
 | `src/webview.rs` | `tao` + `wry` windows, chrome/tab webviews, `oxide://` protocol, download hooks |
 | `src/ipc.rs` | Typed chrome ↔ Rust IPC commands and events |
-| `src/tabs.rs` | Tab strip state, per-tab back/forward history, internal pages |
-| `src/config.rs` | TOML settings, search engines, ad-block allowlist helpers, OS paths |
+| `src/tabs.rs` | Tab strip state, split-view panes, per-tab back/forward history, internal pages |
+| `src/layout.rs` | Chrome, vertical-sidebar, and split-pane bounds math |
+| `src/reader.rs` | Reader View extraction helpers and HTML sanitization |
+| `src/config.rs` | TOML settings, search engines, tab layout, ad-block allowlist helpers, OS paths |
 | `src/storage.rs` | SQLite bookmarks, history, top sites, session restore |
 | `src/url.rs` | Address-bar resolution (URL vs search), scheme allowlist, `oxide://` pages, security state |
 | `src/adblock_engine.rs` | `adblock`-crate engine, list updater, allowlist, daily counter |
@@ -85,7 +108,10 @@ The chrome webview is the only view with an IPC handler. It loads the UI through
 - [ ] **Session restore:** with startup set to "continue", quit with several tabs open and relaunch. The same tabs come back. With "new tab", a fresh New Tab opens.
 - [ ] **Ad block:** the shield shows the blocked count for the page and for today. Turn the master switch off, and ads load again. Turn blocking off for one site, and it stays off after a restart. Disconnect from the network and relaunch: blocking still works from the cache or the built-in rules.
 - [ ] **Downloads:** download a file. It lands in the Downloads folder. Downloading the same file again creates `name (1).ext`. The Downloads page lists it.
-- [ ] **Settings persistence:** change the search engine, accent, zoom, bookmarks bar, ad block and HTTPS-only settings, then restart. All of them are kept.
+- [ ] **Settings persistence:** change the search engine, accent, zoom, bookmarks bar, tab layout, ad block and HTTPS-only settings, then restart. All of them are kept.
+- [ ] **Vertical tabs:** `Ctrl+Shift+V` hides the top tab strip and shows the left sidebar. Collapse it to the icon rail. Tab webviews sit to the right of the sidebar with no overlap. The Private badge stays visible.
+- [ ] **Split view:** `Ctrl+Shift+S` opens a second pane. Click a pane to focus it (accent indicator). Drag the divider, double-click to reset 50/50, Swap Panes, Close Split. Closing either split tab exits split cleanly.
+- [ ] **Reader View:** on an article page, `Ctrl+Alt+R` or the book icon opens Reader View. Change font, size, and width, then Exit Reader View to restore the live page.
 
 ## Known issues
 

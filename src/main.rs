@@ -7,6 +7,8 @@ mod brand;
 mod config;
 mod downloads;
 mod ipc;
+mod layout;
+mod reader;
 mod storage;
 mod tabs;
 mod url;

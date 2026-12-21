@@ -1,0 +1,421 @@
+//! Pure layout math for chrome, vertical tabs, and split view.
+//!
+//! These helpers do not touch native windows, so unit tests can assert bounds
+//! for horizontal and vertical tab layouts, collapsed rails, and split panes.
+
+use crate::config::TabLayout;
+
+/// Height of the tab strip in CSS px (horizontal layout only).
+pub const TAB_STRIP_HEIGHT: f64 = 44.0;
+/// Height of the toolbar in CSS px.
+pub const TOOLBAR_HEIGHT: f64 = 48.0;
+/// Height of the bookmarks bar in CSS px.
+pub const BOOKMARKS_BAR_HEIGHT: f64 = 32.0;
+/// Height of the find-in-page bar in CSS px.
+pub const FIND_BAR_HEIGHT: f64 = 42.0;
+/// Height of the split-view control bar in CSS px.
+pub const SPLIT_BAR_HEIGHT: f64 = 28.0;
+/// Height of the reader toolbar in CSS px.
+pub const READER_BAR_HEIGHT: f64 = 40.0;
+/// Expanded vertical-tabs sidebar width in CSS px.
+pub const VERTICAL_SIDEBAR_WIDTH: f64 = 232.0;
+/// Collapsed vertical-tabs icon rail width in CSS px.
+pub const VERTICAL_RAIL_WIDTH: f64 = 52.0;
+/// Draggable split divider width in CSS px.
+pub const SPLIT_DIVIDER_WIDTH: f64 = 6.0;
+/// Active-pane indicator thickness in CSS px.
+pub const SPLIT_INDICATOR_HEIGHT: f64 = 2.0;
+/// Smallest allowed split ratio (primary pane share).
+pub const MIN_SPLIT_RATIO: f64 = 0.25;
+/// Largest allowed split ratio (primary pane share).
+pub const MAX_SPLIT_RATIO: f64 = 0.75;
+/// Default 50/50 split.
+pub const DEFAULT_SPLIT_RATIO: f64 = 0.5;
+
+/// Axis-aligned rectangle in logical (CSS) pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl LayoutRect {
+    pub fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width: width.max(1.0),
+            height: height.max(1.0),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn bottom(self) -> f64 {
+        self.y + self.height
+    }
+
+    /// True if the two rectangles share any interior area.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn overlaps(self, other: Self) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+}
+
+/// Inputs that affect chrome and content bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutInput {
+    pub window_width: f64,
+    pub window_height: f64,
+    pub tab_layout: TabLayout,
+    pub sidebar_collapsed: bool,
+    pub bookmarks_bar: bool,
+    pub find_open: bool,
+    pub split: bool,
+    pub split_ratio: f64,
+    pub reader_bar: bool,
+    /// Active tab is a web page (tab webview visible).
+    pub show_content: bool,
+    /// Chrome overlay (menu/popover) covers the page.
+    pub overlay: bool,
+}
+
+impl Default for LayoutInput {
+    fn default() -> Self {
+        Self {
+            window_width: 1280.0,
+            window_height: 820.0,
+            tab_layout: TabLayout::Horizontal,
+            sidebar_collapsed: false,
+            bookmarks_bar: true,
+            find_open: false,
+            split: false,
+            split_ratio: DEFAULT_SPLIT_RATIO,
+            reader_bar: false,
+            show_content: true,
+            overlay: false,
+        }
+    }
+}
+
+/// Computed chrome and pane rectangles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutResult {
+    pub chrome: LayoutRect,
+    pub chrome_full_window: bool,
+    pub top_height: f64,
+    pub sidebar_width: f64,
+    pub content: LayoutRect,
+    pub primary: LayoutRect,
+    pub secondary: Option<LayoutRect>,
+    pub divider: Option<LayoutRect>,
+}
+
+/// Clamps a split ratio into `0.25..=0.75`. Non-finite values become `0.5`.
+pub fn clamp_split_ratio(ratio: f64) -> f64 {
+    if ratio.is_finite() {
+        ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+    } else {
+        DEFAULT_SPLIT_RATIO
+    }
+}
+
+/// Sidebar width for the current tab layout.
+pub fn sidebar_width(layout: TabLayout, collapsed: bool) -> f64 {
+    match layout {
+        TabLayout::Horizontal => 0.0,
+        TabLayout::Vertical if collapsed => VERTICAL_RAIL_WIDTH,
+        TabLayout::Vertical => VERTICAL_SIDEBAR_WIDTH,
+    }
+}
+
+/// Height of the top chrome (toolbar row stack). Horizontal layout includes the tab strip.
+pub fn chrome_top_height(
+    layout: TabLayout,
+    bookmarks_bar: bool,
+    find_open: bool,
+    split: bool,
+    reader_bar: bool,
+) -> f64 {
+    let mut h = TOOLBAR_HEIGHT;
+    if layout == TabLayout::Horizontal {
+        h += TAB_STRIP_HEIGHT;
+    }
+    if bookmarks_bar {
+        h += BOOKMARKS_BAR_HEIGHT;
+    }
+    if find_open {
+        h += FIND_BAR_HEIGHT;
+    }
+    if split {
+        h += SPLIT_BAR_HEIGHT + SPLIT_INDICATOR_HEIGHT;
+    }
+    if reader_bar {
+        h += READER_BAR_HEIGHT;
+    }
+    h
+}
+
+/// True when chrome must fill the window so the sidebar, divider, or overlay can paint.
+pub fn chrome_covers_full_window(input: &LayoutInput) -> bool {
+    input.overlay
+        || !input.show_content
+        || input.tab_layout == TabLayout::Vertical
+        || input.split
+        || input.reader_bar
+}
+
+/// Computes chrome and tab-webview bounds for one window.
+pub fn compute_layout(input: LayoutInput) -> LayoutResult {
+    let w = input.window_width.max(1.0);
+    let h = input.window_height.max(1.0);
+    let sidebar = sidebar_width(input.tab_layout, input.sidebar_collapsed);
+    let top = chrome_top_height(
+        input.tab_layout,
+        input.bookmarks_bar,
+        input.find_open,
+        input.split,
+        input.reader_bar,
+    )
+    .min(h - 1.0)
+    .max(1.0);
+    let full = chrome_covers_full_window(&input);
+    let chrome = if full {
+        LayoutRect::new(0.0, 0.0, w, h)
+    } else {
+        LayoutRect::new(0.0, 0.0, w, top)
+    };
+
+    let content_x = sidebar;
+    let content_y = top;
+    let content_w = (w - sidebar).max(1.0);
+    let content_h = (h - top).max(1.0);
+    let content = LayoutRect::new(content_x, content_y, content_w, content_h);
+
+    if input.split && input.show_content && !input.overlay {
+        let ratio = clamp_split_ratio(input.split_ratio);
+        let usable = (content_w - SPLIT_DIVIDER_WIDTH).max(2.0);
+        let primary_w = (usable * ratio).max(1.0);
+        let secondary_w = (usable - primary_w).max(1.0);
+        let primary = LayoutRect::new(content_x, content_y, primary_w, content_h);
+        let divider = LayoutRect::new(content_x + primary_w, content_y, SPLIT_DIVIDER_WIDTH, content_h);
+        let secondary = LayoutRect::new(
+            content_x + primary_w + SPLIT_DIVIDER_WIDTH,
+            content_y,
+            secondary_w,
+            content_h,
+        );
+        LayoutResult {
+            chrome,
+            chrome_full_window: full,
+            top_height: top,
+            sidebar_width: sidebar,
+            content,
+            primary,
+            secondary: Some(secondary),
+            divider: Some(divider),
+        }
+    } else {
+        LayoutResult {
+            chrome,
+            chrome_full_window: full,
+            top_height: top,
+            sidebar_width: sidebar,
+            content,
+            primary: content,
+            secondary: None,
+            divider: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_split_ratio_bounds_and_nan() {
+        assert_eq!(clamp_split_ratio(0.5), 0.5);
+        assert_eq!(clamp_split_ratio(0.1), MIN_SPLIT_RATIO);
+        assert_eq!(clamp_split_ratio(0.9), MAX_SPLIT_RATIO);
+        assert_eq!(clamp_split_ratio(f64::NAN), DEFAULT_SPLIT_RATIO);
+        assert_eq!(clamp_split_ratio(f64::INFINITY), DEFAULT_SPLIT_RATIO);
+    }
+
+    #[test]
+    fn horizontal_single_pane_matches_classic_chrome() {
+        let r = compute_layout(LayoutInput {
+            bookmarks_bar: true,
+            find_open: false,
+            show_content: true,
+            overlay: false,
+            ..LayoutInput::default()
+        });
+        assert_eq!(r.sidebar_width, 0.0);
+        assert_eq!(r.top_height, TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + BOOKMARKS_BAR_HEIGHT);
+        assert!(!r.chrome_full_window);
+        assert_eq!(r.chrome.height, r.top_height);
+        assert_eq!(r.primary.x, 0.0);
+        assert_eq!(r.primary.y, r.top_height);
+        assert_eq!(r.primary.width, 1280.0);
+        assert!(r.secondary.is_none());
+        assert!(!r.primary.overlaps(LayoutRect::new(0.0, 0.0, 1280.0, r.top_height)));
+    }
+
+    #[test]
+    fn vertical_sidebar_offsets_content_without_overlap() {
+        let r = compute_layout(LayoutInput {
+            tab_layout: TabLayout::Vertical,
+            sidebar_collapsed: false,
+            bookmarks_bar: false,
+            show_content: true,
+            ..LayoutInput::default()
+        });
+        assert_eq!(r.sidebar_width, VERTICAL_SIDEBAR_WIDTH);
+        assert_eq!(r.top_height, TOOLBAR_HEIGHT);
+        assert!(r.chrome_full_window);
+        assert_eq!(r.primary.x, VERTICAL_SIDEBAR_WIDTH);
+        assert_eq!(r.primary.y, TOOLBAR_HEIGHT);
+        assert_eq!(r.primary.width, 1280.0 - VERTICAL_SIDEBAR_WIDTH);
+        let sidebar = LayoutRect::new(0.0, 0.0, VERTICAL_SIDEBAR_WIDTH, 820.0);
+        assert!(!r.primary.overlaps(sidebar));
+        let toolbar = LayoutRect::new(0.0, 0.0, 1280.0, TOOLBAR_HEIGHT);
+        assert!(!r.primary.overlaps(toolbar));
+    }
+
+    #[test]
+    fn collapsed_vertical_rail_is_52px() {
+        let r = compute_layout(LayoutInput {
+            tab_layout: TabLayout::Vertical,
+            sidebar_collapsed: true,
+            bookmarks_bar: false,
+            ..LayoutInput::default()
+        });
+        assert_eq!(r.sidebar_width, VERTICAL_RAIL_WIDTH);
+        assert_eq!(r.primary.x, VERTICAL_RAIL_WIDTH);
+        assert_eq!(sidebar_width(TabLayout::Vertical, true), 52.0);
+        assert_eq!(sidebar_width(TabLayout::Vertical, false), 232.0);
+        assert_eq!(sidebar_width(TabLayout::Horizontal, false), 0.0);
+    }
+
+    #[test]
+    fn split_bounds_horizontal_and_vertical() {
+        let h = compute_layout(LayoutInput {
+            split: true,
+            split_ratio: 0.5,
+            bookmarks_bar: false,
+            show_content: true,
+            ..LayoutInput::default()
+        });
+        assert!(h.chrome_full_window);
+        let secondary = h.secondary.expect("secondary pane");
+        let divider = h.divider.expect("divider");
+        assert_eq!(h.primary.y, h.top_height);
+        assert_eq!(secondary.y, h.top_height);
+        assert!(!h.primary.overlaps(secondary));
+        assert!(!h.primary.overlaps(divider));
+        assert!(!secondary.overlaps(divider));
+        assert!((h.primary.width - secondary.width).abs() < 1.5);
+
+        let v = compute_layout(LayoutInput {
+            tab_layout: TabLayout::Vertical,
+            split: true,
+            split_ratio: 0.4,
+            bookmarks_bar: true,
+            find_open: true,
+            show_content: true,
+            ..LayoutInput::default()
+        });
+        let v_sec = v.secondary.expect("vertical secondary");
+        assert_eq!(v.primary.x, VERTICAL_SIDEBAR_WIDTH);
+        assert!(v_sec.x > v.primary.x);
+        assert!(!v.primary.overlaps(v_sec));
+        let sidebar = LayoutRect::new(0.0, 0.0, VERTICAL_SIDEBAR_WIDTH, 820.0);
+        assert!(!v.primary.overlaps(sidebar));
+        assert!(!v_sec.overlaps(sidebar));
+        assert_eq!(
+            v.top_height,
+            TOOLBAR_HEIGHT
+                + BOOKMARKS_BAR_HEIGHT
+                + FIND_BAR_HEIGHT
+                + SPLIT_BAR_HEIGHT
+                + SPLIT_INDICATOR_HEIGHT
+        );
+    }
+
+    #[test]
+    fn split_ratio_is_applied_and_clamped() {
+        let r = compute_layout(LayoutInput {
+            split: true,
+            split_ratio: 0.1,
+            bookmarks_bar: false,
+            ..LayoutInput::default()
+        });
+        let usable = 1280.0 - SPLIT_DIVIDER_WIDTH;
+        assert!((r.primary.width - usable * MIN_SPLIT_RATIO).abs() < 1.0);
+    }
+
+    #[test]
+    fn overlay_and_internal_pages_expand_chrome() {
+        let overlay = compute_layout(LayoutInput {
+            overlay: true,
+            show_content: true,
+            bookmarks_bar: false,
+            ..LayoutInput::default()
+        });
+        assert!(overlay.chrome_full_window);
+        let internal = compute_layout(LayoutInput {
+            show_content: false,
+            bookmarks_bar: false,
+            ..LayoutInput::default()
+        });
+        assert!(internal.chrome_full_window);
+        assert_eq!(internal.chrome.height, 820.0);
+    }
+
+    #[test]
+    fn split_geometry_is_kept_when_reader_bar_is_on() {
+        let r = compute_layout(LayoutInput {
+            split: true,
+            split_ratio: 0.5,
+            reader_bar: true,
+            bookmarks_bar: false,
+            show_content: true,
+            overlay: false,
+            ..LayoutInput::default()
+        });
+        let secondary = r.secondary.expect("split panes remain when one pane is in reader view");
+        assert!(r.divider.is_some());
+        assert!(!r.primary.overlaps(secondary));
+        assert!(r.chrome_full_window);
+        assert_eq!(
+            r.top_height,
+            TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + SPLIT_BAR_HEIGHT + SPLIT_INDICATOR_HEIGHT + READER_BAR_HEIGHT
+        );
+    }
+
+    #[test]
+    fn horizontal_chrome_keeps_tab_strip_after_split_closes() {
+        let open = chrome_top_height(TabLayout::Horizontal, true, false, true, false);
+        let closed = chrome_top_height(TabLayout::Horizontal, true, false, false, false);
+        assert_eq!(open - closed, SPLIT_BAR_HEIGHT + SPLIT_INDICATOR_HEIGHT);
+        assert_eq!(closed, TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + BOOKMARKS_BAR_HEIGHT);
+        assert!(closed >= TAB_STRIP_HEIGHT);
+    }
+
+    #[test]
+    fn find_bar_increases_top_height() {
+        let closed = chrome_top_height(TabLayout::Horizontal, true, false, false, false);
+        let open = chrome_top_height(TabLayout::Horizontal, true, true, false, false);
+        assert_eq!(open - closed, FIND_BAR_HEIGHT);
+    }
+}

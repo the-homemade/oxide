@@ -189,6 +189,46 @@ impl<'de> Deserialize<'de> for SearchEngine {
     }
 }
 
+/// Tab strip orientation. Default: [`TabLayout::Horizontal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TabLayout {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+impl TabLayout {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "horizontal" | "top" => Some(Self::Horizontal),
+            "vertical" | "side" | "sidebar" => Some(Self::Vertical),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+        }
+    }
+
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Vertical)
+    }
+}
+
+impl<'de> Deserialize<'de> for TabLayout {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        TabLayout::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("unknown tab layout: {s}")))
+    }
+}
+
 /// What to show when the browser starts. Default: [`StartupBehavior::Continue`]
 /// ("Continue where I left off").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -292,6 +332,10 @@ pub struct Config {
     /// Sites (normalized hostnames) where ad blocking is disabled.
     pub adblock_allowlist: Vec<String>,
     pub https_only: bool,
+    /// Horizontal tab strip (default) or vertical sidebar.
+    pub tab_layout: TabLayout,
+    /// When vertical tabs are on, collapse the sidebar to a 52 px icon rail.
+    pub vertical_sidebar_collapsed: bool,
 }
 
 impl Default for Config {
@@ -305,6 +349,8 @@ impl Default for Config {
             adblock_enabled: true,
             adblock_allowlist: Vec::new(),
             https_only: false,
+            tab_layout: TabLayout::Horizontal,
+            vertical_sidebar_collapsed: false,
         }
     }
 }
@@ -400,7 +446,7 @@ impl Config {
     }
 
     /// Removes a site from the ad-block allowlist. Returns true if it was present.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn allowlist_remove(&mut self, site: &str) -> bool {
         let Some(n) = normalize_site(site) else {
             return false;
@@ -470,6 +516,46 @@ mod tests {
         assert!(c.adblock_enabled);
         assert!(c.adblock_allowlist.is_empty());
         assert!(!c.https_only);
+        assert_eq!(c.tab_layout, TabLayout::Horizontal);
+        assert!(!c.vertical_sidebar_collapsed);
+    }
+
+    #[test]
+    fn tab_layout_defaults_and_round_trip() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.tab_layout, TabLayout::Horizontal);
+        assert!(!c.vertical_sidebar_collapsed);
+
+        let c: Config = toml::from_str(
+            "tab_layout = \"vertical\"\nvertical_sidebar_collapsed = true\n",
+        )
+        .unwrap();
+        assert_eq!(c.tab_layout, TabLayout::Vertical);
+        assert!(c.vertical_sidebar_collapsed);
+
+        let c: Config = toml::from_str("tab_layout = \"Horizontal\"").unwrap();
+        assert_eq!(c.tab_layout, TabLayout::Horizontal);
+        assert!(toml::from_str::<Config>("tab_layout = \"diagonal\"").is_err());
+
+        let path = temp_path("tablayout");
+        let cfg = Config {
+            tab_layout: TabLayout::Vertical,
+            vertical_sidebar_collapsed: true,
+            ..Config::default()
+        };
+        cfg.save_to_path(&path).unwrap();
+        let loaded = Config::load_from_path(&path).unwrap();
+        assert_eq!(loaded.tab_layout, TabLayout::Vertical);
+        assert!(loaded.vertical_sidebar_collapsed);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("tab_layout"));
+        assert!(text.contains("vertical"));
+        fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
+
+        let json = serde_json::to_string(&TabLayout::Vertical).unwrap();
+        assert_eq!(json, "\"vertical\"");
+        assert_eq!(TabLayout::parse("SIDEBAR"), Some(TabLayout::Vertical));
+        assert_eq!(TabLayout::Vertical.as_str(), "vertical");
     }
 
     #[test]
@@ -483,6 +569,8 @@ mod tests {
             accent_preset: "autumn-olive".into(),
             adblock_enabled: false,
             https_only: true,
+            tab_layout: TabLayout::Vertical,
+            vertical_sidebar_collapsed: true,
             ..Config::default()
         };
         c.allowlist_add("https://www.Example.com/page");
@@ -513,6 +601,8 @@ mod tests {
         assert!(c.https_only);
         assert!(c.show_bookmarks_bar);
         assert_eq!(c.default_zoom, 1.0);
+        assert_eq!(c.tab_layout, TabLayout::Horizontal);
+        assert!(!c.vertical_sidebar_collapsed);
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
     }
 

@@ -6,7 +6,7 @@ use url::Url;
 use crate::brand::SCHEME;
 use crate::config::SearchEngine;
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 /// Prefix of internal URLs, e.g. `oxide://`.
 pub fn internal_scheme_prefix() -> String {
     format!("{SCHEME}://")
