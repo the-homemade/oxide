@@ -79,6 +79,12 @@ struct BrowserWindow {
     private: bool,
     chrome_height: f64,
     overlay: bool,
+    /// Full-window overlay (palette, theme editor, modal) hides tab webviews.
+    overlay_full: bool,
+    /// Bottom of a toolbar popover in CSS px; used to inset live tab webviews.
+    overlay_bottom: f64,
+    /// When a toolbar popover opened; used to ignore layout-induced tab focus.
+    overlay_opened_at: Option<Instant>,
     ui_ready: bool,
     pending_events: Vec<ChromeEvent>,
     download_ids: HashMap<PathBuf, u64>,
@@ -187,6 +193,8 @@ impl BrowserWindow {
                 reader_bar: reader_active,
                 show_content,
                 overlay: self.overlay,
+                overlay_full: self.overlay_full,
+                overlay_bottom: self.overlay_bottom,
             },
             height,
             if show_primary { primary } else { None },
@@ -610,10 +618,19 @@ impl App {
                 .as_mut()
                 .ok_or_else(|| "normal web context is unavailable".to_string())?
         };
-        let chrome = host
-            .build_chrome(context, self.shared.roots.clone(), self.sink.clone(), id, private)
-            .map_err(|e| format!("could not create the UI webview: {e}"))?;
         let win_cfg = self.shared.config.clone();
+        let background = themes::theme_bg_rgba(&self.shared.themes.resolve(&win_cfg.active_theme));
+        host.set_background_color(background);
+        let chrome = host
+            .build_chrome(
+                context,
+                self.shared.roots.clone(),
+                self.sink.clone(),
+                id,
+                private,
+                background,
+            )
+            .map_err(|e| format!("could not create the UI webview: {e}"))?;
         let mut tabs = TabManager::new(private);
         tabs.set_default_zoom(win_cfg.default_zoom);
         let mut win = BrowserWindow {
@@ -624,6 +641,9 @@ impl App {
             private,
             chrome_height: 0.0,
             overlay: false,
+            overlay_full: false,
+            overlay_bottom: 0.0,
+            overlay_opened_at: None,
             ui_ready: false,
             pending_events: Vec::new(),
             download_ids: HashMap::new(),
@@ -809,7 +829,13 @@ impl App {
                 }
             }
         };
-        match w.host.build_tab(ctx, tab, url, wid, w.private, sink, hooks, dl_dir) {
+        let background = themes::theme_bg_rgba(
+            &self
+                .shared
+                .themes
+                .resolve(&w.config(&self.shared.config).active_theme),
+        );
+        match w.host.build_tab(ctx, tab, url, wid, w.private, sink, hooks, dl_dir, background) {
             Ok(view) => {
                 let zoom = w.tabs.get(tab).map(|t| t.zoom).unwrap_or(1.0);
                 if (zoom - 1.0).abs() > f64::EPSILON {
@@ -994,11 +1020,37 @@ impl App {
         let was_open = self.windows.get(&wid).map(|w| w.overlay).unwrap_or(false);
         if let Some(w) = self.windows.get_mut(&wid) {
             w.overlay = false;
+            w.overlay_full = false;
+            w.overlay_bottom = 0.0;
+            w.overlay_opened_at = None;
             if was_open {
                 let cfg = w.config(&self.shared.config).clone();
                 w.relayout(&cfg);
                 w.emit(ChromeEvent::OverlayClosed);
             }
+        }
+    }
+
+    fn native_background_for(&self, wid: WindowId) -> (u8, u8, u8, u8) {
+        let id = self.config_for(wid).active_theme.clone();
+        themes::theme_bg_rgba(&self.shared.themes.resolve(&id))
+    }
+
+    fn sync_native_background(&self, wid: WindowId) {
+        let color = self.native_background_for(wid);
+        if let Some(w) = self.windows.get(&wid) {
+            w.host.set_background_color(color);
+            let _ = w.chrome.set_background_color(color);
+            for view in w.views.values() {
+                let _ = view.set_background_color(color);
+            }
+        }
+    }
+
+    fn sync_all_native_backgrounds(&self) {
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.sync_native_background(id);
         }
     }
 
@@ -1038,6 +1090,7 @@ impl App {
             self.send_settings(wid);
             self.send_themes(wid);
         }
+        self.sync_all_native_backgrounds();
     }
 
     fn reject_private_theme_edit(&mut self, wid: WindowId) -> bool {
@@ -1061,6 +1114,7 @@ impl App {
                 }
                 self.broadcast_settings();
                 self.broadcast_themes();
+                self.sync_all_native_backgrounds();
                 if let Some(w) = self.windows.get_mut(&wid) {
                     w.emit(ChromeEvent::ThemeSaved { theme: theme.clone() });
                     w.emit(ChromeEvent::Toast { message: format!("Saved theme “{}”", theme.name) });
@@ -1091,6 +1145,7 @@ impl App {
                 }
                 self.broadcast_settings();
                 self.broadcast_themes();
+                self.sync_all_native_backgrounds();
             }
             Err(e) => self.theme_error(wid, e),
         }
@@ -1152,6 +1207,7 @@ impl App {
                 }
                 self.broadcast_settings();
                 self.broadcast_themes();
+                self.sync_all_native_backgrounds();
                 if let Some(w) = self.windows.get_mut(&wid) {
                     w.emit(ChromeEvent::Toast {
                         message: format!("Imported theme “{}”", theme.name),
@@ -1508,6 +1564,22 @@ impl App {
                 }
             }
             HostEvent::TabFocused { window, tab } => {
+                let popover_open = self
+                    .windows
+                    .get(&window)
+                    .map(|w| {
+                        w.overlay
+                            && !w.overlay_full
+                            && w.overlay_opened_at
+                                .map(|t| t.elapsed() >= std::time::Duration::from_millis(250))
+                                .unwrap_or(true)
+                    })
+                    .unwrap_or(false);
+                if popover_open {
+                    // Clicking the live page focuses the tab webview; dismiss the toolbar
+                    // popover so it does not stay stranded above an inset page.
+                    self.dismiss_chrome_overlays(window);
+                }
                 let changed = if let Some(w) = self.windows.get_mut(&window) {
                     if !w.tabs.is_split() {
                         false
@@ -1926,6 +1998,9 @@ impl App {
                             self.broadcast_settings();
                         }
                         self.send_adblock_stats(wid);
+                        if current.active_theme != new.active_theme {
+                            self.sync_all_native_backgrounds();
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "rejected settings update");
@@ -2061,11 +2136,33 @@ impl App {
                     self.show_internal(wid, tab, page, true);
                 }
             }
-            IpcCommand::SetChromeOverlay { open, height: _ } => {
+            IpcCommand::SetChromeOverlay { open, height, full } => {
                 if let Some(w) = self.windows.get_mut(&wid) {
+                    let was_open = w.overlay;
                     w.overlay = open;
+                    if open {
+                        // Missing `full` with no height is treated as a full overlay so
+                        // Command Palette / Theme Editor still cover the page.
+                        let is_full = full.unwrap_or(height.is_none());
+                        w.overlay_full = is_full;
+                        w.overlay_bottom = if is_full {
+                            0.0
+                        } else {
+                            height.unwrap_or(0) as f64
+                        };
+                        if overlay_opens_fresh(was_open, open) {
+                            w.overlay_opened_at = Some(Instant::now());
+                        }
+                    } else {
+                        w.overlay_full = false;
+                        w.overlay_bottom = 0.0;
+                        w.overlay_opened_at = None;
+                    }
                     let cfg = w.config(&self.shared.config).clone();
                     w.relayout(&cfg);
+                    if overlay_opens_fresh(was_open, open) {
+                        let _ = w.chrome.focus();
+                    }
                 }
             }
             IpcCommand::SetChromeLayout { top_height, sidebar_width } => {
@@ -2678,6 +2775,9 @@ impl App {
             Shortcut::CommandPalette => {
                 if let Some(w) = self.windows.get_mut(&wid) {
                     w.overlay = true;
+                    w.overlay_full = true;
+                    w.overlay_bottom = 0.0;
+                    w.overlay_opened_at = Some(Instant::now());
                     let cfg = w.config(&self.shared.config).clone();
                     w.relayout(&cfg);
                     let _ = w.chrome.focus();
@@ -3228,6 +3328,13 @@ pub fn vault_access_allowed(private: bool) -> bool {
     !vault::private_window_blocks_vault(private)
 }
 
+/// True only on the closed → open overlay transition.
+/// Height/mode updates on an already-open overlay must not reset the dismiss grace timer
+/// or steal focus back to chrome.
+pub fn overlay_opens_fresh(was_open: bool, now_open: bool) -> bool {
+    now_open && !was_open
+}
+
 fn parse_script_json(result: &str) -> Value {
     match serde_json::from_str::<Value>(result) {
         Ok(Value::String(s)) => serde_json::from_str(&s).unwrap_or(json!({})),
@@ -3298,6 +3405,14 @@ pub fn tab_security_state(internal: bool, url: &str) -> crate::url::SecurityStat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_grace_and_focus_only_on_closed_to_open() {
+        assert!(overlay_opens_fresh(false, true));
+        assert!(!overlay_opens_fresh(true, true));
+        assert!(!overlay_opens_fresh(true, false));
+        assert!(!overlay_opens_fresh(false, false));
+    }
 
     #[test]
     fn merge_partial_settings() {

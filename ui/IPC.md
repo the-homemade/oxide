@@ -23,7 +23,7 @@ Flat objects tagged with `"cmd"`. Rust uses `deny_unknown_fields`, so the UI nev
 | `ToggleTabGroupCollapsed` | `id`, `collapsed?` | collapse or expand a group |
 | `CloseTabGroup` | `id` | close every tab in the group |
 | `SetTabGroup` | `id`, `group?` | assign a tab to a group (`null` ungroups) |
-| `SetChromeOverlay` | `open` | a popover, menu, context menu, modal or the find bar opens/closes |
+| `SetChromeOverlay` | `open`, `height?`, `full?` | a popover, menu, context menu, modal, palette, or theme editor opens/closes. Toolbar popovers send `full: false` and `height` (popover bottom in CSS px) so the live page stays visible and is inset below the popover. Command Palette, Theme Editor, and modals send `full: true` so tab webviews hide and cannot paint over chrome. |
 | `NewTab` | `url?` | + button, Ctrl+T, menu, "open in new tab" |
 | `CloseTab` | `id?` | tab × / middle click / Ctrl+W |
 | `ReopenClosedTab` | – | Ctrl+Shift+T |
@@ -90,7 +90,7 @@ Private windows receive `VaultState.available = false` and every vault command i
 
 Private windows receive `Themes.can_edit = false`. They may apply a theme for the session, but `SaveTheme`, `DeleteTheme`, `DuplicateTheme`, `ImportTheme`, and `ExportTheme` are rejected and nothing is written to `themes/` or `config.toml`. Launching with `--private` does not create `<config>/themes`.
 
-The Command Palette is a chrome overlay. Opening it sends `SetChromeOverlay {open:true}` so native tab webviews hide and cannot paint over the palette. Closing it with Esc or a backdrop click restores tab webview visibility and bounds. If a shortcut such as `Ctrl+T` or `Ctrl+Tab` runs while the palette or theme editor is open, chrome closes those overlays first and Rust emits `OverlayClosed` so `overlay` and `ui.paletteOpen` cannot diverge.
+The Command Palette is a full chrome overlay. Opening it sends `SetChromeOverlay {open:true, full:true}` so native tab webviews hide and cannot paint over the palette. Closing it with Esc or a backdrop click restores tab webview visibility and bounds. Toolbar popovers (Ad Blocker, `...` menu, password popover, context menus) send `full: false` with the popover bottom so the live page stays visible. If a shortcut such as `Ctrl+T` or `Ctrl+Tab` runs while the palette or theme editor is open, chrome closes those overlays first and Rust emits `OverlayClosed` so `overlay` and `ui.paletteOpen` cannot diverge. Clicking the live page while a toolbar popover is open focuses the tab webview; Rust then dismisses the popover.
 
 `ThemeSaved` closes the theme editor only after Rust accepts the save. `ThemeDuplicated` opens the editor for the new custom theme.
 
