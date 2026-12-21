@@ -215,6 +215,10 @@ impl Storage {
     fn from_connection(conn: Connection) -> Result<Storage> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA)?;
+        crate::vault::ensure_schema(&conn).map_err(|e| match e {
+            crate::vault::VaultError::Sqlite(s) => StorageError::Sqlite(s),
+            other => StorageError::Io(std::io::Error::other(other.to_string())),
+        })?;
         Ok(Storage { conn })
     }
 

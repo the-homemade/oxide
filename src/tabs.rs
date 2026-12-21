@@ -38,6 +38,7 @@ pub enum InternalPage {
     History,
     Bookmarks,
     Downloads,
+    Passwords,
 }
 
 impl InternalPage {
@@ -48,6 +49,7 @@ impl InternalPage {
             InternalPage::History => "history",
             InternalPage::Bookmarks => "bookmarks",
             InternalPage::Downloads => "downloads",
+            InternalPage::Passwords => "passwords",
         }
     }
 
@@ -58,6 +60,7 @@ impl InternalPage {
             "history" => InternalPage::History,
             "bookmarks" => InternalPage::Bookmarks,
             "downloads" => InternalPage::Downloads,
+            "passwords" | "password" => InternalPage::Passwords,
             _ => return None,
         })
     }
@@ -69,6 +72,7 @@ impl InternalPage {
             InternalPage::History => "History",
             InternalPage::Bookmarks => "Bookmarks",
             InternalPage::Downloads => "Downloads",
+            InternalPage::Passwords => "Passwords",
         }
     }
 
@@ -1046,6 +1050,7 @@ mod tests {
     fn internal_urls_are_recognised() {
         assert_eq!(internal_page_from_url("oxide://settings"), Some(InternalPage::Settings));
         assert_eq!(internal_page_from_url("oxide://newtab"), Some(InternalPage::NewTab));
+        assert_eq!(internal_page_from_url("oxide://passwords"), Some(InternalPage::Passwords));
         assert_eq!(internal_page_from_url("oxide://ui/index.html"), None);
         assert_eq!(internal_page_from_url("https://example.com"), None);
         assert_eq!(internal_page_from_url("http://oxide.settings/"), None);

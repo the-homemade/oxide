@@ -48,6 +48,9 @@
     <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M14 6l-6 6 6 6"/></symbol>
     <symbol id="i-expand" viewBox="0 0 24 24"><path d="M10 6l6 6-6 6"/></symbol>
     <symbol id="i-swap" viewBox="0 0 24 24"><path d="M7 8h11l-3-3M17 16H6l3 3"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="14" r="3.5"/><path d="M11 12.5L20 4.5M16.5 5.5l2.2 2.2M14.2 7.8l2 2"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M6.5 15.5H5.5A2 2 0 0 1 3.5 13.5v-9A2 2 0 0 1 5.5 2.5h9A2 2 0 0 1 16.5 4.5v1"/></symbol>
   </defs>
 </svg>
 
@@ -92,6 +95,9 @@
       <span class="address-loading" id="address-loading" hidden></span>
       <button type="button" class="tool-btn reader-btn" id="reader-btn" title="Reader View (Ctrl+Alt+R)" aria-label="Reader View" hidden>
         <svg class="icon"><use href="#i-reader"/></svg>
+      </button>
+      <button type="button" class="tool-btn password-btn" id="password-btn" title="Passwords" aria-label="Passwords" aria-haspopup="dialog" hidden>
+        <svg class="icon"><use href="#i-key"/></svg>
       </button>
     </form>
 
@@ -241,6 +247,11 @@
       <div class="list" id="dl-list"></div>
     </div>
   </section>
+
+  <!-- PASSWORDS -->
+  <section class="view page" id="view-passwords" hidden>
+    <div class="page-wrap" id="pw-root"></div>
+  </section>
 </main>
 
 <!-- Inactive split pane placeholder for internal pages -->
@@ -296,12 +307,21 @@
   <p class="pop-note" id="shield-note" hidden></p>
 </div>
 
+<div class="popover" id="password-pop" role="dialog" aria-label="Passwords" hidden>
+  <div class="pop-head">
+    <svg class="icon accent"><use href="#i-key"/></svg>
+    <div><div class="pop-title">Passwords</div><div class="pop-sub" id="password-pop-origin">—</div></div>
+  </div>
+  <div id="password-pop-body"></div>
+</div>
+
 <div class="popover menu" id="menu-pop" role="menu" hidden>
   <button class="menu-item" role="menuitem" data-action="new-tab"><svg class="icon"><use href="#i-plus"/></svg><span>New Tab</span><kbd>Ctrl+T</kbd></button>
   <div class="menu-sep"></div>
   <button class="menu-item" role="menuitem" data-action="bookmarks"><svg class="icon"><use href="#i-bookmark"/></svg><span>Bookmarks</span><kbd>Ctrl+Shift+O</kbd></button>
   <button class="menu-item" role="menuitem" data-action="history"><svg class="icon"><use href="#i-history"/></svg><span>History</span><kbd>Ctrl+H</kbd></button>
   <button class="menu-item" role="menuitem" data-action="downloads"><svg class="icon"><use href="#i-download"/></svg><span>Downloads</span><kbd>Ctrl+J</kbd></button>
+  <button class="menu-item" role="menuitem" data-action="passwords"><svg class="icon"><use href="#i-key"/></svg><span>Passwords</span><kbd>Ctrl+Shift+P</kbd></button>
   <div class="menu-sep"></div>
   <button class="menu-item" role="menuitem" data-action="find"><svg class="icon"><use href="#i-search"/></svg><span>Find in Page</span><kbd>Ctrl+F</kbd></button>
   <button class="menu-item" role="menuitem" data-action="toggle-bookmarks-bar"><svg class="icon"><use href="#i-bar"/></svg><span id="menu-bm-label">Hide Bookmarks Bar</span><kbd>Ctrl+Shift+B</kbd></button>

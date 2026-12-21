@@ -12,6 +12,7 @@ mod reader;
 mod storage;
 mod tabs;
 mod url;
+mod vault;
 mod webview;
 
 fn main() {

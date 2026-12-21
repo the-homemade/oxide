@@ -336,6 +336,8 @@ pub struct Config {
     pub tab_layout: TabLayout,
     /// When vertical tabs are on, collapse the sidebar to a 52 px icon rail.
     pub vertical_sidebar_collapsed: bool,
+    /// Minutes of idle time before the password vault locks. `0` disables auto-lock.
+    pub vault_auto_lock_minutes: u32,
 }
 
 impl Default for Config {
@@ -351,6 +353,7 @@ impl Default for Config {
             https_only: false,
             tab_layout: TabLayout::Horizontal,
             vertical_sidebar_collapsed: false,
+            vault_auto_lock_minutes: crate::vault::DEFAULT_AUTO_LOCK_MINUTES,
         }
     }
 }
@@ -422,6 +425,9 @@ impl Config {
         self.default_zoom = clamp_zoom(self.default_zoom);
         if self.accent_preset.trim().is_empty() {
             self.accent_preset = DEFAULT_ACCENT_PRESET.to_string();
+        }
+        if self.vault_auto_lock_minutes > 24 * 60 {
+            self.vault_auto_lock_minutes = 24 * 60;
         }
         let mut seen = Vec::new();
         for site in &self.adblock_allowlist {
@@ -518,6 +524,7 @@ mod tests {
         assert!(!c.https_only);
         assert_eq!(c.tab_layout, TabLayout::Horizontal);
         assert!(!c.vertical_sidebar_collapsed);
+        assert_eq!(c.vault_auto_lock_minutes, 15);
     }
 
     #[test]
@@ -603,6 +610,28 @@ mod tests {
         assert_eq!(c.default_zoom, 1.0);
         assert_eq!(c.tab_layout, TabLayout::Horizontal);
         assert!(!c.vertical_sidebar_collapsed);
+        assert_eq!(c.vault_auto_lock_minutes, 15);
+        fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn vault_auto_lock_round_trip_and_clamp() {
+        let c: Config = toml::from_str("vault_auto_lock_minutes = 5").unwrap();
+        assert_eq!(c.vault_auto_lock_minutes, 5);
+        let mut c = Config {
+            vault_auto_lock_minutes: 10_000,
+            ..Config::default()
+        };
+        c.normalize();
+        assert_eq!(c.vault_auto_lock_minutes, 24 * 60);
+        let path = temp_path("vaultlock");
+        let cfg = Config {
+            vault_auto_lock_minutes: 30,
+            ..Config::default()
+        };
+        cfg.save_to_path(&path).unwrap();
+        let loaded = Config::load_from_path(&path).unwrap();
+        assert_eq!(loaded.vault_auto_lock_minutes, 30);
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
     }
 
