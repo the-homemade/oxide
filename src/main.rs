@@ -8,8 +8,11 @@ mod config;
 mod downloads;
 mod ipc;
 mod layout;
+#[cfg_attr(not(test), allow(dead_code))]
+mod palette;
 mod reader;
 mod storage;
+mod themes;
 mod tabs;
 mod url;
 mod vault;

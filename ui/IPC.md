@@ -42,7 +42,7 @@ Flat objects tagged with `"cmd"`. Rust uses `deny_unknown_fields`, so the UI nev
 | `DeleteHistoryEntry` | `id` | Remove one history entry |
 | `ClearBrowsingData` | `history`, `cookies`, `cache` | Clear history / cookies / cache |
 | `GetSettings` | – | startup, Settings shown |
-| `UpdateSettings` | `settings` (partial Config: `accent_preset`, `show_bookmarks_bar`, `search_engine`, `startup_behavior`, `adblock_enabled`, `https_only`, `tab_layout`, `vertical_sidebar_collapsed`, `vault_auto_lock_minutes`) | settings controls, Ctrl+Shift+B |
+| `UpdateSettings` | `settings` (partial Config: `accent_preset`, `show_bookmarks_bar`, `search_engine`, `startup_behavior`, `adblock_enabled`, `https_only`, `tab_layout`, `vertical_sidebar_collapsed`, `vault_auto_lock_minutes`, `active_theme`) | settings controls, Ctrl+Shift+B |
 | `ToggleAdblockMaster` | `enabled` | shield popover master switch |
 | `ToggleAdblockSite` | `host`, `enabled` | shield popover per-site switch |
 | `GetAdblockStats` | – | startup |
@@ -72,14 +72,29 @@ Flat objects tagged with `"cmd"`. Rust uses `deny_unknown_fields`, so the UI nev
 | `ExportVaultCsv` | – | export the vault as CSV |
 | `FillVaultEntry` | `id` | user-initiated autofill into the active tab |
 | `SaveVaultLogin` | `url`, `username`, `password` | save a login for the current origin |
+| `GetThemes` | – | load built-in + custom themes |
+| `ApplyTheme` | `id` | switch the active theme |
+| `SaveTheme` | `theme` (`id?`, `name`, `author`, `description`, `colors`) | create or update a custom theme |
+| `DeleteTheme` | `id` | delete a custom theme |
+| `DuplicateTheme` | `id` | copy any theme as a new custom theme |
+| `ExportTheme` | `id` | write a collision-free `.tob` file to Downloads from Rust |
+| `ImportTheme` | `contents` | validate a `.tob` document and save it as a custom theme |
 
 ## Rust → Chrome
 
 Rust calls `window.__OXIDE_EVENT__(event)` and also fires `new CustomEvent("oxide", {detail: event})`. The UI handles both, plus `window.__oxide.dispatch(event)`. Events are flat objects tagged with `"event"`:
 
-`Init`, `TabsChanged {tabs, groups, active, split, split_primary, split_secondary, split_ratio, active_pane}`, `ActiveTabChanged {state}` (`state.security` is `secure` / `insecure` / `internal` / `local` from Rust; `reader_available` / `reader_active` report Reader View), `ReaderChanged {tab, active, article, prefs}`, `Settings {settings}`, `Bookmarks {bookmarks}`, `BookmarkState {bookmarked}`, `History {entries, query}`, `Downloads {downloads}`, `AdblockStats {...}`, `NewTabData {shortcuts, most_visited}`, `Shortcut {action}` (`"find"`, `"focusaddress"`), `FindResult {query}`, `Toast {message}`, `Error {message}`, `VaultState {state, private, auto_lock_minutes, available}`, `VaultEntries {entries}`, `VaultEntryRevealed {id, username, password, notes, url, origin, name}`, `VaultOriginMatches {origin, entries, state, available, page_url}`, `GeneratedPassword {password, entropy_bits, strength}`, `VaultExported {path}`, `VaultFilled {ok}`.
+`Init`, `TabsChanged {tabs, groups, active, split, split_primary, split_secondary, split_ratio, active_pane}`, `ActiveTabChanged {state}` (`state.security` is `secure` / `insecure` / `internal` / `local` from Rust; `reader_available` / `reader_active` report Reader View), `ReaderChanged {tab, active, article, prefs}`, `Settings {settings}`, `Bookmarks {bookmarks}`, `BookmarkState {bookmarked}`, `History {entries, query}`, `Downloads {downloads}`, `AdblockStats {...}`, `NewTabData {shortcuts, most_visited}`, `Shortcut {action}` (`"find"`, `"focusaddress"`, `"commandpalette"`), `FindResult {query}`, `Toast {message}`, `Error {message}`, `VaultState {state, private, auto_lock_minutes, available}`, `VaultEntries {entries}`, `VaultEntryRevealed {id, username, password, notes, url, origin, name}`, `VaultOriginMatches {origin, entries, state, available, page_url}`, `GeneratedPassword {password, entropy_bits, strength}`, `VaultExported {path}`, `VaultFilled {ok}`, `Themes {catalog:{themes, active, private, can_edit}}`, `ThemeExported {path}`, `ThemeSaved {theme}`, `ThemeDuplicated {theme}`, `OverlayClosed`.
 
 Private windows receive `VaultState.available = false` and every vault command is rejected. Tab webviews still have no IPC handler; Fill injects a JSON-escaped script from Rust only after the user clicks Fill.
+
+Private windows receive `Themes.can_edit = false`. They may apply a theme for the session, but `SaveTheme`, `DeleteTheme`, `DuplicateTheme`, `ImportTheme`, and `ExportTheme` are rejected and nothing is written to `themes/` or `config.toml`. Launching with `--private` does not create `<config>/themes`.
+
+The Command Palette is a chrome overlay. Opening it sends `SetChromeOverlay {open:true}` so native tab webviews hide and cannot paint over the palette. Closing it with Esc or a backdrop click restores tab webview visibility and bounds. If a shortcut such as `Ctrl+T` or `Ctrl+Tab` runs while the palette or theme editor is open, chrome closes those overlays first and Rust emits `OverlayClosed` so `overlay` and `ui.paletteOpen` cannot diverge.
+
+`ThemeSaved` closes the theme editor only after Rust accepts the save. `ThemeDuplicated` opens the editor for the new custom theme.
+
+`.tob` colors are applied in `ui/chrome.js` with `document.documentElement.style.setProperty('--…', hex)` after `#RRGGBB` validation. Theme names are escaped with `esc()`. Export never uses `<a download href="blob:…">`.
 
 Field names are mapped from the Rust structs: `can_go_back`, `can_go_forward`, `group`, `internal`, `blocked_count`, `in_bar`, `created_at`/`last_visited`/`started_at` (unix seconds), download `received_bytes`/`total_bytes` and `status` (`"InProgress"`, `"Completed"`, `{"Failed": "…"}`, `"Cancelled"`).
 

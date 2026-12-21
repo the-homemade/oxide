@@ -10,6 +10,8 @@ Power-user layout features (no AI, no telemetry):
 - **Split View** — show two tabs side by side, with a draggable divider, pane focus, Swap Panes, and Close Split. Toggle with the split toolbar button, the `...` menu, or `Ctrl+Shift+S`.
 - **Reader View** — distraction-free article view for `http://` / `https://` pages, with font, size, and column-width controls. Toggle with the book icon in the address bar or `Ctrl+Alt+R`.
 - **Passwords** — local encrypted vault (`oxide://passwords`) with a master password, auto-lock, generator, CSV import/export, and user-initiated autofill. Private windows cannot use the vault. Toggle with the `...` menu or `Ctrl+Shift+P`.
+- **Command Palette** — `Ctrl+K` (or the `...` menu) searches open tabs, browser actions, bookmarks, recent history, and themes, with URL/search fallbacks. Works on internal pages and live sites, including Split View and Vertical Tabs.
+- **Themes & `.tob` files** — Warm Autumn plus Midnight Slate, Forest Moss, Ember Rose, Nordic Dusk, and Parchment Light. Custom themes live in `themes/` as validated JSON `.tob` files and can be imported or exported from Settings → Appearance.
 
 > **Status:** early MVP. Check the feature list below against what actually builds before relying on any of it.
 
@@ -38,6 +40,8 @@ cargo test             # unit tests
 | macOS | `~/Library/Application Support/oxide-browser/` | `~/Library/Application Support/oxide-browser/` |
 | Linux | `$XDG_CONFIG_HOME/oxide-browser/` (usually `~/.config/oxide-browser/`) | `$XDG_DATA_HOME/oxide-browser/` (usually `~/.local/share/oxide-browser/`) |
 
+Custom themes are stored as individual `.tob` files in `<config dir>/themes/`. The active theme id is saved in `config.toml` as `active_theme` (default `warm-autumn`).
+
 Downloads go to the system Downloads folder.
 
 ## Keyboard shortcuts
@@ -55,13 +59,14 @@ Downloads go to the system Downloads folder.
 | `Ctrl+F` | Find in page |
 | `Ctrl+,` | Settings |
 | `Ctrl+Shift+P` | Passwords |
+| `Ctrl+K` | Command Palette |
 
 ## OS support
 
 | OS | Webview | Status | Notes and limits |
 |---|---|---|---|
 | Windows 10/11 | WebView2 (Chromium) | **Primary target** | Needs the WebView2 Runtime. It comes preinstalled on Windows 11 and on most up-to-date Windows 10 machines. WebView2 is the only desktop backend where the app can hook every sub-resource request, through the WebView2 `WebResourceRequested` event (`webview2-com` is already a Windows dependency). That hook is what network-level ad blocking needs. |
-| macOS | WKWebView | Secondary, not yet verified | `wry` 0.57 has no API for intercepting sub-resource requests on macOS. Network blocking would need native `WKContentRuleList` integration outside `wry`. Cosmetic (CSS) hiding can still work through injected scripts. |
+| macOS | WKWebView | Secondary, not yet verified | `wry` 0.57 has no API for intercepting sub-resource requests on macOS. Network blocking would need native `WKContentRuleList` integration outside `wry`. Cosmetic (CSS) hiding can still work through injected scripts. Live-page shortcuts, including `Cmd+K` for the Command Palette, are not yet wired on macOS; they work when the chrome UI has focus. |
 | Linux | WebKitGTK 4.1 (via `wry`/`webkit2gtk`) | Secondary, not yet verified | Needs the system libraries `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev` and their runtime packages. `wry` 0.57 has no sub-resource interception API on Linux. WebKitGTK's own content filters are not exposed by `wry`. On Linux, `wry` builds the webview as a GTK child, so the window setup has to use the GTK integration. Wayland support depends on that setup. `wry`'s `with_download_started_handler` may not fire on Linux/WebKitGTK, so browser-initiated downloads can land in the working directory instead of `~/Downloads` and `oxide://downloads`. Windows WebView2 remains the primary target. |
 
 **About ad blocking:** `wry` 0.57 does not offer a general "intercept every request" callback on any desktop platform. `src/adblock_engine.rs` decides whether a request should be blocked, but it can only cancel requests where the app installs a platform hook (WebView2 on Windows). On macOS and Linux, only cosmetic filtering can be relied on unless such a hook is added. The UI's `AdblockStats.request_blocking_supported` flag should report this truthfully for each platform.
@@ -97,6 +102,37 @@ git push origin v0.1.0
 | `src/adblock_engine.rs` | `adblock`-crate engine, list updater, allowlist, daily counter |
 | `src/downloads.rs` | Download tracking, filename sanitizing, collision-free paths |
 | `src/vault.rs` | Encrypted local password vault (Argon2id + AES-256-GCM), generator, CSV, origin matching |
+| `src/themes.rs` | Built-in themes, `.tob` validation, custom theme CRUD, atomic export |
+| `src/palette.rs` | Command Palette query matching and ranking |
+
+### `.tob` theme files
+
+A `.tob` file is UTF-8 JSON with a `.tob` extension. Unknown fields are rejected. Colors must be `#RGB` or `#RRGGBB`. Files larger than 32 KiB are rejected.
+
+```json
+{
+  "format": "oxide-theme",
+  "version": 1,
+  "id": "warm-autumn",
+  "name": "Warm Autumn",
+  "author": "Oxide",
+  "description": "Default dark warm autumn palette.",
+  "colors": {
+    "bg": "#1E1510",
+    "surface": "#2A1D14",
+    "surface_2": "#3A2A1D",
+    "deep": "#150E0A",
+    "border": "#54402E",
+    "text": "#F4E8D8",
+    "muted": "#BFA98F",
+    "accent": "#EE8434",
+    "accent_2": "#D4A24C",
+    "olive": "#8FA84B"
+  }
+}
+```
+
+The chrome applies tokens with `document.documentElement.style.setProperty` and escapes theme names with `esc()`. Export writes `<slug>.tob` from Rust into the Downloads folder (temp file + rename) because the chrome webview cannot navigate to `blob:` URLs.
 
 ### Chrome / tab security boundary
 
@@ -116,6 +152,8 @@ The chrome webview is the only view with an IPC handler. It loads the UI through
 - [ ] **Split view:** `Ctrl+Shift+S` opens a second pane. Click a pane to focus it (accent indicator). Drag the divider, double-click to reset 50/50, Swap Panes, Close Split. Closing either split tab exits split cleanly.
 - [ ] **Reader View:** on an article page, `Ctrl+Alt+R` or the book icon opens Reader View. Change font, size, and width, then Exit Reader View to restore the live page.
 - [ ] **Passwords:** `Ctrl+Shift+P` opens `oxide://passwords`. Create a master password, add a login, Reveal/Hide, Copy, lock, and unlock. Generate a password. Export and re-import CSV. On an `https://` page the key icon lists matching logins for that exact origin; Fill populates the form. A private window shows that passwords are unavailable and hides the key icon. Auto-lock timeout in Settings is kept after restart.
+- [ ] **Command Palette:** `Ctrl+K` opens the palette on New Tab and on a live `https://` page, including Split View and Vertical Tabs. The page does not paint over the palette. Category labels stay in their own column and do not overlap titles. Arrow keys wrap, Enter runs the selection, Esc or backdrop click closes and restores tab webviews. `Ctrl+T`, `Ctrl+Tab`, `Ctrl+1–9`, `Ctrl+H`, and `Ctrl+J` close the palette first so overlay state stays in sync. Search finds tabs, actions, bookmarks, history, and themes. Typing a host offers “Go to …”; other text offers “Search …”. On macOS, `Cmd+K` from a live web page is not yet wired.
+- [ ] **Themes:** Settings → Appearance lists built-in and custom themes with swatches. Apply Forest Moss and Parchment Light and confirm Settings, New Tab, Reader View, and the palette stay readable, including danger and empty-state text. Duplicate & Customize opens the editor for the new copy. New custom theme creates a new file instead of overwriting the active custom theme. Save stays open if validation fails. Export `.tob` lands in Downloads without changing the Downloads folder permissions. Import the exported file. Restart keeps the active theme and saved accent preset. A private window can switch themes for the session but cannot save, import, export, or delete custom themes, and launching with `--private` does not create `<config>/themes`.
 
 ## Known issues
 

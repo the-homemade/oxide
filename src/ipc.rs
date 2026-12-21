@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::reader::{ReaderArticle, ReaderPrefs};
 use crate::tabs::{InternalPage, SplitPane, Tab, TabGroup, TabId, ZoomDirection};
+use crate::themes::{ThemeCatalog, ThemeDraft, MAX_ID_LEN, MAX_TOB_BYTES};
 
 /// Largest IPC message accepted from the chrome UI (256 KiB).
 pub const MAX_IPC_BYTES: usize = 256 * 1024;
@@ -322,6 +323,27 @@ pub enum IpcCommand {
         url: String,
         username: String,
         password: SecretString,
+    },
+
+    // ---- themes & command palette ----
+    GetThemes,
+    ApplyTheme {
+        id: String,
+    },
+    SaveTheme {
+        theme: Box<ThemeDraft>,
+    },
+    DeleteTheme {
+        id: String,
+    },
+    DuplicateTheme {
+        id: String,
+    },
+    ExportTheme {
+        id: String,
+    },
+    ImportTheme {
+        contents: String,
     },
 }
 
@@ -652,8 +674,39 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
                 Ok(())
             }
         }
+        IpcCommand::ApplyTheme { id }
+        | IpcCommand::DeleteTheme { id }
+        | IpcCommand::DuplicateTheme { id }
+        | IpcCommand::ExportTheme { id } => check_theme_id(id),
+        IpcCommand::SaveTheme { theme } => {
+            if let Some(id) = &theme.id {
+                if !id.trim().is_empty() {
+                    check_theme_id(id)?;
+                }
+            }
+            check_len("theme name", &theme.name, crate::themes::MAX_NAME_LEN)?;
+            check_len("theme author", &theme.author, crate::themes::MAX_AUTHOR_LEN)?;
+            check_len(
+                "theme description",
+                &theme.description,
+                crate::themes::MAX_DESCRIPTION_LEN,
+            )?;
+            Ok(())
+        }
+        IpcCommand::ImportTheme { contents } => check_len("theme file", contents, MAX_TOB_BYTES),
         _ => Ok(()),
     }
+}
+
+fn check_theme_id(id: &str) -> Result<(), IpcError> {
+    check_len("theme id", id, MAX_ID_LEN)?;
+    if id.trim().is_empty() {
+        return Err(IpcError::Validation("theme id is empty".into()));
+    }
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err(IpcError::Validation("invalid theme id".into()));
+    }
+    Ok(())
 }
 
 fn check_secret(name: &str, s: &str) -> Result<(), IpcError> {
@@ -830,6 +883,19 @@ pub enum ChromeEvent {
     VaultFilled {
         ok: bool,
     },
+    Themes {
+        catalog: ThemeCatalog,
+    },
+    ThemeExported {
+        path: String,
+    },
+    ThemeSaved {
+        theme: crate::themes::Theme,
+    },
+    ThemeDuplicated {
+        theme: crate::themes::Theme,
+    },
+    OverlayClosed,
 }
 
 impl ChromeEvent {
@@ -1137,5 +1203,60 @@ mod tests {
             parse_ipc(r#"{"cmd":"UpdateVaultEntry","id":1,"url":"https://example.com/","username":"ada","password":""}"#),
             Ok(IpcCommand::UpdateVaultEntry { .. })
         ));
+    }
+
+    #[test]
+    fn theme_commands_and_events_round_trip() {
+        assert!(matches!(parse_ipc(r#"{"cmd":"GetThemes"}"#), Ok(IpcCommand::GetThemes)));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"ApplyTheme","id":"forest-moss"}"#),
+            Ok(IpcCommand::ApplyTheme { .. })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"DeleteTheme","id":"copper-night"}"#),
+            Ok(IpcCommand::DeleteTheme { .. })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"DuplicateTheme","id":"warm-autumn"}"#),
+            Ok(IpcCommand::DuplicateTheme { .. })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"ExportTheme","id":"warm-autumn"}"#),
+            Ok(IpcCommand::ExportTheme { .. })
+        ));
+        assert!(parse_ipc(r#"{"cmd":"ApplyTheme","id":"../etc"}"#).is_err());
+        assert!(parse_ipc(r#"{"cmd":"ApplyTheme","id":""}"#).is_err());
+        let save = r##"{"cmd":"SaveTheme","theme":{"name":"Copper Night","author":"Ada","description":"Custom","colors":{"bg":"#1E1510","surface":"#2A1D14","surface_2":"#3A2A1D","deep":"#150E0A","border":"#54402E","text":"#F4E8D8","muted":"#BFA98F","accent":"#C86D51","accent_2":"#D4A24C","olive":"#8FA84B"}}}"##;
+        assert!(matches!(parse_ipc(save), Ok(IpcCommand::SaveTheme { .. })));
+        assert!(parse_ipc(r##"{"cmd":"SaveTheme","theme":{"name":"X","colors":{"bg":"#1E1510"},"extra":1}}"##).is_err());
+        let import = r#"{"cmd":"ImportTheme","contents":"{\"format\":\"oxide-theme\"}"}"#;
+        assert!(matches!(parse_ipc(import), Ok(IpcCommand::ImportTheme { .. })));
+        let huge = format!(
+            r#"{{"cmd":"ImportTheme","contents":"{}"}}"#,
+            "a".repeat(MAX_TOB_BYTES + 1)
+        );
+        assert!(parse_ipc(&huge).is_err());
+
+        let catalog = crate::themes::ThemeStore::load(std::env::temp_dir().join(format!(
+            "oxide-ipc-theme-{}",
+            std::process::id()
+        )))
+        .catalog("warm-autumn", false);
+        let ev = ChromeEvent::Themes { catalog };
+        let s = serde_json::to_string(&ev).unwrap();
+        assert!(s.contains(r#""event":"Themes""#));
+        assert!(s.contains("warm-autumn"));
+        let exported = ChromeEvent::ThemeExported {
+            path: "/tmp/warm-autumn.tob".into(),
+        };
+        let s = serde_json::to_string(&exported).unwrap();
+        assert!(s.contains(r#""event":"ThemeExported""#));
+        let saved = ChromeEvent::ThemeSaved {
+            theme: crate::themes::default_theme(),
+        };
+        let s = serde_json::to_string(&saved).unwrap();
+        assert!(s.contains(r#""event":"ThemeSaved""#));
+        let closed = serde_json::to_string(&ChromeEvent::OverlayClosed).unwrap();
+        assert!(closed.contains(r#""event":"OverlayClosed""#));
     }
 }
