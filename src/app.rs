@@ -22,6 +22,8 @@ use crate::layout::{self, LayoutInput};
 use crate::reader::{self, ReaderArticle, ReaderPrefs};
 use crate::storage::{SessionTab, Storage};
 use crate::tabs::{CloseOutcome, InternalPage, NavTarget, SplitPane, TabId, TabManager, ZoomDirection};
+use crate::vault::{self, GeneratorOptions, Vault, VaultStatus};
+use zeroize::Zeroize;
 use crate::webview::{self, AssetRoots, EventSink, HostEvent, RequestHooks, Shortcut, WindowHost};
 
 /// Events delivered to the tao event loop from other threads / callbacks.
@@ -63,6 +65,7 @@ pub struct Shared {
     pub private_downloads: DownloadManager,
     pub roots: AssetRoots,
     pub shortcuts_path: Option<PathBuf>,
+    pub vault: Vault,
 }
 
 struct BrowserWindow {
@@ -330,6 +333,10 @@ pub fn run(start_private: bool) -> Result<(), String> {
         })
     }
     .map_err(|e| format!("storage unavailable: {e}"))?;
+    let mut vault = Vault::new(config.vault_auto_lock_minutes);
+    if let Err(e) = vault.refresh_status(storage.connection()) {
+        tracing::warn!(error = %e, "could not read password vault state");
+    }
 
     let cache_dir = crate::adblock_engine::default_cache_dir();
     // `--private` with no normal window yet: load lists read-only so stats.json is not written.
@@ -397,6 +404,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
             private_downloads: DownloadManager::new(crate::downloads::downloads_dir()),
             roots: AssetRoots::locate(),
             shortcuts_path: shortcuts_file(),
+            vault,
         },
         windows: HashMap::new(),
         normal_context,
@@ -416,7 +424,12 @@ pub fn run(start_private: bool) -> Result<(), String> {
     webview::log_blocking_support();
 
     event_loop.run(move |event, target, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        app.maybe_auto_lock_vault();
+        if let Some(deadline) = app.shared.vault.auto_lock_deadline() {
+            *control_flow = ControlFlow::WaitUntil(deadline);
+        } else {
+            *control_flow = ControlFlow::Wait;
+        }
         if app.exit_requested {
             app.shutdown();
             *control_flow = ControlFlow::Exit;
@@ -546,6 +559,8 @@ impl App {
                 Ok(disk) => {
                     self.shared.storage = disk;
                     self.storage_in_memory = false;
+                    self.shared.vault.lock();
+                    let _ = self.shared.vault.refresh_status(self.shared.storage.connection());
                 }
                 Err(e) => tracing::warn!(error = %e, "could not open on-disk profile after private startup"),
             }
@@ -694,6 +709,7 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        self.shared.vault.lock();
         self.filter_stop.store(true, Ordering::Relaxed);
         self.save_session();
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
@@ -804,6 +820,7 @@ impl App {
     // -------------------------------------------------------------------------------------
 
     fn sync_tabs(&mut self, wid: WindowId) {
+        {
         let storage = &self.shared.storage;
         let Some(w) = self.windows.get_mut(&wid) else { return };
         let ev = ChromeEvent::TabsChanged {
@@ -869,6 +886,8 @@ impl App {
         }
         let cfg = w.config(&self.shared.config).clone();
         w.relayout(&cfg);
+        }
+        self.send_origin_matches(wid);
     }
 
     fn send_settings(&mut self, wid: WindowId) {
@@ -1039,6 +1058,7 @@ impl App {
             InternalPage::Bookmarks => self.send_bookmarks(wid),
             InternalPage::Downloads => self.send_downloads(wid),
             InternalPage::NewTab => self.send_new_tab_data(wid),
+            InternalPage::Passwords => self.send_vault_page(wid),
         }
     }
 
@@ -1448,6 +1468,8 @@ impl App {
                 self.send_new_tab_data(wid);
                 self.sync_tabs(wid);
                 self.send_adblock_stats(wid);
+                self.send_vault_state(wid);
+                self.send_origin_matches(wid);
                 tracing::info!(elapsed_ms = self.started.elapsed().as_millis() as u64, "UI ready");
             }
             IpcCommand::NewTab { url } => {
@@ -1702,6 +1724,9 @@ impl App {
                                     w.tabs.set_default_zoom(z);
                                 }
                             }
+                        }
+                        if !private {
+                            self.shared.vault.set_auto_lock_minutes(new.vault_auto_lock_minutes);
                         }
                         self.apply_adblock_for(wid);
                         if private {
@@ -2029,6 +2054,45 @@ impl App {
                     w.tabs.set_tab_group(id, group);
                 }
                 self.sync_tabs(wid);
+            }
+            IpcCommand::GetVaultState => self.send_vault_state(wid),
+            IpcCommand::VaultSetup { password } => self.vault_setup(wid, password.as_str()),
+            IpcCommand::VaultUnlock { password } => self.vault_unlock(wid, password.as_str()),
+            IpcCommand::VaultLock => self.vault_lock(wid),
+            IpcCommand::VaultChangePassword { current, new_password } => {
+                self.vault_change_password(wid, current.as_str(), new_password.as_str())
+            }
+            IpcCommand::ListVaultEntries { query } => self.vault_list(wid, query.as_deref()),
+            IpcCommand::RevealVaultEntry { id } => self.vault_reveal(wid, id),
+            IpcCommand::AddVaultEntry { url, username, password, name, notes } => {
+                self.vault_add(wid, &name, &url, &username, password.as_str(), &notes)
+            }
+            IpcCommand::UpdateVaultEntry { id, url, username, password, name, notes } => {
+                self.vault_update(
+                    wid,
+                    id,
+                    &name,
+                    &url,
+                    &username,
+                    password.as_ref().map(|p| p.as_str()),
+                    notes.as_deref(),
+                )
+            }
+            IpcCommand::DeleteVaultEntry { id } => self.vault_delete(wid, id),
+            IpcCommand::LookupVaultOrigin => self.send_origin_matches(wid),
+            IpcCommand::GeneratePassword {
+                length,
+                uppercase,
+                lowercase,
+                digits,
+                symbols,
+                avoid_ambiguous,
+            } => self.vault_generate(wid, length, uppercase, lowercase, digits, symbols, avoid_ambiguous),
+            IpcCommand::ImportVaultCsv { csv } => self.vault_import(wid, csv.as_str()),
+            IpcCommand::ExportVaultCsv => self.vault_export(wid),
+            IpcCommand::FillVaultEntry { id } => self.vault_fill(wid, id),
+            IpcCommand::SaveVaultLogin { url, username, password } => {
+                self.vault_add(wid, "", &url, &username, password.as_str(), "")
             }
         }
     }
@@ -2414,6 +2478,401 @@ impl App {
             Shortcut::ToggleTabLayout => self.on_command(target, wid, IpcCommand::ToggleTabLayout),
             Shortcut::ToggleSplitView => self.on_command(target, wid, IpcCommand::ToggleSplitView),
             Shortcut::ToggleReaderView => self.on_command(target, wid, IpcCommand::ToggleReaderView),
+            Shortcut::Passwords => {
+                self.on_command(target, wid, IpcCommand::OpenInternalPage { page: InternalPage::Passwords })
+            }
+        }
+    }
+
+    fn window_is_private(&self, wid: WindowId) -> bool {
+        self.windows.get(&wid).map(|w| w.private).unwrap_or(true)
+    }
+
+    fn vault_blocked(&self, wid: WindowId) -> bool {
+        !vault_access_allowed(self.window_is_private(wid))
+    }
+
+    fn maybe_auto_lock_vault(&mut self) {
+        if self.shared.vault.maybe_auto_lock() {
+            let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+            for id in ids {
+                self.send_vault_state(id);
+                self.send_origin_matches(id);
+                if self.windows.get(&id).and_then(|w| w.tabs.active()).and_then(|t| t.internal)
+                    == Some(InternalPage::Passwords)
+                {
+                    self.send_vault_page(id);
+                }
+            }
+        }
+    }
+
+    fn send_vault_state(&mut self, wid: WindowId) {
+        let private = self.window_is_private(wid);
+        let available = vault_access_allowed(private);
+        let state = if available {
+            let _ = self.shared.vault.refresh_status(self.shared.storage.connection());
+            self.shared.vault.status()
+        } else {
+            VaultStatus::Locked
+        };
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ChromeEvent::VaultState {
+                state,
+                private,
+                auto_lock_minutes: self.shared.config.vault_auto_lock_minutes,
+                available,
+            });
+        }
+    }
+
+    fn send_vault_page(&mut self, wid: WindowId) {
+        self.send_vault_state(wid);
+        if self.vault_blocked(wid) {
+            return;
+        }
+        if self.shared.vault.status() == VaultStatus::Unlocked {
+            self.vault_list(wid, None);
+        }
+    }
+
+    fn broadcast_vault(&mut self) {
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.send_vault_state(id);
+            self.send_origin_matches(id);
+            let on_page = self
+                .windows
+                .get(&id)
+                .and_then(|w| w.tabs.active())
+                .and_then(|t| t.internal)
+                == Some(InternalPage::Passwords);
+            if on_page && !self.window_is_private(id) && self.shared.vault.status() == VaultStatus::Unlocked {
+                self.vault_list(id, None);
+            }
+        }
+    }
+
+    fn send_origin_matches(&mut self, wid: WindowId) {
+        let private = self.window_is_private(wid);
+        let available = vault_access_allowed(private);
+        let page_url = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.tabs.active())
+            .map(|t| {
+                if t.is_internal() {
+                    t.internal.map(|p| p.display_url()).unwrap_or_default()
+                } else {
+                    t.url.clone()
+                }
+            })
+            .unwrap_or_default();
+        let origin = vault::origin_of_url(&page_url);
+        let (state, entries) = if !available {
+            (VaultStatus::Locked, Vec::new())
+        } else {
+            let _ = self.shared.vault.refresh_status(self.shared.storage.connection());
+            let state = self.shared.vault.status();
+            let entries = if state == VaultStatus::Unlocked {
+                self.shared
+                    .vault
+                    .lookup_origin(self.shared.storage.connection(), &page_url)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (state, entries)
+        };
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ChromeEvent::VaultOriginMatches {
+                origin,
+                entries,
+                state,
+                available,
+                page_url,
+            });
+        }
+    }
+
+    fn reject_private_vault(&mut self, wid: WindowId) -> bool {
+        if !self.vault_blocked(wid) {
+            return false;
+        }
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ChromeEvent::Error {
+                message: "Passwords are unavailable in private windows".into(),
+            });
+        }
+        self.send_vault_state(wid);
+        true
+    }
+
+    fn vault_error(&mut self, wid: WindowId, err: vault::VaultError) {
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ChromeEvent::Error { message: err.to_string() });
+        }
+        self.send_vault_state(wid);
+    }
+
+    fn vault_setup(&mut self, wid: WindowId, password: &str) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        match self.shared.vault.setup(self.shared.storage.connection(), password) {
+            Ok(()) => self.broadcast_vault(),
+            Err(e) => self.vault_error(wid, e),
+        }
+    }
+
+    fn vault_unlock(&mut self, wid: WindowId, password: &str) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        match self.shared.vault.unlock(self.shared.storage.connection(), password) {
+            Ok(()) => self.broadcast_vault(),
+            Err(e) => self.vault_error(wid, e),
+        }
+    }
+
+    fn vault_lock(&mut self, wid: WindowId) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        self.shared.vault.lock();
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.send_vault_state(id);
+            self.send_origin_matches(id);
+        }
+    }
+
+    fn vault_change_password(&mut self, wid: WindowId, current: &str, new_password: &str) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        match self
+            .shared
+            .vault
+            .change_master_password(self.shared.storage.connection(), current, new_password)
+        {
+            Ok(()) => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::Toast { message: "Master password changed".into() });
+                }
+                self.send_vault_state(wid);
+            }
+            Err(e) => self.vault_error(wid, e),
+        }
+    }
+
+    fn vault_list(&mut self, wid: WindowId, query: Option<&str>) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        match self.shared.vault.list_entries(self.shared.storage.connection(), query) {
+            Ok(entries) => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::VaultEntries { entries });
+                }
+            }
+            Err(e) => self.vault_error(wid, e),
+        }
+    }
+
+    fn vault_reveal(&mut self, wid: WindowId, id: i64) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        match self.shared.vault.reveal_entry(self.shared.storage.connection(), id) {
+            Ok(entry) => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::VaultEntryRevealed {
+                        id: entry.id,
+                        username: entry.username.clone(),
+                        password: ipc::SecretString::from(entry.password.clone()),
+                        notes: ipc::SecretString::from(entry.notes.clone()),
+                        url: entry.url.clone(),
+                        origin: entry.origin.clone(),
+                        name: entry.name.clone(),
+                    });
+                }
+            }
+            Err(e) => self.vault_error(wid, e),
+        }
+    }
+
+    fn vault_add(&mut self, wid: WindowId, name: &str, url: &str, username: &str, password: &str, notes: &str) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        match self
+            .shared
+            .vault
+            .add_entry(self.shared.storage.connection(), name, url, username, password, notes)
+        {
+            Ok(_) => self.broadcast_vault(),
+            Err(e) => self.vault_error(wid, e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vault_update(
+        &mut self,
+        wid: WindowId,
+        id: i64,
+        name: &str,
+        url: &str,
+        username: &str,
+        password: Option<&str>,
+        notes: Option<&str>,
+    ) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        match self.shared.vault.update_entry(
+            self.shared.storage.connection(),
+            id,
+            name,
+            url,
+            username,
+            password,
+            notes,
+        ) {
+            Ok(()) => self.broadcast_vault(),
+            Err(e) => self.vault_error(wid, e),
+        }
+    }
+
+    fn vault_delete(&mut self, wid: WindowId, id: i64) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        match self.shared.vault.delete_entry(self.shared.storage.connection(), id) {
+            Ok(_) => self.broadcast_vault(),
+            Err(e) => self.vault_error(wid, e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vault_generate(
+        &mut self,
+        wid: WindowId,
+        length: u8,
+        uppercase: bool,
+        lowercase: bool,
+        digits: bool,
+        symbols: bool,
+        avoid_ambiguous: bool,
+    ) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        let opts = GeneratorOptions {
+            length,
+            uppercase,
+            lowercase,
+            digits,
+            symbols,
+            avoid_ambiguous,
+        };
+        match vault::generate_password(&opts) {
+            Ok(generated) => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::GeneratedPassword {
+                        password: ipc::SecretString::from(generated.password.clone()),
+                        entropy_bits: generated.entropy_bits,
+                        strength: generated.strength.clone(),
+                    });
+                }
+            }
+            Err(e) => self.vault_error(wid, e),
+        }
+    }
+
+    fn vault_import(&mut self, wid: WindowId, csv: &str) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        match self.shared.vault.import_csv(self.shared.storage.connection(), csv) {
+            Ok(n) => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::Toast { message: format!("Imported {n} logins") });
+                }
+                self.broadcast_vault();
+            }
+            Err(e) => self.vault_error(wid, e),
+        }
+    }
+
+    fn vault_export(&mut self, wid: WindowId) {
+        if self.reject_private_vault(wid) {
+            return;
+        }
+        match self.shared.vault.export_csv(self.shared.storage.connection()) {
+            Ok(csv) => {
+                let mut csv = zeroize::Zeroizing::new(csv);
+                match vault::write_csv_export(&csv, &crate::config::downloads_dir()) {
+                    Ok(path) => {
+                        csv.zeroize();
+                        if let Some(w) = self.windows.get_mut(&wid) {
+                            w.emit(ChromeEvent::VaultExported {
+                                path: path.display().to_string(),
+                            });
+                            w.emit(ChromeEvent::Toast {
+                                message: format!("Exported passwords to {}", path.display()),
+                            });
+                        }
+                    }
+                    Err(e) => self.vault_error(wid, e),
+                }
+            }
+            Err(e) => self.vault_error(wid, e),
+        }
+    }
+
+    fn vault_fill(&mut self, wid: WindowId, id: i64) {
+        if self.reject_private_vault(wid) {
+            if let Some(w) = self.windows.get_mut(&wid) {
+                w.emit(ChromeEvent::VaultFilled { ok: false });
+            }
+            return;
+        }
+        let page_url = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.tabs.active())
+            .filter(|t| !t.is_internal())
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let revealed = match self.shared.vault.reveal_entry(self.shared.storage.connection(), id) {
+            Ok(e) => e,
+            Err(e) => {
+                self.vault_error(wid, e);
+                return;
+            }
+        };
+        if !vault::origins_match(&page_url, &revealed.origin) {
+            if let Some(w) = self.windows.get_mut(&wid) {
+                w.emit(ChromeEvent::Error {
+                    message: "This login does not match the current site".into(),
+                });
+                w.emit(ChromeEvent::VaultFilled { ok: false });
+            }
+            return;
+        }
+        let script = vault::autofill_script(&revealed.username, &revealed.password, &revealed.origin);
+        let filled = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.active_view())
+            .map(|view| view.evaluate_script(&script).is_ok())
+            .unwrap_or(false);
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ChromeEvent::VaultFilled { ok: filled });
+            if filled {
+                w.emit(ChromeEvent::Toast { message: "Login filled".into() });
+            }
         }
     }
 }
@@ -2561,6 +3020,11 @@ pub fn download_profile_key(private: bool) -> &'static str {
     }
 }
 
+/// Private windows never unlock, read, save to, or autofill from the vault.
+pub fn vault_access_allowed(private: bool) -> bool {
+    !vault::private_window_blocks_vault(private)
+}
+
 fn parse_script_json(result: &str) -> Value {
     match serde_json::from_str::<Value>(result) {
         Ok(Value::String(s)) => serde_json::from_str(&s).unwrap_or(json!({})),
@@ -2676,6 +3140,8 @@ mod tests {
         assert!(!open_disk_storage_on_startup(true));
         assert!(open_disk_storage_on_startup(false));
         assert!(!broadcast_settings_includes_private());
+        assert!(!vault_access_allowed(true));
+        assert!(vault_access_allowed(false));
     }
 
     #[test]

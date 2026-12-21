@@ -46,6 +46,25 @@ impl From<std::io::Error> for StorageError {
 
 pub type Result<T> = std::result::Result<T, StorageError>;
 
+/// Restricts the data directory and database files to the current user on Unix.
+pub fn harden_unix_permissions(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(dir) = db_path.parent() {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+        for suffix in ["-wal", "-shm"] {
+            let extra = PathBuf::from(format!("{}{suffix}", db_path.display()));
+            if extra.exists() {
+                let _ = std::fs::set_permissions(&extra, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    let _ = db_path;
+}
+
 /// Current Unix time in seconds.
 pub fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
@@ -204,6 +223,7 @@ impl Storage {
             }
         }
         let conn = Connection::open(path)?;
+        harden_unix_permissions(path);
         Self::from_connection(conn)
     }
 
@@ -215,6 +235,10 @@ impl Storage {
     fn from_connection(conn: Connection) -> Result<Storage> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA)?;
+        crate::vault::ensure_schema(&conn).map_err(|e| match e {
+            crate::vault::VaultError::Sqlite(s) => StorageError::Sqlite(s),
+            other => StorageError::Io(std::io::Error::other(other.to_string())),
+        })?;
         Ok(Storage { conn })
     }
 
@@ -686,6 +710,21 @@ mod tests {
         let s = Storage::open_at(&path).unwrap();
         assert!(s.is_bookmarked("https://persist.example/").unwrap());
         drop(s);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_db_and_dir_permissions_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oxide-storage-perm-{}", uuid::Uuid::new_v4()));
+        let path = dir.join(DB_FILE_NAME);
+        let s = Storage::open_at(&path).unwrap();
+        drop(s);
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let db_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(db_mode, 0o600);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

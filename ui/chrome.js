@@ -76,7 +76,7 @@
   };
   const INTERNAL_PAGES = {
     "newtab": "New Tab", "settings": "Settings", "bookmarks": "Bookmarks",
-    "history": "History", "downloads": "Downloads",
+    "history": "History", "downloads": "Downloads", "passwords": "Passwords",
   };
   const SHORTCUTS_REF = [
     ["New tab", ["Ctrl", "T"]],
@@ -100,6 +100,7 @@
     ["Toggle vertical tabs", ["Ctrl", "Shift", "V"]],
     ["Toggle split view", ["Ctrl", "Shift", "S"]],
     ["Reader view", ["Ctrl", "Alt", "R"]],
+    ["Passwords", ["Ctrl", "Shift", "P"]],
   ];
 
   function internalPageOf(url) {
@@ -221,6 +222,7 @@
     defaultZoom: (v) => ["default_zoom", v],
     tabLayout: (v) => ["tab_layout", v],
     verticalSidebarCollapsed: (v) => ["vertical_sidebar_collapsed", !!v],
+    vaultAutoLockMinutes: (v) => ["vault_auto_lock_minutes", Number(v)],
   };
 
   function saveShortcutsNative() {
@@ -305,6 +307,22 @@
       case "group.toggleCollapsed": return sendCmd("ToggleTabGroupCollapsed", { id: Number(p.id), collapsed: p.collapsed });
       case "group.closeTabs": return sendCmd("CloseTabGroup", { id: Number(p.id) });
       case "tab.setGroup": return sendCmd("SetTabGroup", { id: Number(p.id), group: p.groupId == null ? null : Number(p.groupId) });
+      case "vault.state": return sendCmd("GetVaultState");
+      case "vault.setup": return sendCmd("VaultSetup", { password: p.password });
+      case "vault.unlock": return sendCmd("VaultUnlock", { password: p.password });
+      case "vault.lock": return sendCmd("VaultLock");
+      case "vault.change": return sendCmd("VaultChangePassword", { current: p.current, new_password: p.new_password });
+      case "vault.list": return p.query ? sendCmd("ListVaultEntries", { query: p.query }) : sendCmd("ListVaultEntries");
+      case "vault.reveal": return sendCmd("RevealVaultEntry", { id: Number(p.id) });
+      case "vault.add": return sendCmd("AddVaultEntry", { url: p.url, username: p.username || "", password: p.password, name: p.name || "", notes: p.notes || "" });
+      case "vault.update": return sendCmd("UpdateVaultEntry", { id: Number(p.id), url: p.url, username: p.username || "", password: p.password || null, name: p.name || "", notes: p.notes == null ? null : p.notes });
+      case "vault.delete": return sendCmd("DeleteVaultEntry", { id: Number(p.id) });
+      case "vault.lookup": return sendCmd("LookupVaultOrigin");
+      case "vault.generate": return sendCmd("GeneratePassword", { length: Number(p.length) || 20, uppercase: p.uppercase !== false, lowercase: p.lowercase !== false, digits: p.digits !== false, symbols: p.symbols !== false, avoid_ambiguous: p.avoid_ambiguous !== false });
+      case "vault.import": return sendCmd("ImportVaultCsv", { csv: p.csv || "" });
+      case "vault.export": return sendCmd("ExportVaultCsv");
+      case "vault.fill": return sendCmd("FillVaultEntry", { id: Number(p.id) });
+      case "vault.saveLogin": return sendCmd("SaveVaultLogin", { url: p.url, username: p.username || "", password: p.password });
       case "open": {
         const page = internalPageOf(p.url);
         if (p.target === "new") return sendCmd("NewTab", { url: p.url });
@@ -335,6 +353,7 @@
     clearOnExit: false,
     tabLayout: "horizontal",
     verticalSidebarCollapsed: false,
+    vaultAutoLockMinutes: 15,
   };
 
   const state = {
@@ -355,6 +374,7 @@
     activePane: "primary",
     reader: { active: false, article: null, prefs: { font: "sans", font_size: 18, width: "medium" } },
     readers: {},
+    vault: { state: "uninitialized", private: false, available: true, autoLockMinutes: 15, entries: [], matches: [], origin: null, revealed: {}, generated: null },
   };
 
   const ui = {
@@ -453,6 +473,8 @@
     if (c.tabLayout != null) o.tabLayout = String(c.tabLayout).toLowerCase();
     if (c.vertical_sidebar_collapsed != null) o.verticalSidebarCollapsed = !!c.vertical_sidebar_collapsed;
     if (c.verticalSidebarCollapsed != null) o.verticalSidebarCollapsed = !!c.verticalSidebarCollapsed;
+    if (c.vault_auto_lock_minutes != null) o.vaultAutoLockMinutes = Number(c.vault_auto_lock_minutes);
+    if (c.vaultAutoLockMinutes != null) o.vaultAutoLockMinutes = Number(c.vaultAutoLockMinutes);
     return o;
   }
   function titleForUrl(url) {
@@ -677,6 +699,58 @@
         if (String(ev.tab) === String(state.activeTabId) || ev.tab == null) state.reader = rec;
         break;
       }
+      case "VaultState":
+        state.vault.state = ev.state || "locked";
+        state.vault.private = !!ev.private;
+        state.vault.available = ev.available !== false && !ev.private;
+        if (ev.auto_lock_minutes != null) state.vault.autoLockMinutes = Number(ev.auto_lock_minutes);
+        if (state.vault.state !== "unlocked") { state.vault.entries = []; state.vault.revealed = {}; state.vault.generated = null; }
+        else if (!demoMode) sendCmd("ListVaultEntries");
+        break;
+      case "VaultEntries":
+        state.vault.entries = Array.isArray(ev.entries) ? ev.entries : [];
+        if (internalPageOf((activeTab() || {}).url) === "passwords" && $("#pw-list")) {
+          renderPasswordList();
+          return;
+        }
+        break;
+      case "VaultEntryRevealed":
+        // Rust delivers each event twice (`__OXIDE_EVENT__` and the `oxide` CustomEvent).
+        // Copy-only reveals must ignore both deliveries so the row never caches plaintext.
+        if (ui.pwCopyAfterReveal && String(ui.pwCopyAfterReveal) === String(ev.id)) {
+          if (!ui.pwCopyDidCopy) {
+            copyPasswordSecret(ev.password || "");
+            ui.pwCopyDidCopy = true;
+          }
+          return;
+        }
+        if (ev.id != null) state.vault.revealed[String(ev.id)] = { password: ev.password || "", notes: ev.notes || "", username: ev.username || "" };
+        if (ui.pwEditPending && String(ui.pwEditPending) === String(ev.id)) {
+          const pw = $("#pw-form-password");
+          const notes = $("#pw-form-notes");
+          if (pw) { pw.value = ev.password || ""; pw.placeholder = ""; pw.disabled = false; }
+          if (notes) { notes.value = ev.notes || ""; notes.disabled = false; }
+          ui.pwEditPending = null;
+          ui.pwEditReady = true;
+        }
+        break;
+      case "VaultOriginMatches":
+        state.vault.matches = Array.isArray(ev.entries) ? ev.entries : [];
+        state.vault.origin = ev.origin || null;
+        if (ev.state) state.vault.state = ev.state;
+        if (ev.available === false) state.vault.available = false;
+        if ($("#password-pop") && !$("#password-pop").hidden) renderPasswordPopover();
+        break;
+      case "GeneratedPassword":
+        state.vault.generated = { password: ev.password || "", entropy_bits: Number(ev.entropy_bits) || 0, strength: ev.strength || "" };
+        if (ui.pwFillGenerated) {
+          const field = $("#pw-form-password");
+          if (field) field.value = ev.password || "";
+          ui.pwFillGenerated = false;
+        }
+        break;
+      case "VaultExported": toast("Exported passwords to " + (ev.path || "Downloads")); return;
+      case "VaultFilled": break;
       case "Toast": toast(ev.message || ""); return;
       case "Error": toast(ev.message || "Something went wrong"); return;
       default: console.warn("[oxide] unknown event", name); return;
@@ -697,6 +771,7 @@
     else if (["history"].includes(a)) openUrl("oxide://history", "current");
     else if (["downloads"].includes(a)) openUrl("oxide://downloads", "current");
     else if (["settings"].includes(a)) openUrl("oxide://settings", "current");
+    else if (["passwords", "password"].includes(a)) openUrl("oxide://passwords", "current");
     else if (["togglebookmarksbar", "bookmarksbar"].includes(a)) toggleBookmarksBar();
     else if (["bookmark", "togglebookmark", "bookmarkpage"].includes(a)) toggleBookmark();
     else if (["menu"].includes(a)) togglePopover($("#menu-pop"), $("#menu-btn"));
@@ -922,6 +997,11 @@
       const avail = !!(t && (t.readerAvailable || /^https?:/i.test(t.url || "")));
       readerBtn.hidden = !avail;
       readerBtn.classList.toggle("active", !!(state.reader && state.reader.active));
+    }
+    const pwBtn = $("#password-btn");
+    if (pwBtn) {
+      const show = !state.private && t && /^https?:/i.test(t.url || "") && !isInternal(t.url);
+      pwBtn.hidden = !show;
     }
     const splitBtn = $("#split-btn");
     if (splitBtn) splitBtn.classList.toggle("open", !!state.split);
@@ -1163,6 +1243,7 @@
     else if (page === "bookmarks") renderBookmarks();
     else if (page === "history") renderHistory();
     else if (page === "downloads") renderDownloads();
+    else if (page === "passwords") renderPasswords();
   }
 
   let lastRequestedPage = null;
@@ -1174,15 +1255,347 @@
     else if (page === "downloads") sendCmd("GetDownloads");
     else if (page === "settings") { sendCmd("GetSettings"); sendCmd("GetHistory"); }
     else if (page === "newtab") sendCmd("GetNewTabData");
+    else if (page === "passwords") sendCmd("GetVaultState");
   }
 
   // Tell Rust when a popover / menu / modal / find bar is open so the chrome webview can
   // expand over the page area and draw it (SetChromeOverlay).
   let lastOverlay = null;
   function syncOverlay() {
-    const open = !$("#shield-pop").hidden || !$("#menu-pop").hidden || !$("#ctx-menu").hidden || modalOpen();
+    const open = !$("#shield-pop").hidden || !$("#menu-pop").hidden || !$("#ctx-menu").hidden || !$("#password-pop").hidden || modalOpen();
     document.documentElement.classList.toggle("overlay-open", open);
     if (open !== lastOverlay) { lastOverlay = open; sendIpc("chrome.overlay", { open }); }
+  }
+
+  function downloadText(name, text) {
+    try {
+      const blob = new Blob([text], { type: "text/csv;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    } catch (e) { toast("Could not export CSV"); }
+  }
+
+  function copyText(value, label) {
+    const text = String(value || "");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => toast(label + " copied")).catch(() => toast("Could not copy"));
+    } else toast("Could not copy");
+  }
+  function copyPasswordSecret(value) {
+    copyText(value, "Password");
+    clearTimeout(ui.pwClipTimer);
+    ui.pwClipTimer = setTimeout(() => {
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText("").catch(() => {});
+    }, 30000);
+  }
+  function masterLen(pw) { return Array.from(String(pw || "")).length; }
+
+  function masterStrength(pw) {
+    const s = String(pw || "");
+    let score = 0;
+    if (s.length >= 8) score++;
+    if (s.length >= 12) score++;
+    if (/[a-z]/.test(s) && /[A-Z]/.test(s)) score++;
+    if (/\d/.test(s)) score++;
+    if (/[^A-Za-z0-9]/.test(s)) score++;
+    const labels = ["weak", "weak", "fair", "fair", "strong", "excellent"];
+    return { score, label: labels[score] || "weak", pct: Math.min(100, score * 20) };
+  }
+
+  function renderPasswords() {
+    const root = $("#pw-root");
+    if (!root) return;
+    if (state.private || state.vault.available === false) {
+      root.innerHTML = '<div class="pw-unavailable"><svg class="icon"><use href="#i-key"/></svg><h2>Passwords unavailable</h2><p>Private windows never unlock, read, save, or autofill from the password vault.</p></div>';
+      return;
+    }
+    const st = state.vault.state || "uninitialized";
+    if (st === "uninitialized") {
+      root.innerHTML = '<div class="card pw-hero"><h2>Set up passwords</h2><p>Create a master password. Oxide stores logins locally with Argon2id and AES-256-GCM. Nothing is synced and there is no telemetry.</p>' +
+        '<div class="pw-stack"><label>Master password<input class="text-field" id="pw-setup-pass" type="password" autocomplete="new-password"></label>' +
+        '<div class="pw-meter" id="pw-setup-meter"><i></i></div><div class="setting-desc" id="pw-setup-strength">Use at least 8 characters.</div>' +
+        '<label>Confirm master password<input class="text-field" id="pw-setup-confirm" type="password" autocomplete="new-password"></label>' +
+        '<button class="btn primary" id="pw-setup-go">Create vault</button></div></div>';
+      return;
+    }
+    if (st === "locked") {
+      root.innerHTML = '<div class="card pw-hero"><h2>Unlock passwords</h2><p>Enter your master password to open the local vault.</p>' +
+        '<div class="pw-stack"><label>Master password<input class="text-field" id="pw-unlock-pass" type="password" autocomplete="current-password"></label>' +
+        '<button class="btn primary" id="pw-unlock-go">Unlock</button></div></div>';
+      return;
+    }
+    const search = $("#pw-search");
+    if (search && $("#pw-list") && document.activeElement === search) {
+      renderPasswordList();
+      return;
+    }
+    const gen = state.vault.generated || {};
+    let html = '<div class="page-head"><h2><svg class="icon"><use href="#i-key"/></svg>Passwords</h2>' +
+      '<div class="page-search"><svg class="icon"><use href="#i-search"/></svg><input id="pw-search" type="text" placeholder="Search site or username" value="' + esc(ui.pwSearch || "") + '"></div>' +
+      '<button class="btn" id="pw-lock">Lock</button><button class="btn primary" id="pw-add">Add login</button></div>';
+    html += '<div class="pw-toolbar"><button class="btn small" id="pw-import">Import CSV</button><button class="btn small" id="pw-export">Export CSV</button>' +
+      '<button class="btn small" id="pw-change">Change master password</button><input id="pw-import-file" type="file" accept=".csv,text/csv" hidden></div>';
+    html += '<div class="pw-grid"><div class="list" id="pw-list"></div><div class="card"><h3>Password generator</h3><p class="card-desc">Generated locally with a CSPRNG in Rust.</p><div class="pw-stack">' +
+      '<label>Length <input class="text-field" id="pw-gen-length" type="number" min="8" max="64" value="' + esc(ui.pwGenLength || 20) + '"></label>' +
+      '<label class="pw-check"><input type="checkbox" id="pw-gen-upper"' + (ui.pwGenUpper !== false ? " checked" : "") + "> Uppercase</label>" +
+      '<label class="pw-check"><input type="checkbox" id="pw-gen-lower"' + (ui.pwGenLower !== false ? " checked" : "") + "> Lowercase</label>" +
+      '<label class="pw-check"><input type="checkbox" id="pw-gen-digits"' + (ui.pwGenDigits !== false ? " checked" : "") + "> Digits</label>" +
+      '<label class="pw-check"><input type="checkbox" id="pw-gen-symbols"' + (ui.pwGenSymbols !== false ? " checked" : "") + "> Symbols</label>" +
+      '<label class="pw-check"><input type="checkbox" id="pw-gen-ambig"' + (ui.pwGenAmbig !== false ? " checked" : "") + "> Avoid ambiguous</label>" +
+      '<button class="btn primary" id="pw-gen-go">Generate</button>' +
+      (gen.password ? '<div class="text-field pw-secret" id="pw-gen-out">' + esc(gen.password) + '</div><div class="setting-desc">' + esc(Math.round(gen.entropy_bits || 0)) + " bits · " + esc(gen.strength || "") + '</div><button class="btn small" id="pw-gen-copy">Copy password</button>' : "") +
+      "</div></div></div>";
+    root.innerHTML = html;
+    renderPasswordList();
+  }
+
+  function renderPasswordList() {
+    const list = $("#pw-list");
+    if (!list) return;
+    const q = (ui.pwSearch || "").toLowerCase();
+    const items = (state.vault.entries || []).filter((e) => !q || [e.name, e.origin, e.url, e.username].join(" ").toLowerCase().includes(q));
+    if (!items.length) {
+      list.innerHTML = '<div class="empty"><svg class="icon"><use href="#i-key"/></svg><div>' + ((state.vault.entries || []).length ? "No logins match your search." : "No saved logins yet.") + "</div></div>";
+      return;
+    }
+    list.innerHTML = items.map((e) => {
+      const rev = state.vault.revealed[String(e.id)];
+      const secret = rev ? rev.password : "••••••••";
+      return '<div class="list-row" data-id="' + esc(e.id) + '"><div class="row-main"><div class="row-title">' + esc(e.name || e.origin) + '</div><div class="row-sub">' + esc(e.username || "(no username)") + " · " + esc(e.origin) + '</div><div class="row-sub pw-secret">' + esc(secret) + "</div></div>" +
+        '<div class="pw-row-actions">' +
+        '<button class="btn small" data-act="reveal">' + (rev ? "Hide" : "Reveal") + "</button>" +
+        '<button class="btn small" data-act="copy-user">Copy username</button>' +
+        '<button class="btn small" data-act="copy-pass">Copy password</button>' +
+        '<button class="icon-btn" data-act="edit" title="Edit"><svg class="icon"><use href="#i-edit"/></svg></button>' +
+        '<button class="icon-btn danger" data-act="delete" title="Delete"><svg class="icon"><use href="#i-trash"/></svg></button>' +
+        "</div></div>";
+    }).join("");
+  }
+
+  function passwordForm(existing) {
+    const e = existing || { name: "", url: "", username: "", notes: "" };
+    openModal({
+      title: existing ? "Edit login" : "Add login",
+      body: '<div class="pw-stack">' +
+        '<label>Name<input class="text-field" id="pw-form-name" value="' + esc(e.name || "") + '"></label>' +
+        '<label>Origin / URL<input class="text-field" id="pw-form-url" value="' + esc(e.url || "") + '" placeholder="https://example.com/"></label>' +
+        '<label>Username<input class="text-field" id="pw-form-user" value="' + esc(e.username || "") + '"></label>' +
+        '<label>Password<div class="row"><input class="text-field" id="pw-form-password" type="password" value="' + esc((existing && state.vault.revealed[String(existing.id)] && state.vault.revealed[String(existing.id)].password) || "") + '" placeholder="' + (existing ? "Loading…" : "") + '"' + (existing && !state.vault.revealed[String(existing.id)] ? " disabled" : "") + '><button class="btn small" type="button" id="pw-form-gen">Generate</button></div></label>' +
+        '<label>Notes<textarea class="text-field" id="pw-form-notes" rows="3"' + (existing && !state.vault.revealed[String(existing.id)] ? " disabled" : "") + ">" + esc((existing && state.vault.revealed[String(existing.id)] && state.vault.revealed[String(existing.id)].notes) || "") + "</textarea></label></div>",
+      actions: [
+        { label: "Cancel" },
+        { label: "Save", kind: "primary", onClick: () => {
+          if (existing && ui.pwEditPending) { toast("Still loading login"); return false; }
+          const payload = {
+            name: $("#pw-form-name").value.trim(),
+            url: $("#pw-form-url").value.trim(),
+            username: $("#pw-form-user").value,
+            password: $("#pw-form-password").value,
+            notes: $("#pw-form-notes").value,
+          };
+          if (!payload.url) { toast("URL is required"); return false; }
+          if (!existing && !payload.password) { toast("URL and password are required"); return false; }
+          if (existing) sendIpc("vault.update", { id: existing.id, url: payload.url, username: payload.username, password: payload.password || null, name: payload.name, notes: payload.notes });
+          else sendIpc("vault.add", payload);
+          const pwField = $("#pw-form-password"); if (pwField) pwField.value = "";
+          if (demoMode) demoVaultSave(existing, payload);
+          return true;
+        } },
+      ],
+    });
+    if (existing && !state.vault.revealed[String(existing.id)]) {
+      ui.pwEditPending = existing.id;
+      ui.pwEditReady = false;
+      sendIpc("vault.reveal", { id: existing.id });
+    }
+    const genBtn = $("#pw-form-gen");
+    if (genBtn) genBtn.addEventListener("click", () => { ui.pwFillGenerated = true; requestGeneratedPassword(); });
+  }
+
+  function requestGeneratedPassword() {
+    sendIpc("vault.generate", {
+      length: Number(ui.pwGenLength) || 20,
+      uppercase: ui.pwGenUpper !== false,
+      lowercase: ui.pwGenLower !== false,
+      digits: ui.pwGenDigits !== false,
+      symbols: ui.pwGenSymbols !== false,
+      avoid_ambiguous: ui.pwGenAmbig !== false,
+    });
+    if (demoMode) {
+      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*";
+      let pw = "";
+      for (let i = 0; i < (Number(ui.pwGenLength) || 20); i++) pw += chars[Math.floor(Math.random() * chars.length)];
+      state.vault.generated = { password: pw, entropy_bits: pw.length * 5.5, strength: "strong" };
+      if (ui.pwFillGenerated) { const field = $("#pw-form-password"); if (field) field.value = pw; ui.pwFillGenerated = false; }
+      renderAll();
+    }
+  }
+
+  function demoVaultSave(existing, payload) {
+    if (!demoMode) return;
+    if (existing) {
+      state.vault.entries = state.vault.entries.map((e) => String(e.id) === String(existing.id) ? Object.assign({}, e, payload, { origin: payload.url }) : e);
+      state.vault.revealed[String(existing.id)] = { password: payload.password, notes: payload.notes, username: payload.username };
+    } else {
+      const id = Date.now();
+      state.vault.entries.push({ id, name: payload.name, url: payload.url, origin: payload.url, username: payload.username, updated_at: Math.floor(Date.now() / 1000) });
+      state.vault.revealed[String(id)] = { password: payload.password, notes: payload.notes, username: payload.username };
+    }
+  }
+
+  function renderPasswordPopover() {
+    const body = $("#password-pop-body");
+    const originEl = $("#password-pop-origin");
+    if (!body) return;
+    const t = activeTab();
+    if (originEl) originEl.textContent = state.vault.origin || (t && t.url) || "—";
+    if (state.private || state.vault.available === false) {
+      body.innerHTML = '<p class="pop-note">Passwords are unavailable in private windows.</p>';
+      return;
+    }
+    if (state.vault.state === "uninitialized") {
+      body.innerHTML = '<p class="pop-note">Set up the password vault to save logins.</p><button class="btn primary" id="pw-pop-open">Open Passwords</button>';
+      return;
+    }
+    if (state.vault.state !== "unlocked") {
+      body.innerHTML = '<div class="pw-stack"><input class="text-field" id="pw-pop-unlock" type="password" placeholder="Master password"><button class="btn primary" id="pw-pop-unlock-go">Unlock</button></div>';
+      return;
+    }
+    const matches = state.vault.matches || [];
+    let html = "";
+    if (t && /^http:/i.test(t.url || "")) html += '<p class="pop-note">Insecure HTTP site. Only fill if you trust this connection.</p>';
+    html += matches.map((e) => '<div class="pw-pop-item" data-id="' + esc(e.id) + '"><div class="row-main"><div class="row-title">' + esc(e.username || e.name) + '</div><div class="row-sub">' + esc(e.origin) + '</div></div><button class="btn small primary" data-fill="' + esc(e.id) + '">Fill</button></div>').join("");
+    if (!matches.length) html += '<p class="pop-note">No saved logins for this exact origin.</p>';
+    html += '<div class="pw-stack" style="margin-top:8px"><input class="text-field" id="pw-pop-user" placeholder="Username"><input class="text-field" id="pw-pop-pass" type="password" placeholder="Password"><button class="btn" id="pw-pop-save">Save login for this site</button></div>';
+    body.innerHTML = html;
+  }
+
+  function wirePasswords() {
+    const root = $("#pw-root");
+    if (root) {
+      root.addEventListener("input", (e) => {
+        if (e.target.id === "pw-setup-pass") {
+          const m = masterStrength(e.target.value);
+          const meter = $("#pw-setup-meter");
+          if (meter) { meter.className = "pw-meter " + m.label; meter.firstElementChild.style.width = m.pct + "%"; }
+          const lab = $("#pw-setup-strength");
+          if (lab) lab.textContent = e.target.value ? ("Strength: " + m.label) : "Use at least 8 characters.";
+        }
+        if (e.target.id === "pw-search") {
+          ui.pwSearch = e.target.value;
+          renderPasswordList();
+        }
+      });
+      root.addEventListener("click", (e) => {
+        if (e.target.id === "pw-setup-go") {
+          const a = $("#pw-setup-pass").value, b = $("#pw-setup-confirm").value;
+          if (masterLen(a) < 8) { toast("Master password must be at least 8 characters"); return; }
+          if (a !== b) { toast("Master passwords do not match"); return; }
+          sendIpc("vault.setup", { password: a });
+          $("#pw-setup-pass").value = ""; $("#pw-setup-confirm").value = "";
+          if (demoMode) { state.vault.state = "unlocked"; renderAll(); }
+          return;
+        }
+        if (e.target.id === "pw-unlock-go") {
+          sendIpc("vault.unlock", { password: $("#pw-unlock-pass").value });
+          $("#pw-unlock-pass").value = "";
+          if (demoMode) { state.vault.state = "unlocked"; renderAll(); }
+          return;
+        }
+        if (e.target.id === "pw-lock") { sendIpc("vault.lock", {}); if (demoMode) { state.vault.state = "locked"; state.vault.revealed = {}; renderAll(); } return; }
+        if (e.target.id === "pw-add") { passwordForm(null); return; }
+        if (e.target.id === "pw-export") { sendIpc("vault.export", {}); return; }
+        if (e.target.id === "pw-import") { $("#pw-import-file").click(); return; }
+        if (e.target.id === "pw-change") {
+          openModal({
+            title: "Change master password",
+            body: '<div class="pw-stack"><label>Current<input class="text-field" id="pw-cur" type="password"></label><label>New<input class="text-field" id="pw-new" type="password"></label><label>Confirm<input class="text-field" id="pw-new2" type="password"></label></div>',
+            actions: [{ label: "Cancel" }, { label: "Change", kind: "primary", onClick: () => {
+              if ($("#pw-new").value !== $("#pw-new2").value) { toast("New passwords do not match"); return false; }
+              sendIpc("vault.change", { current: $("#pw-cur").value, new_password: $("#pw-new").value });
+              return true;
+            } }],
+          });
+          return;
+        }
+        if (e.target.id === "pw-gen-go") {
+          ui.pwGenLength = Number($("#pw-gen-length").value) || 20;
+          ui.pwGenUpper = $("#pw-gen-upper").checked;
+          ui.pwGenLower = $("#pw-gen-lower").checked;
+          ui.pwGenDigits = $("#pw-gen-digits").checked;
+          ui.pwGenSymbols = $("#pw-gen-symbols").checked;
+          ui.pwGenAmbig = $("#pw-gen-ambig").checked;
+          requestGeneratedPassword();
+          return;
+        }
+        if (e.target.id === "pw-gen-copy" && state.vault.generated) { copyPasswordSecret(state.vault.generated.password); return; }
+        const row = e.target.closest(".list-row");
+        const act = e.target.closest("[data-act]");
+        if (!row || !act) return;
+        const entry = (state.vault.entries || []).find((x) => String(x.id) === String(row.dataset.id));
+        if (!entry) return;
+        if (act.dataset.act === "reveal") {
+          ui.pwCopyAfterReveal = null;
+          ui.pwCopyDidCopy = false;
+          if (state.vault.revealed[String(entry.id)]) { delete state.vault.revealed[String(entry.id)]; renderPasswords(); }
+          else { sendIpc("vault.reveal", { id: entry.id }); if (demoMode) renderPasswords(); }
+        } else if (act.dataset.act === "copy-user") copyText(entry.username, "Username");
+        else if (act.dataset.act === "copy-pass") {
+          const rev = state.vault.revealed[String(entry.id)];
+          if (rev) copyPasswordSecret(rev.password);
+          else {
+            ui.pwCopyAfterReveal = String(entry.id);
+            ui.pwCopyDidCopy = false;
+            sendIpc("vault.reveal", { id: entry.id });
+          }
+        } else if (act.dataset.act === "edit") {
+          ui.pwCopyAfterReveal = null;
+          ui.pwCopyDidCopy = false;
+          passwordForm(entry);
+        } else if (act.dataset.act === "delete") {
+          sendIpc("vault.delete", { id: entry.id });
+          if (demoMode) { state.vault.entries = state.vault.entries.filter((x) => String(x.id) !== String(entry.id)); renderAll(); }
+        }
+      });
+      root.addEventListener("change", (e) => {
+        if (e.target.id === "pw-import-file" && e.target.files && e.target.files[0]) {
+          const reader = new FileReader();
+          reader.onload = () => sendIpc("vault.import", { csv: String(reader.result || "") });
+          reader.readAsText(e.target.files[0]);
+        }
+      });
+      root.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        if (e.target.id === "pw-setup-pass" || e.target.id === "pw-setup-confirm") { e.preventDefault(); const b = $("#pw-setup-go"); if (b) b.click(); }
+        if (e.target.id === "pw-unlock-pass") { e.preventDefault(); const b = $("#pw-unlock-go"); if (b) b.click(); }
+      });
+    }
+    const pwBtn = $("#password-btn");
+    if (pwBtn) pwBtn.addEventListener("click", (e) => {
+      e.preventDefault(); e.stopPropagation();
+      sendIpc("vault.lookup", {});
+      renderPasswordPopover();
+      togglePopover($("#password-pop"), pwBtn);
+    });
+    const pop = $("#password-pop");
+    if (pop) pop.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.id === "pw-pop-unlock") { e.preventDefault(); const b = $("#pw-pop-unlock-go"); if (b) b.click(); }
+    });
+    if (pop) pop.addEventListener("click", (e) => {
+      if (e.target.id === "pw-pop-open") { closePopovers(); openUrl("oxide://passwords", "current"); return; }
+      if (e.target.id === "pw-pop-unlock-go") { sendIpc("vault.unlock", { password: $("#pw-pop-unlock").value }); $("#pw-pop-unlock").value = ""; return; }
+      const fill = e.target.closest("[data-fill]");
+      if (fill) { sendIpc("vault.fill", { id: fill.dataset.fill }); closePopovers(); return; }
+      if (e.target.id === "pw-pop-save") {
+        const t = activeTab();
+        sendIpc("vault.saveLogin", { url: t ? t.url : "", username: $("#pw-pop-user").value, password: $("#pw-pop-pass").value });
+        if ($("#pw-pop-user")) $("#pw-pop-user").value = "";
+        if ($("#pw-pop-pass")) $("#pw-pop-pass").value = "";
+      }
+    });
   }
 
   function renderAll() {
@@ -1288,6 +1701,14 @@
         row("Ad blocker", "Block ads and unwanted pop-ups.", switchHtml("adblockEnabled", s.adblockEnabled)) +
         row("HTTPS-only mode", "Upgrade connections to HTTPS when possible.", switchHtml("httpsOnly", s.httpsOnly)) +
         "</div>";
+      if (!state.private) {
+        html += '<div class="card"><h3>Passwords</h3><p class="card-desc">The local vault locks after idle time. 0 disables auto-lock.</p>' +
+          row("Auto-lock timeout", "Minutes of inactivity before the password vault locks.",
+            '<select class="select-field" data-setting-select="vaultAutoLockMinutes">' +
+            [0, 1, 5, 15, 30, 60].map((m) => '<option value="' + m + '"' + (Number(s.vaultAutoLockMinutes) === m ? " selected" : "") + ">" + (m === 0 ? "Never" : m + " min") + "</option>").join("") +
+            "</select>") +
+          "</div>";
+      }
       const histN = state.historyCount || state.history.length;
       html += '<div class="card"><h3>Browsing data</h3>' +
         row("Browsing history", histN + " entries", '<button class="btn danger small" data-action="clear-history">Clear history</button>') +
@@ -1600,9 +2021,10 @@
   // ======================================================================
   let openPop = null;
   function closePopovers() {
-    ["#shield-pop", "#menu-pop", "#ctx-menu"].forEach((s) => ($(s).hidden = true));
+    ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
     $("#shield-btn").classList.remove("open");
     $("#menu-btn").classList.remove("open");
+    const pwBtn = $("#password-btn"); if (pwBtn) pwBtn.classList.remove("open");
     openPop = null;
     syncOverlay();
   }
@@ -1661,7 +2083,13 @@
     const left = $("[data-modal-left]", actions);
     if (left) left.addEventListener("click", () => { if (!opts.leftAction.onClick || opts.leftAction.onClick() !== false) closeModal(); });
   }
-  function closeModal() { $("#modal-backdrop").hidden = true; modalOnClose = null; syncOverlay(); }
+  function closeModal() {
+    $("#modal-backdrop").hidden = true;
+    modalOnClose = null;
+    ui.pwEditPending = null;
+    ui.pwEditReady = false;
+    syncOverlay();
+  }
   function modalOpen() { return !$("#modal-backdrop").hidden; }
 
   function confirmModal(title, message, okLabel, onOk) {
@@ -2003,6 +2431,7 @@
         case "bookmarks": openUrl("oxide://bookmarks", "current"); break;
         case "history": openUrl("oxide://history", "current"); break;
         case "downloads": openUrl("oxide://downloads", "current"); break;
+        case "passwords": openUrl("oxide://passwords", "current"); break;
         case "settings": openUrl("oxide://settings", "current"); break;
         case "find": openFind(); break;
         case "toggle-bookmarks-bar": toggleBookmarksBar(); break;
@@ -2137,7 +2566,7 @@
       const sel = e.target.closest("[data-setting-select]");
       if (sel) {
         const key = sel.dataset.settingSelect;
-        setSetting(key, key === "defaultZoom" ? Number(sel.value) : sel.value);
+        setSetting(key, key === "defaultZoom" || key === "vaultAutoLockMinutes" ? Number(sel.value) : sel.value);
       }
       const inp = e.target.closest("[data-setting-input]");
       if (inp) setSetting(inp.dataset.settingInput, inp.value.trim());
@@ -2237,7 +2666,7 @@
 
   function wireGlobal() {
     document.addEventListener("pointerdown", (e) => {
-      if (openPop && !e.target.closest(".popover") && !e.target.closest("#shield-btn") && !e.target.closest("#menu-btn")) closePopovers();
+      if (openPop && !e.target.closest(".popover") && !e.target.closest("#shield-btn") && !e.target.closest("#menu-btn") && !e.target.closest("#password-btn")) closePopovers();
     }, true);
     $("#modal-backdrop").addEventListener("pointerdown", (e) => { if (e.target === $("#modal-backdrop")) closeModal(); });
     $("#modal-body").addEventListener("keydown", (e) => {
@@ -2276,6 +2705,7 @@
       if (k === "v" && e.shiftKey) { e.preventDefault(); sendIpc("layout.toggle"); if (demoMode) { state.settings.tabLayout = verticalTabs() ? "horizontal" : "vertical"; renderAll(); } return; }
       if (k === "s" && e.shiftKey) { e.preventDefault(); sendIpc("split.toggle"); if (demoMode) { state.split = !state.split; renderAll(); } return; }
       if (k === "o" && e.shiftKey) { e.preventDefault(); openUrl("oxide://bookmarks", "current"); return; }
+      if (k === "p" && e.shiftKey) { e.preventDefault(); openUrl("oxide://passwords", "current"); return; }
       if (key === ",") { e.preventDefault(); openUrl("oxide://settings", "current"); return; }
       if (k === "h" && !e.shiftKey) { e.preventDefault(); openUrl("oxide://history", "current"); return; }
       if (k === "j") { e.preventDefault(); openUrl("oxide://downloads", "current"); return; }
@@ -2401,11 +2831,11 @@
     ensureActive();
     // apply ?accent= for quick previews
     try { const a = new URLSearchParams(location.search).get("accent"); if (a) state.settings.accent = a; } catch (e) {}
-    wireTabs(); wireToolbar(); wireNewTab(); wireSettings(); wirePages(); wireFind(); wireGlobal(); wirePowerUser();
+    wireTabs(); wireToolbar(); wireNewTab(); wireSettings(); wirePages(); wireFind(); wireGlobal(); wirePowerUser(); wirePasswords();
     sendIpc("chrome.ready", {});
     renderAll();
     updateLayout(true);
-    if (!demoMode) { sendCmd("GetSettings"); sendCmd("GetBookmarks"); sendCmd("GetNewTabData"); sendCmd("GetAdblockStats"); }
+    if (!demoMode) { sendCmd("GetSettings"); sendCmd("GetBookmarks"); sendCmd("GetNewTabData"); sendCmd("GetAdblockStats"); sendCmd("GetVaultState"); sendCmd("LookupVaultOrigin"); }
     const t = activeTab();
     if (demoMode && t && internalPageOf(t.url) === "newtab") setTimeout(() => $("#nt-search-input").focus(), 50);
   }

@@ -2,13 +2,14 @@
 
 Oxide is a small desktop web browser written in Rust. It uses [`tao`](https://crates.io/crates/tao) for windows and [`wry`](https://crates.io/crates/wry) to embed each platform's native webview. It does not ship its own rendering engine: pages are rendered by WebView2 on Windows, WKWebView on macOS and WebKitGTK on Linux.
 
-MVP features: tabs (including a private window), an address bar that tells URLs from searches, bookmarks with a bookmarks bar, history with "most visited" tiles on New Tab, session restore, built-in ad and tracker blocking (EasyList + EasyPrivacy), downloads, and TOML settings.
+MVP features: tabs (including a private window), an address bar that tells URLs from searches, bookmarks with a bookmarks bar, history with "most visited" tiles on New Tab, session restore, built-in ad and tracker blocking (EasyList + EasyPrivacy), downloads, a local password vault, and TOML settings.
 
 Power-user layout features (no AI, no telemetry):
 
 - **Vertical Tabs** — switch the tab strip to a 232 px left sidebar (collapsible to a 52 px icon rail). Toggle in Settings → Appearance, the toolbar / `...` menu, or `Ctrl+Shift+V`.
 - **Split View** — show two tabs side by side, with a draggable divider, pane focus, Swap Panes, and Close Split. Toggle with the split toolbar button, the `...` menu, or `Ctrl+Shift+S`.
 - **Reader View** — distraction-free article view for `http://` / `https://` pages, with font, size, and column-width controls. Toggle with the book icon in the address bar or `Ctrl+Alt+R`.
+- **Passwords** — local encrypted vault (`oxide://passwords`) with a master password, auto-lock, generator, CSV import/export, and user-initiated autofill. Private windows cannot use the vault. Toggle with the `...` menu or `Ctrl+Shift+P`.
 
 > **Status:** early MVP. Check the feature list below against what actually builds before relying on any of it.
 
@@ -53,6 +54,7 @@ Downloads go to the system Downloads folder.
 | `Ctrl+L` | Focus address bar |
 | `Ctrl+F` | Find in page |
 | `Ctrl+,` | Settings |
+| `Ctrl+Shift+P` | Passwords |
 
 ## OS support
 
@@ -94,6 +96,7 @@ git push origin v0.1.0
 | `src/url.rs` | Address-bar resolution (URL vs search), scheme allowlist, `oxide://` pages, security state |
 | `src/adblock_engine.rs` | `adblock`-crate engine, list updater, allowlist, daily counter |
 | `src/downloads.rs` | Download tracking, filename sanitizing, collision-free paths |
+| `src/vault.rs` | Encrypted local password vault (Argon2id + AES-256-GCM), generator, CSV, origin matching |
 
 ### Chrome / tab security boundary
 
@@ -112,6 +115,7 @@ The chrome webview is the only view with an IPC handler. It loads the UI through
 - [ ] **Vertical tabs:** `Ctrl+Shift+V` hides the top tab strip and shows the left sidebar. Collapse it to the icon rail. Tab webviews sit to the right of the sidebar with no overlap. The Private badge stays visible.
 - [ ] **Split view:** `Ctrl+Shift+S` opens a second pane. Click a pane to focus it (accent indicator). Drag the divider, double-click to reset 50/50, Swap Panes, Close Split. Closing either split tab exits split cleanly.
 - [ ] **Reader View:** on an article page, `Ctrl+Alt+R` or the book icon opens Reader View. Change font, size, and width, then Exit Reader View to restore the live page.
+- [ ] **Passwords:** `Ctrl+Shift+P` opens `oxide://passwords`. Create a master password, add a login, Reveal/Hide, Copy, lock, and unlock. Generate a password. Export and re-import CSV. On an `https://` page the key icon lists matching logins for that exact origin; Fill populates the form. A private window shows that passwords are unavailable and hides the key icon. Auto-lock timeout in Settings is kept after restart.
 
 ## Known issues
 

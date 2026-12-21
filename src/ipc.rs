@@ -27,6 +27,42 @@ pub const MAX_IPC_BYTES: usize = 256 * 1024;
 pub const MAX_INPUT_LEN: usize = 8 * 1024;
 /// Longest find-in-page query accepted.
 pub const MAX_FIND_LEN: usize = 1024;
+/// Longest master password / login password accepted over IPC.
+pub const MAX_PASSWORD_LEN: usize = 1024;
+/// Longest CSV import payload accepted. Kept well below [`MAX_IPC_BYTES`] so JSON
+/// escaping cannot push a valid import over the IPC size cap.
+pub const MAX_CSV_LEN: usize = 96 * 1024;
+
+/// A secret string that redacts itself in `Debug` and zeroizes on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct SecretString(pub String);
+
+impl SecretString {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl AsRef<str> for SecretString {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+/// Longest vault notes field.
+pub const MAX_NOTES_LEN: usize = 8 * 1024;
 
 /// Commands sent by the browser chrome to Rust.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,6 +252,81 @@ pub enum IpcCommand {
     },
     /// Sent by the chrome once its scripts are ready; Rust replies with \`Init\` and state.
     UiReady,
+
+    // ---- password vault (chrome only; private windows are rejected in app.rs) ----
+    GetVaultState,
+    VaultSetup {
+        password: SecretString,
+    },
+    VaultUnlock {
+        password: SecretString,
+    },
+    VaultLock,
+    VaultChangePassword {
+        current: SecretString,
+        new_password: SecretString,
+    },
+    ListVaultEntries {
+        #[serde(default)]
+        query: Option<String>,
+    },
+    RevealVaultEntry {
+        id: i64,
+    },
+    AddVaultEntry {
+        url: String,
+        username: String,
+        password: SecretString,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        notes: String,
+    },
+    UpdateVaultEntry {
+        id: i64,
+        url: String,
+        username: String,
+        #[serde(default)]
+        password: Option<SecretString>,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        notes: Option<String>,
+    },
+    DeleteVaultEntry {
+        id: i64,
+    },
+    LookupVaultOrigin,
+    GeneratePassword {
+        #[serde(default = "default_gen_length")]
+        length: u8,
+        #[serde(default = "default_true")]
+        uppercase: bool,
+        #[serde(default = "default_true")]
+        lowercase: bool,
+        #[serde(default = "default_true")]
+        digits: bool,
+        #[serde(default = "default_true")]
+        symbols: bool,
+        #[serde(default = "default_true")]
+        avoid_ambiguous: bool,
+    },
+    ImportVaultCsv {
+        csv: SecretString,
+    },
+    ExportVaultCsv,
+    FillVaultEntry {
+        id: i64,
+    },
+    SaveVaultLogin {
+        url: String,
+        username: String,
+        password: SecretString,
+    },
+}
+
+fn default_gen_length() -> u8 {
+    20
 }
 
 fn default_true() -> bool {
@@ -279,10 +390,45 @@ pub fn parse_ipc_or_warn(raw: &str) -> Option<IpcCommand> {
     match parse_ipc(raw) {
         Ok(cmd) => Some(cmd),
         Err(err) => {
-            let preview: String = raw.chars().take(200).collect();
+            let preview = redact_ipc_preview(raw);
             tracing::warn!(%err, message = %preview, "ignoring invalid IPC message from chrome");
             None
         }
+    }
+}
+
+/// Redacts password-bearing fields before an IPC payload is logged.
+pub fn redact_ipc_preview(raw: &str) -> String {
+    if let Ok(mut value) = serde_json::from_str::<Value>(raw) {
+        redact_secrets(&mut value);
+        let s = value.to_string();
+        return s.chars().take(200).collect();
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("password") || lower.contains("vault") {
+        return "[redacted]".into();
+    }
+    raw.chars().take(200).collect()
+}
+
+fn redact_secrets(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let key = k.to_ascii_lowercase();
+                if key.contains("password") || key == "csv" || key == "notes" || key == "note" || key == "current" {
+                    *v = Value::String("[redacted]".into());
+                } else {
+                    redact_secrets(v);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_secrets(item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -436,7 +582,86 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
                 Ok(())
             }
         }
+        IpcCommand::VaultSetup { password } | IpcCommand::VaultUnlock { password } => {
+            check_secret("password", password.as_str())
+        }
+        IpcCommand::VaultChangePassword { current, new_password } => {
+            check_secret("current", current.as_str())?;
+            check_secret("new_password", new_password.as_str())
+        }
+        IpcCommand::ListVaultEntries { query: Some(q) } => check_len("query", q, MAX_INPUT_LEN),
+        IpcCommand::RevealVaultEntry { id }
+        | IpcCommand::DeleteVaultEntry { id }
+        | IpcCommand::FillVaultEntry { id } => {
+            if *id < 0 {
+                Err(IpcError::Validation("negative id".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::AddVaultEntry { url, username, password, name, notes } => {
+            check_len("url", url, MAX_INPUT_LEN)?;
+            check_len("username", username, 512)?;
+            check_secret("password", password.as_str())?;
+            check_len("name", name, 256)?;
+            check_len("notes", notes, MAX_NOTES_LEN)?;
+            if crate::vault::origin_of_url(url).is_none() {
+                Err(IpcError::Validation("login url must be http(s)".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::UpdateVaultEntry { id, url, username, password, name, notes } => {
+            if *id < 0 {
+                return Err(IpcError::Validation("negative id".into()));
+            }
+            check_len("url", url, MAX_INPUT_LEN)?;
+            check_len("username", username, 512)?;
+            if let Some(p) = password {
+                if !p.as_str().is_empty() {
+                    check_secret("password", p.as_str())?;
+                }
+            }
+            check_len("name", name, 256)?;
+            if let Some(n) = notes {
+                check_len("notes", n, MAX_NOTES_LEN)?;
+            }
+            if crate::vault::origin_of_url(url).is_none() {
+                Err(IpcError::Validation("login url must be http(s)".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::GeneratePassword { length, uppercase, lowercase, digits, symbols, .. } => {
+            if !(8..=64).contains(length) {
+                Err(IpcError::Validation("password length must be 8-64".into()))
+            } else if !(*uppercase || *lowercase || *digits || *symbols) {
+                Err(IpcError::Validation("enable at least one character set".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::ImportVaultCsv { csv } => check_len("csv", csv.as_str(), MAX_CSV_LEN),
+        IpcCommand::SaveVaultLogin { url, username, password } => {
+            check_len("url", url, MAX_INPUT_LEN)?;
+            check_len("username", username, 512)?;
+            check_secret("password", password.as_str())?;
+            if crate::vault::origin_of_url(url).is_none() {
+                Err(IpcError::Validation("login url must be http(s)".into()))
+            } else {
+                Ok(())
+            }
+        }
         _ => Ok(()),
+    }
+}
+
+fn check_secret(name: &str, s: &str) -> Result<(), IpcError> {
+    check_len(name, s, MAX_PASSWORD_LEN)?;
+    if s.is_empty() {
+        Err(IpcError::Validation(format!("{name} is empty")))
+    } else {
+        Ok(())
     }
 }
 
@@ -568,6 +793,42 @@ pub enum ChromeEvent {
     },
     Error {
         message: String,
+    },
+    VaultState {
+        state: crate::vault::VaultStatus,
+        private: bool,
+        auto_lock_minutes: u32,
+        available: bool,
+    },
+    VaultEntries {
+        entries: Vec<crate::vault::VaultEntrySummary>,
+    },
+    VaultEntryRevealed {
+        id: i64,
+        username: String,
+        password: SecretString,
+        notes: SecretString,
+        url: String,
+        origin: String,
+        name: String,
+    },
+    VaultOriginMatches {
+        origin: Option<String>,
+        entries: Vec<crate::vault::VaultEntrySummary>,
+        state: crate::vault::VaultStatus,
+        available: bool,
+        page_url: String,
+    },
+    GeneratedPassword {
+        password: SecretString,
+        entropy_bits: f64,
+        strength: String,
+    },
+    VaultExported {
+        path: String,
+    },
+    VaultFilled {
+        ok: bool,
     },
 }
 
@@ -770,7 +1031,7 @@ mod tests {
             r#"{"cmd":"SelectTab","id":-1}"#,
             r#"{"cmd":"Back","extra":true}"#,
             r#"{"cmd":"Zoom","direction":"sideways"}"#,
-            r#"{"cmd":"OpenInternalPage","page":"passwords"}"#,
+            r#"{"cmd":"OpenInternalPage","page":"nope"}"#,
             r#"{"cmd":"ReorderTab","id":1,"to_index":99999999}"#,
             r#"{"cmd":"UpdateSettings","settings":[1,2]}"#,
             r#"{"cmd":"DeleteBookmark","id":-3}"#,
@@ -802,5 +1063,79 @@ mod tests {
         let script = ev.to_script();
         assert!(script.contains("__OXIDE_EVENT__"));
         assert!(!script.contains('\u{2028}'));
+    }
+
+    #[test]
+    fn vault_commands_and_events_serialize() {
+        assert!(matches!(parse_ipc(r#"{"cmd":"GetVaultState"}"#), Ok(IpcCommand::GetVaultState)));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"VaultSetup","password":"correct horse"}"#),
+            Ok(IpcCommand::VaultSetup { .. })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"VaultUnlock","password":"correct horse"}"#),
+            Ok(IpcCommand::VaultUnlock { .. })
+        ));
+        assert!(matches!(parse_ipc(r#"{"cmd":"VaultLock"}"#), Ok(IpcCommand::VaultLock)));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"VaultChangePassword","current":"old-master","new_password":"new-master"}"#),
+            Ok(IpcCommand::VaultChangePassword { .. })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"ListVaultEntries","query":"mail"}"#),
+            Ok(IpcCommand::ListVaultEntries { .. })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"RevealVaultEntry","id":3}"#),
+            Ok(IpcCommand::RevealVaultEntry { id: 3 })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"AddVaultEntry","url":"https://example.com/","username":"ada","password":"secret"}"#),
+            Ok(IpcCommand::AddVaultEntry { .. })
+        ));
+        assert!(parse_ipc(r#"{"cmd":"AddVaultEntry","url":"oxide://passwords","username":"a","password":"b"}"#).is_err());
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"LookupVaultOrigin"}"#),
+            Ok(IpcCommand::LookupVaultOrigin)
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"GeneratePassword","length":16,"symbols":false}"#),
+            Ok(IpcCommand::GeneratePassword { length: 16, symbols: false, .. })
+        ));
+        assert!(parse_ipc(r#"{"cmd":"GeneratePassword","length":4}"#).is_err());
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"ImportVaultCsv","csv":"name,url,username,password,note\n"}"#),
+            Ok(IpcCommand::ImportVaultCsv { .. })
+        ));
+        assert!(matches!(parse_ipc(r#"{"cmd":"ExportVaultCsv"}"#), Ok(IpcCommand::ExportVaultCsv)));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"FillVaultEntry","id":1}"#),
+            Ok(IpcCommand::FillVaultEntry { id: 1 })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"OpenInternalPage","page":"passwords"}"#),
+            Ok(IpcCommand::OpenInternalPage { page: crate::tabs::InternalPage::Passwords })
+        ));
+
+        let ev = ChromeEvent::VaultState {
+            state: crate::vault::VaultStatus::Locked,
+            private: false,
+            auto_lock_minutes: 15,
+            available: true,
+        };
+        let s = serde_json::to_string(&ev).unwrap();
+        assert!(s.contains(r#""event":"VaultState""#));
+        assert!(s.contains(r#""state":"locked""#));
+
+        let redacted = redact_ipc_preview(r#"{"cmd":"VaultUnlock","password":"super-secret"}"#);
+        assert!(!redacted.contains("super-secret"));
+        assert!(redacted.contains("[redacted]"));
+        let redacted = redact_ipc_preview("not-json vaultunlock password=super-secret");
+        assert_eq!(redacted, "[redacted]");
+        const { assert!(MAX_CSV_LEN * 2 < MAX_IPC_BYTES) };
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"UpdateVaultEntry","id":1,"url":"https://example.com/","username":"ada","password":""}"#),
+            Ok(IpcCommand::UpdateVaultEntry { .. })
+        ));
     }
 }

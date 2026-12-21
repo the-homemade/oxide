@@ -24,6 +24,7 @@ pub enum InternalPage {
     History,
     Bookmarks,
     Downloads,
+    Passwords,
     /// Any other `oxide://` page, holding the page name.
     Other(String),
 }
@@ -37,6 +38,7 @@ impl InternalPage {
             InternalPage::History => "history",
             InternalPage::Bookmarks => "bookmarks",
             InternalPage::Downloads => "downloads",
+            InternalPage::Passwords => "passwords",
             InternalPage::Other(n) => n,
         }
     }
@@ -53,6 +55,7 @@ impl InternalPage {
             "history" => InternalPage::History,
             "bookmarks" => InternalPage::Bookmarks,
             "downloads" => InternalPage::Downloads,
+            "passwords" | "password" => InternalPage::Passwords,
             other => InternalPage::Other(other.to_string()),
         }
     }
@@ -514,6 +517,8 @@ mod tests {
         assert_eq!(parse_internal_page("oxide://newtab"), Some(InternalPage::NewTab));
         assert_eq!(parse_internal_page("oxide://"), Some(InternalPage::NewTab));
         assert_eq!(parse_internal_page("oxide://downloads/"), Some(InternalPage::Downloads));
+        assert_eq!(parse_internal_page("oxide://passwords"), Some(InternalPage::Passwords));
+        assert_eq!(InternalPage::Passwords.url(), "oxide://passwords");
         assert_eq!(parse_internal_page("oxide://bookmarks?x=1"), Some(InternalPage::Bookmarks));
         assert_eq!(
             parse_internal_page("oxide://foo"),
