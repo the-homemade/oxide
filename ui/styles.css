@@ -851,7 +851,26 @@ html.sidebar-collapsed .vtab-new { margin: 8px 6px; }
 .pw-grid { display: grid; grid-template-columns: 1.4fr .9fr; gap: 16px; align-items: start; }
 .pw-secret { font-family: var(--font-vcr); letter-spacing: .04em; }
 .pw-row-actions { display: flex; flex-wrap: wrap; gap: 4px; }
-.pw-check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; }
+.pw-stack label.pw-check {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  color: var(--text);
+  font-size: 13px;
+}
+.pw-check { display: flex; flex-direction: row; align-items: center; justify-content: flex-start; gap: 8px; color: var(--text); font-size: 13px; }
+.pw-check input { margin: 0; flex: none; }
+#pw-gen-out {
+  height: auto;
+  min-height: 42px;
+  padding: 10px 12px;
+  line-height: 1.5;
+  display: flex;
+  align-items: center;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .pw-pop-item { display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 8px; }
 .pw-pop-item:hover { background: var(--hover); }
 .pw-pop-item .row-main { cursor: default; }

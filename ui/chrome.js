@@ -715,9 +715,13 @@
         }
         break;
       case "VaultEntryRevealed":
+        // Rust delivers each event twice (`__OXIDE_EVENT__` and the `oxide` CustomEvent).
+        // Copy-only reveals must ignore both deliveries so the row never caches plaintext.
         if (ui.pwCopyAfterReveal && String(ui.pwCopyAfterReveal) === String(ev.id)) {
-          copyPasswordSecret(ev.password || "");
-          ui.pwCopyAfterReveal = null;
+          if (!ui.pwCopyDidCopy) {
+            copyPasswordSecret(ev.password || "");
+            ui.pwCopyDidCopy = true;
+          }
           return;
         }
         if (ev.id != null) state.vault.revealed[String(ev.id)] = { password: ev.password || "", notes: ev.notes || "", username: ev.username || "" };
@@ -1534,14 +1538,22 @@
         const entry = (state.vault.entries || []).find((x) => String(x.id) === String(row.dataset.id));
         if (!entry) return;
         if (act.dataset.act === "reveal") {
+          ui.pwCopyAfterReveal = null;
+          ui.pwCopyDidCopy = false;
           if (state.vault.revealed[String(entry.id)]) { delete state.vault.revealed[String(entry.id)]; renderPasswords(); }
           else { sendIpc("vault.reveal", { id: entry.id }); if (demoMode) renderPasswords(); }
         } else if (act.dataset.act === "copy-user") copyText(entry.username, "Username");
         else if (act.dataset.act === "copy-pass") {
           const rev = state.vault.revealed[String(entry.id)];
           if (rev) copyPasswordSecret(rev.password);
-          else { ui.pwCopyAfterReveal = String(entry.id); sendIpc("vault.reveal", { id: entry.id }); }
+          else {
+            ui.pwCopyAfterReveal = String(entry.id);
+            ui.pwCopyDidCopy = false;
+            sendIpc("vault.reveal", { id: entry.id });
+          }
         } else if (act.dataset.act === "edit") {
+          ui.pwCopyAfterReveal = null;
+          ui.pwCopyDidCopy = false;
           passwordForm(entry);
         } else if (act.dataset.act === "delete") {
           sendIpc("vault.delete", { id: entry.id });
@@ -1580,6 +1592,8 @@
       if (e.target.id === "pw-pop-save") {
         const t = activeTab();
         sendIpc("vault.saveLogin", { url: t ? t.url : "", username: $("#pw-pop-user").value, password: $("#pw-pop-pass").value });
+        if ($("#pw-pop-user")) $("#pw-pop-user").value = "";
+        if ($("#pw-pop-pass")) $("#pw-pop-pass").value = "";
       }
     });
   }
@@ -2069,7 +2083,13 @@
     const left = $("[data-modal-left]", actions);
     if (left) left.addEventListener("click", () => { if (!opts.leftAction.onClick || opts.leftAction.onClick() !== false) closeModal(); });
   }
-  function closeModal() { $("#modal-backdrop").hidden = true; modalOnClose = null; syncOverlay(); }
+  function closeModal() {
+    $("#modal-backdrop").hidden = true;
+    modalOnClose = null;
+    ui.pwEditPending = null;
+    ui.pwEditReady = false;
+    syncOverlay();
+  }
   function modalOpen() { return !$("#modal-backdrop").hidden; }
 
   function confirmModal(title, message, okLabel, onOk) {
