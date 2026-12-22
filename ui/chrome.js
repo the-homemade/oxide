@@ -22,7 +22,9 @@
  *   {cmd:"NewPrivateWindow"}                 {cmd:"GetNewTabData"}
  *   {cmd:"SaveShortcuts", shortcuts:[{title,url}]}
  *   {cmd:"OpenInternalPage", page:"newtab"|"settings"|"history"|"bookmarks"|"downloads"}
- *   {cmd:"SetChromeOverlay", open, height?, full?}  popover/menu/modal/palette open; full hides the page, otherwise height insets it
+ *   {cmd:"SetChromeOverlay", open, height?, full?}  popover/menu/modal/palette open; full hides the page
+ *   {cmd:"ShowChromePopup", x, y, width, height, payload}  float a toolbar popover over the live page
+ *   {cmd:"HideChromePopup"}  hide the floating popup
  *   {cmd:"SetChromeLayout", top_height}      tab strip + toolbar (+ bookmarks bar), CSS px
  *   {cmd:"GetThemes"} {cmd:"ApplyTheme", id} {cmd:"SaveTheme", theme} {cmd:"DeleteTheme", id}
  *   {cmd:"DuplicateTheme", id} {cmd:"ExportTheme", id} {cmd:"ImportTheme", contents}
@@ -252,10 +254,11 @@
         if (p.open && p.full) msg.full = true;
         else if (p.open) {
           msg.full = false;
-          if (p.height) msg.height = p.height;
         }
         return sendCmd("SetChromeOverlay", msg);
       }
+      case "chrome.popup": return sendCmd("ShowChromePopup", p);
+      case "chrome.popupHide": return sendCmd("HideChromePopup");
       case "tab.new": return p.url ? sendCmd("NewTab", { url: p.url }) : sendCmd("NewTab");
       case "tab.close": return p.id != null ? sendCmd("CloseTab", { id: p.id }) : sendCmd("CloseTab");
       case "tab.closeDirection": return sendCmd("CloseTabsDirection", { id: Number(p.id), direction: p.direction });
@@ -802,6 +805,9 @@
       case "OverlayClosed":
         closeChromeOverlays(false);
         return;
+      case "PopupUi":
+        handlePopupUi(ev.payload || ev);
+        return;
       case "Toast": toast(ev.message || ""); return;
       case "Error":
         ui.themeSavePending = false;
@@ -1314,10 +1320,13 @@
     else if (page === "passwords") sendCmd("GetVaultState");
   }
 
-  // Tell Rust when a popover / menu / modal is open so native layout can keep the overlay
-  // visible. Toolbar popovers send their bottom edge so the live page can stay visible
-  // underneath; Command Palette, Theme Editor, and modals request a full overlay.
+  // Tell Rust when a popover / menu / modal is open. Toolbar popovers float in a
+  // native popup window so the live page never shifts; Command Palette, Theme Editor,
+  // and modals request a full overlay that hides tab webviews.
   let lastOverlayKey = null;
+  let lastPopupKey = null;
+  const POPUP_SHADOW_PAD = 48;
+  function nativePopupEnabled() { return hasNativeIpc(); }
   function popoverOpen() {
     return ["#shield-pop", "#menu-pop", "#ctx-menu", "#ctx-submenu", "#password-pop"].some((s) => {
       const el = $(s);
@@ -1328,35 +1337,165 @@
     const full = modalOpen() || ui.paletteOpen || ui.themeEditorOpen;
     const pop = popoverOpen();
     const open = full || pop;
-    let height = 0;
-    if (pop && !full) {
-      ["#shield-pop", "#menu-pop", "#ctx-menu", "#ctx-submenu", "#password-pop"].forEach((s) => {
-        const el = $(s);
-        if (!el || el.hidden) return;
-        const r = el.getBoundingClientRect();
-        height = Math.max(height, Math.ceil(r.bottom + 12));
+    return { open, full, height: 0 };
+  }
+  function unionRect(a, b) {
+    const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+    return { x, y, width: Math.max(a.x + a.width, b.x + b.width) - x, height: Math.max(a.y + a.height, b.y + b.height) - y };
+  }
+  function floatingPopupSnapshot() {
+    const nodes = ["#shield-pop", "#menu-pop", "#password-pop", "#ctx-menu", "#ctx-submenu"]
+      .map((s) => $(s))
+      .filter((el) => el && !el.hidden);
+    if (!nodes.length) return null;
+    let union = null;
+    nodes.forEach((el) => {
+      const r = el.getBoundingClientRect();
+      const rect = { x: r.left, y: r.top, width: r.width, height: r.height };
+      union = union ? unionRect(union, rect) : rect;
+    });
+    const x = union.x - POPUP_SHADOW_PAD;
+    const y = union.y - POPUP_SHADOW_PAD;
+    const width = Math.max(32, union.width + POPUP_SHADOW_PAD * 2);
+    const height = Math.max(32, union.height + POPUP_SHADOW_PAD * 2);
+    const panels = [];
+    const inputs = [];
+    nodes.forEach((el) => {
+      const r = el.getBoundingClientRect();
+      panels.push({
+        id: el.id,
+        className: el.className,
+        html: el.innerHTML,
+        left: r.left - x,
+        top: r.top - y,
+        width: r.width,
+        role: el.getAttribute("role") || "menu"
       });
-      height = Math.max(height, Math.ceil(chromeHeight() + 8));
+      el.querySelectorAll("input").forEach((inp) => {
+        if (inp.id) inputs.push({ id: inp.id, value: inp.value || "" });
+      });
+    });
+    const theme = currentTheme();
+    return {
+      x, y, width, height,
+      payload: JSON.stringify({ theme: theme, panels: panels, inputs: inputs })
+    };
+  }
+  function presentFloatingPopup() {
+    if (!nativePopupEnabled()) {
+      document.documentElement.classList.remove("popup-proxy");
+      return;
     }
-    return { open, full, height };
+    const full = modalOpen() || ui.paletteOpen || ui.themeEditorOpen;
+    if (full || !popoverOpen()) {
+      document.documentElement.classList.remove("popup-proxy");
+      if (lastPopupKey !== "hidden") {
+        lastPopupKey = "hidden";
+        sendIpc("chrome.popupHide", {});
+      }
+      return;
+    }
+    document.documentElement.classList.add("popup-proxy");
+    const snap = floatingPopupSnapshot();
+    if (!snap) return;
+    const key = snap.x + ":" + snap.y + ":" + snap.width + ":" + snap.height + ":" + snap.payload;
+    if (key === lastPopupKey) return;
+    lastPopupKey = key;
+    sendIpc("chrome.popup", snap);
   }
   function syncOverlay() {
     const payload = overlayPayload();
     document.documentElement.classList.toggle("overlay-open", payload.open);
-    const key = payload.open + ":" + payload.full + ":" + payload.height;
+    const key = payload.open + ":" + payload.full;
     if (key !== lastOverlayKey) {
       lastOverlayKey = key;
       sendIpc("chrome.overlay", payload);
     }
+    presentFloatingPopup();
     if (payload.open && !payload.full) {
-      requestAnimationFrame(() => {
-        const again = overlayPayload();
-        const next = again.open + ":" + again.full + ":" + again.height;
-        if (next !== lastOverlayKey) {
-          lastOverlayKey = next;
-          sendIpc("chrome.overlay", again);
-        }
-      });
+      requestAnimationFrame(() => { presentFloatingPopup(); });
+    }
+  }
+  function cssEscape(value) {
+    if (window.CSS && CSS.escape) return CSS.escape(String(value));
+    return String(value).replace(/["\\]/g, "\\$&");
+  }
+  function findPopupTarget(p) {
+    if (p.id) {
+      const byId = document.getElementById(p.id);
+      if (byId) return byId;
+    }
+    const roots = ["#ctx-menu", "#ctx-submenu", "#menu-pop", "#shield-pop", "#password-pop"].map((s) => $(s)).filter(Boolean);
+    for (let i = 0; i < roots.length; i++) {
+      const root = roots[i];
+      if (p.data_fill) {
+        const fill = root.querySelector('[data-fill="' + cssEscape(p.data_fill) + '"]');
+        if (fill) return fill;
+      }
+      if (p.data_ctx) {
+        let sel = '[data-ctx="' + cssEscape(p.data_ctx) + '"]';
+        if (p.data_id) sel += '[data-id="' + cssEscape(p.data_id) + '"]';
+        if (p.data_group) sel += '[data-group="' + cssEscape(p.data_group) + '"]';
+        if (p.data_color) sel += '[data-color="' + cssEscape(p.data_color) + '"]';
+        const ctx = root.querySelector(sel);
+        if (ctx) return ctx;
+      }
+      if (p.data_bm) {
+        let sel = '[data-bm="' + cssEscape(p.data_bm) + '"]';
+        if (p.data_id) sel += '[data-id="' + cssEscape(p.data_id) + '"]';
+        const bm = root.querySelector(sel);
+        if (bm) return bm;
+      }
+      if (p.data_action) {
+        const act = root.querySelector('[data-action="' + cssEscape(p.data_action) + '"]');
+        if (act) return act;
+      }
+    }
+    return null;
+  }
+  let lastPopupUiKey = "";
+  let lastPopupUiAt = 0;
+  function handlePopupUi(p) {
+    if (!p || typeof p !== "object") return;
+    // Rust delivers each chrome event twice (`__OXIDE_EVENT__` and the `oxide` CustomEvent).
+    const stamp = JSON.stringify(p);
+    const now = Date.now();
+    if (stamp === lastPopupUiKey && now - lastPopupUiAt < 80) return;
+    lastPopupUiKey = stamp;
+    lastPopupUiAt = now;
+    const cmd = p.cmd || p.kind;
+    if (cmd === "PopupInput") {
+      const inp = p.id ? document.getElementById(p.id) : null;
+      if (inp && "value" in inp) inp.value = p.value || "";
+      return;
+    }
+    if (cmd === "PopupHover") {
+      const parent = $("#ctx-menu [data-ctx='tab-delete-multiple']");
+      if (p.target === "delete-multiple" && parent) {
+        showDeleteMultipleSubmenu(parent);
+        parent.setAttribute("aria-expanded", "true");
+      } else if (p.target === "submenu") {
+        cancelHideCtxSubmenu();
+      } else if (p.target === "hide-submenu") {
+        scheduleHideCtxSubmenu();
+      }
+      return;
+    }
+    if (cmd === "PopupKey") {
+      if (p.key === "Escape") { closePopovers(); return; }
+      if (p.key === "Enter") {
+        const unlock = $("#pw-pop-unlock-go");
+        if (unlock && $("#password-pop") && !$("#password-pop").hidden) unlock.click();
+      }
+      if (p.key === "ArrowRight") {
+        const parent = $("#ctx-menu [data-ctx='tab-delete-multiple']");
+        if (parent) showDeleteMultipleSubmenu(parent);
+      }
+      return;
+    }
+    if (cmd === "PopupClick") {
+      const el = findPopupTarget(p);
+      if (el && !el.disabled) el.click();
     }
   }
 
@@ -3535,7 +3674,11 @@
       applyAppearance();
     }
     if (notify !== false) syncOverlay();
-    else lastOverlayKey = "false:false:0";
+    else {
+      lastOverlayKey = "false:false";
+      lastPopupKey = "hidden";
+      document.documentElement.classList.remove("popup-proxy");
+    }
   }
   function renderPaletteResults() {
     const list = $("#palette-list");

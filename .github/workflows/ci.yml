@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check chrome.js syntax
         run: node --check ui/chrome.js
+      - name: Check popup.js syntax
+        run: node --check ui/popup.js
 
   linux:
     name: Linux build & tests

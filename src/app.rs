@@ -19,6 +19,7 @@ use crate::config::{self, Config, StartupBehavior};
 use crate::downloads::DownloadManager;
 use crate::ipc::{self, ActiveTabState, BrandInfo, ChromeEvent, IpcCommand, ShortcutTile};
 use crate::layout::{self, LayoutInput};
+use crate::popup::{self, CssRect, PopupHost, PopupIpcCommand};
 use crate::reader::{self, ReaderArticle, ReaderPrefs};
 use crate::storage::{SessionTab, Storage};
 use crate::tabs::{
@@ -76,6 +77,8 @@ pub struct Shared {
 struct BrowserWindow {
     /// Tab webviews must drop before `chrome` and `host` (see [`BrowserWindow::teardown`]).
     views: HashMap<TabId, WebView>,
+    /// Floating menu popup; dropped before the parent window.
+    popup: Option<PopupHost>,
     chrome: WebView,
     host: WindowHost,
     tabs: TabManager,
@@ -84,8 +87,6 @@ struct BrowserWindow {
     overlay: bool,
     /// Full-window overlay (palette, theme editor, modal) hides tab webviews.
     overlay_full: bool,
-    /// Bottom of a toolbar popover in CSS px; used to inset live tab webviews.
-    overlay_bottom: f64,
     /// When a toolbar popover opened; used to ignore layout-induced tab focus.
     overlay_opened_at: Option<Instant>,
     ui_ready: bool,
@@ -115,6 +116,10 @@ struct ReaderSession {
 impl BrowserWindow {
     /// Drops child webviews while the tao/GTK window is still alive.
     fn teardown(&mut self) {
+        if let Some(popup) = self.popup.as_mut() {
+            popup.hide();
+        }
+        self.popup.take();
         self.host.prepare_close();
         self.views.clear();
     }
@@ -197,7 +202,6 @@ impl BrowserWindow {
                 show_content,
                 overlay: self.overlay,
                 overlay_full: self.overlay_full,
-                overlay_bottom: self.overlay_bottom,
             },
             height,
             if show_primary { primary } else { None },
@@ -505,26 +509,63 @@ pub fn run(start_private: bool) -> Result<(), String> {
                 }
                 app.send_downloads(window);
             }
-            Event::WindowEvent { window_id, event, .. } => match event {
-                WindowEvent::CloseRequested => {
-                    app.close_window(window_id);
-                    if app.windows.is_empty() {
-                        app.shutdown();
-                        *control_flow = ControlFlow::Exit;
+            Event::WindowEvent { window_id, event, .. } => {
+                if let Some(parent) = app.parent_for_popup(window_id) {
+                    match event {
+                        WindowEvent::CloseRequested => app.dismiss_chrome_overlays(parent),
+                        WindowEvent::Focused(false) => {
+                            let parent_focused = app
+                                .windows
+                                .get(&parent)
+                                .map(|w| w.host.window.is_focused())
+                                .unwrap_or(false);
+                            if !parent_focused {
+                                app.dismiss_chrome_overlays(parent);
+                            }
+                        }
+                        WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                            // Popup move/resize is driven by the parent; ignore self events.
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match event {
+                        WindowEvent::CloseRequested => {
+                            app.close_window(window_id);
+                            if app.windows.is_empty() {
+                                app.shutdown();
+                                *control_flow = ControlFlow::Exit;
+                            }
+                        }
+                        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                            app.dismiss_toolbar_popup(window_id);
+                            if let Some(w) = app.windows.get(&window_id) {
+                                let cfg = w.config(&app.shared.config).clone();
+                                w.relayout(&cfg);
+                            }
+                        }
+                        WindowEvent::Moved(_) => {
+                            app.dismiss_toolbar_popup(window_id);
+                        }
+                        WindowEvent::Focused(false) => {
+                            let popup_focused = app
+                                .windows
+                                .get(&window_id)
+                                .and_then(|w| w.popup.as_ref())
+                                .map(|p| p.visible && p.window.is_focused())
+                                .unwrap_or(false);
+                            if !popup_focused {
+                                app.dismiss_toolbar_popup(window_id);
+                            }
+                        }
+                        WindowEvent::ModifiersChanged(m) => webview::set_modifiers(m),
+                        // Shortcuts are not handled at the window level: on Linux the tao window
+                        // and the focused GTK webview can both see the same key press. They are
+                        // captured inside tab webviews (native hook) and inside the chrome (JS).
+                        _ => {}
                     }
                 }
-                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                    if let Some(w) = app.windows.get(&window_id) {
-                        let cfg = w.config(&app.shared.config).clone();
-                        w.relayout(&cfg);
-                    }
-                }
-                WindowEvent::ModifiersChanged(m) => webview::set_modifiers(m),
-                // Shortcuts are not handled at the window level: on Linux the tao window
-                // and the focused GTK webview can both see the same key press. They are
-                // captured inside tab webviews (native hook) and inside the chrome (JS).
-                _ => {}
-            },
+            }
             Event::LoopDestroyed => app.shutdown(),
             _ => {}
         }
@@ -643,9 +684,9 @@ impl App {
             views: HashMap::new(),
             private,
             chrome_height: 0.0,
+            popup: None,
             overlay: false,
             overlay_full: false,
-            overlay_bottom: 0.0,
             overlay_opened_at: None,
             ui_ready: false,
             pending_events: Vec::new(),
@@ -669,6 +710,18 @@ impl App {
             reader_generation: 0,
         };
         win.chrome_height = win.chrome_height_default(&win_cfg);
+        match PopupHost::create(
+            target,
+            &win.host.window,
+            self.shared.roots.clone(),
+            self.sink.clone(),
+            id,
+            private,
+            background,
+        ) {
+            Ok(popup) => win.popup = Some(popup),
+            Err(e) => tracing::error!(error = %e, "could not create the floating popup window"),
+        }
 
         // Initial tabs.
         if let Some(url) = open_url {
@@ -1024,8 +1077,11 @@ impl App {
         if let Some(w) = self.windows.get_mut(&wid) {
             w.overlay = false;
             w.overlay_full = false;
-            w.overlay_bottom = 0.0;
             w.overlay_opened_at = None;
+            if let Some(popup) = w.popup.as_mut() {
+                popup.hide();
+                popup.eval(&popup::popup_event_script(&json!({"event":"PopupClear"})));
+            }
             if was_open {
                 let cfg = w.config(&self.shared.config).clone();
                 w.relayout(&cfg);
@@ -1046,6 +1102,9 @@ impl App {
             let _ = w.chrome.set_background_color(color);
             for view in w.views.values() {
                 let _ = view.set_background_color(color);
+            }
+            if let Some(popup) = w.popup.as_ref() {
+                popup.set_background_color(color);
             }
         }
     }
@@ -1448,6 +1507,9 @@ impl App {
                 if let Some(cmd) = ipc::parse_ipc_or_warn(&body) {
                     self.on_command(target, window, cmd);
                 }
+            }
+            HostEvent::PopupIpc { window, body } => {
+                self.on_popup_ipc(window, &body);
             }
             HostEvent::PageLoad { window, tab, started, url } => {
                 let Some(w) = self.windows.get_mut(&window) else { return };
@@ -2179,23 +2241,30 @@ impl App {
                         // Command Palette / Theme Editor still cover the page.
                         let is_full = full.unwrap_or(height.is_none());
                         w.overlay_full = is_full;
-                        w.overlay_bottom = if is_full {
-                            0.0
-                        } else {
-                            height.unwrap_or(0) as f64
-                        };
                         if overlay_opens_fresh(was_open, open) {
                             w.overlay_opened_at = Some(Instant::now());
                         }
                     } else {
                         w.overlay_full = false;
-                        w.overlay_bottom = 0.0;
                         w.overlay_opened_at = None;
+                        if let Some(popup) = w.popup.as_mut() {
+                            popup.hide();
+                        }
                     }
                     let cfg = w.config(&self.shared.config).clone();
                     w.relayout(&cfg);
-                    if overlay_opens_fresh(was_open, open) {
+                    if overlay_opens_fresh(was_open, open) && w.overlay_full {
                         let _ = w.chrome.focus();
+                    }
+                }
+            }
+            IpcCommand::ShowChromePopup { x, y, width, height, payload } => {
+                self.show_chrome_popup(wid, x, y, width, height, &payload);
+            }
+            IpcCommand::HideChromePopup => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    if let Some(popup) = w.popup.as_mut() {
+                        popup.hide();
                     }
                 }
             }
@@ -2230,6 +2299,7 @@ impl App {
             IpcCommand::SetTabLayout { layout } => {
                 if let Some(parsed) = crate::config::TabLayout::parse(&layout) {
                     tracing::debug!(layout = parsed.as_str(), "tab layout updated");
+                    self.dismiss_chrome_overlays(wid);
                     self.config_for_mut(wid).tab_layout = parsed;
                     if self.persist_disk(wid) {
                         let _ = self.shared.config.save();
@@ -2247,6 +2317,7 @@ impl App {
                 }
             }
             IpcCommand::ToggleVerticalSidebar => {
+                self.dismiss_chrome_overlays(wid);
                 let next = !self.config_for(wid).vertical_sidebar_collapsed;
                 self.config_for_mut(wid).vertical_sidebar_collapsed = next;
                 if self.persist_disk(wid) {
@@ -2263,6 +2334,7 @@ impl App {
                 }
             }
             IpcCommand::ToggleSplitView => {
+                self.dismiss_chrome_overlays(wid);
                 let split_now = self.windows.get(&wid).map(|w| w.tabs.is_split()).unwrap_or(false);
                 if split_now {
                     if let Some(w) = self.windows.get_mut(&wid) {
@@ -2810,8 +2882,10 @@ impl App {
                 if let Some(w) = self.windows.get_mut(&wid) {
                     w.overlay = true;
                     w.overlay_full = true;
-                    w.overlay_bottom = 0.0;
                     w.overlay_opened_at = Some(Instant::now());
+                    if let Some(popup) = w.popup.as_mut() {
+                        popup.hide();
+                    }
                     let cfg = w.config(&self.shared.config).clone();
                     w.relayout(&cfg);
                     let _ = w.chrome.focus();
@@ -3369,6 +3443,104 @@ pub fn overlay_opens_fresh(was_open: bool, now_open: bool) -> bool {
     now_open && !was_open
 }
 
+impl App {
+    fn parent_for_popup(&self, id: WindowId) -> Option<WindowId> {
+        self.windows.iter().find_map(|(wid, w)| {
+            w.popup
+                .as_ref()
+                .filter(|p| p.id() == id)
+                .map(|_| *wid)
+        })
+    }
+
+    fn dismiss_toolbar_popup(&mut self, wid: WindowId) {
+        let toolbar = self
+            .windows
+            .get(&wid)
+            .map(|w| w.overlay && !w.overlay_full)
+            .unwrap_or(false);
+        if toolbar {
+            self.dismiss_chrome_overlays(wid);
+        }
+    }
+
+    fn show_chrome_popup(
+        &mut self,
+        wid: WindowId,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        payload: &str,
+    ) {
+        let parsed: Value = serde_json::from_str(payload).unwrap_or(json!({}));
+        let script = popup::popup_event_script(&json!({
+            "event": "PopupRender",
+            "payload": parsed,
+        }));
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.overlay = true;
+            w.overlay_full = false;
+            if w.overlay_opened_at.is_none() {
+                w.overlay_opened_at = Some(Instant::now());
+            }
+            let scale = w.host.window.scale_factor();
+            let inner = w
+                .host
+                .window
+                .inner_position()
+                .unwrap_or(tao::dpi::PhysicalPosition::new(0, 0));
+            let monitor = w
+                .host
+                .window
+                .current_monitor()
+                .or_else(|| w.host.window.primary_monitor());
+            let (mon_x, mon_y, mon_w, mon_h) = if let Some(m) = monitor {
+                let pos = m.position();
+                let size = m.size();
+                (pos.x, pos.y, size.width, size.height)
+            } else {
+                (0, 0, 1920, 1080)
+            };
+            let screen = popup::popup_screen_rect(popup::PopupPlacement {
+                inner_x: inner.x,
+                inner_y: inner.y,
+                scale,
+                css: CssRect::new(x, y, width, height),
+                monitor_x: mon_x,
+                monitor_y: mon_y,
+                monitor_w: mon_w,
+                monitor_h: mon_h,
+            });
+            if let Some(popup) = w.popup.as_mut() {
+                popup.show_screen(screen, scale, script);
+            }
+            let cfg = w.config(&self.shared.config).clone();
+            w.relayout(&cfg);
+        }
+    }
+
+    fn on_popup_ipc(&mut self, wid: WindowId, body: &str) {
+        let Some(cmd) = popup::parse_popup_ipc(body) else { return };
+        match cmd {
+            PopupIpcCommand::PopupReady => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    if let Some(popup) = w.popup.as_mut() {
+                        popup.mark_ready();
+                    }
+                }
+            }
+            PopupIpcCommand::PopupDismiss => self.dismiss_chrome_overlays(wid),
+            other => {
+                let payload = serde_json::to_value(&other).unwrap_or(json!({}));
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::PopupUi { payload });
+                }
+            }
+        }
+    }
+}
+
 fn parse_script_json(result: &str) -> Value {
     match serde_json::from_str::<Value>(result) {
         Ok(Value::String(s)) => serde_json::from_str(&s).unwrap_or(json!({})),
@@ -3515,12 +3687,13 @@ mod tests {
 
     #[test]
     fn window_teardown_drops_webviews_before_host() {
-        // BrowserWindow declares `views` and `chrome` before `host`, and Rust drops
-        // fields in declaration order, so child webviews die while the GTK window lives.
+        // BrowserWindow declares `views`, `popup`, and `chrome` before `host`, and Rust
+        // drops fields in declaration order, so child webviews die while the GTK window lives.
         assert!(std::mem::size_of::<BrowserWindow>() > 0);
-        let order = ["views", "chrome", "host"];
+        let order = ["views", "popup", "chrome", "host"];
         assert_eq!(order[0], "views");
-        assert_eq!(order[2], "host");
+        assert_eq!(order[1], "popup");
+        assert_eq!(order[3], "host");
     }
 
     #[test]

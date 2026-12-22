@@ -23,8 +23,6 @@ pub const VERTICAL_SIDEBAR_WIDTH: f64 = 232.0;
 pub const VERTICAL_RAIL_WIDTH: f64 = 52.0;
 /// Draggable split divider width in CSS px.
 pub const SPLIT_DIVIDER_WIDTH: f64 = 6.0;
-/// Smallest live-page strip worth keeping under a toolbar popover.
-pub const MIN_INSET_CONTENT_HEIGHT: f64 = 24.0;
 /// Active-pane indicator thickness in CSS px.
 pub const SPLIT_INDICATOR_HEIGHT: f64 = 2.0;
 /// Smallest allowed split ratio (primary pane share).
@@ -90,11 +88,9 @@ pub struct LayoutInput {
     /// A chrome overlay is open (popover, menu, modal, palette, or theme editor).
     pub overlay: bool,
     /// Full-window overlay: hide native tab webviews so they cannot paint over chrome.
-    /// Toolbar popovers leave this false and keep the live page visible.
+    /// Toolbar popovers leave this false; they float in a separate popup window and
+    /// must not move or resize the live tab webview.
     pub overlay_full: bool,
-    /// Bottom edge of a toolbar popover/menu in CSS px from the top of the window.
-    /// Used to inset tab webviews so the popover can paint on the chrome underneath.
-    pub overlay_bottom: f64,
 }
 
 impl Default for LayoutInput {
@@ -112,7 +108,6 @@ impl Default for LayoutInput {
             show_content: true,
             overlay: false,
             overlay_full: false,
-            overlay_bottom: 0.0,
         }
     }
 }
@@ -185,57 +180,19 @@ pub fn chrome_covers_full_window(_input: &LayoutInput) -> bool {
     true
 }
 
-/// True when remaining live-page height is too small to keep a tab webview visible.
-pub fn inset_content_too_short(remaining_height: f64) -> bool {
-    remaining_height < MIN_INSET_CONTENT_HEIGHT
-}
-
-/// Remaining live-page height after applying a toolbar-popover inset.
-pub fn remaining_inset_content_height(input: &LayoutInput) -> f64 {
-    let h = input.window_height.max(1.0);
-    let top = chrome_top_height(
-        input.tab_layout,
-        input.bookmarks_bar,
-        input.find_open,
-        input.split,
-        input.reader_bar,
-    )
-    .min(h - 1.0)
-    .max(1.0);
-    let y = content_origin_y(top, input);
-    (h - y).max(1.0)
-}
-
-/// True when native tab webviews must be hidden so a full-window chrome overlay can paint,
-/// or when a toolbar popover would leave only a tiny sliver of the live page.
+/// True when native tab webviews must be hidden so a full-window chrome overlay can paint.
+/// Toolbar popovers and context menus float above the live page and never hide or inset it.
 pub fn hides_tab_webviews(input: &LayoutInput) -> bool {
-    if input.overlay && input.overlay_full {
-        return true;
-    }
-    popover_insets_tabs(input) && inset_content_too_short(remaining_inset_content_height(input))
+    input.overlay && input.overlay_full
 }
 
-/// True when a toolbar popover should inset tab webviews instead of hiding them.
-pub fn popover_insets_tabs(input: &LayoutInput) -> bool {
-    input.overlay && !input.overlay_full
+/// Top of the live tab webview. Popovers never change this origin.
+pub fn content_origin_y(top_height: f64, _input: &LayoutInput) -> f64 {
+    top_height.max(1.0)
 }
 
-/// Top of the live tab webview after applying an optional popover inset.
-pub fn content_origin_y(top_height: f64, input: &LayoutInput) -> f64 {
-    let top = top_height.max(1.0);
-    if !popover_insets_tabs(input) || !input.overlay_bottom.is_finite() {
-        return top;
-    }
-    let window_h = input.window_height.max(1.0);
-    let bottom = input.overlay_bottom.max(0.0);
-    if bottom > top {
-        bottom.min(window_h - 1.0).max(top)
-    } else {
-        top
-    }
-}
-
-/// Recomputes pane Y/height after the chrome reports a top height, including popover inset.
+/// Recomputes pane Y/height after the chrome reports a top height.
+/// Toolbar popovers do not inset the live page.
 pub fn apply_content_origin(result: &mut LayoutResult, input: &LayoutInput, window_height: f64) {
     let y = content_origin_y(result.top_height, input);
     let h = (window_height.max(1.0) - y).max(1.0);
@@ -478,58 +435,70 @@ mod tests {
     }
 
     #[test]
-    fn popover_insets_live_page_horizontal_vertical_and_split() {
+    fn popover_does_not_shift_live_page_horizontal_vertical_and_split() {
         let closed = compute_layout(LayoutInput {
             bookmarks_bar: true,
             show_content: true,
             overlay: false,
             ..LayoutInput::default()
         });
-        let popover_bottom = closed.top_height + 220.0;
         let open = compute_layout(LayoutInput {
             bookmarks_bar: true,
             show_content: true,
             overlay: true,
             overlay_full: false,
-            overlay_bottom: popover_bottom,
             ..LayoutInput::default()
         });
         assert!(open.chrome_full_window);
         assert!(!hides_tab_webviews(&LayoutInput {
             overlay: true,
             overlay_full: false,
-            overlay_bottom: popover_bottom,
             show_content: true,
             ..LayoutInput::default()
         }));
-        assert_eq!(open.primary.y, popover_bottom);
-        assert_eq!(open.primary.height, 820.0 - popover_bottom);
-        assert!(open.primary.height > 1.0);
-        assert!(open.primary.y > closed.primary.y);
+        assert_eq!(open.primary.y, closed.primary.y);
+        assert_eq!(open.primary.height, closed.primary.height);
+        assert_eq!(open.primary.x, closed.primary.x);
+        assert_eq!(open.primary.width, closed.primary.width);
         let restored = compute_layout(LayoutInput {
             bookmarks_bar: true,
             show_content: true,
             overlay: false,
-            overlay_bottom: 0.0,
             ..LayoutInput::default()
         });
         assert_eq!(restored.primary.y, closed.primary.y);
         assert_eq!(restored.primary.height, closed.primary.height);
 
+        let vertical_closed = compute_layout(LayoutInput {
+            tab_layout: TabLayout::Vertical,
+            bookmarks_bar: false,
+            show_content: true,
+            overlay: false,
+            ..LayoutInput::default()
+        });
         let vertical = compute_layout(LayoutInput {
             tab_layout: TabLayout::Vertical,
             bookmarks_bar: false,
             show_content: true,
             overlay: true,
             overlay_full: false,
-            overlay_bottom: TOOLBAR_HEIGHT + 180.0,
             ..LayoutInput::default()
         });
         assert_eq!(vertical.primary.x, VERTICAL_SIDEBAR_WIDTH);
-        assert_eq!(vertical.primary.y, TOOLBAR_HEIGHT + 180.0);
+        assert_eq!(vertical.primary.y, TOOLBAR_HEIGHT);
+        assert_eq!(vertical.primary.y, vertical_closed.primary.y);
+        assert_eq!(vertical.primary.height, vertical_closed.primary.height);
         let sidebar = LayoutRect::new(0.0, 0.0, VERTICAL_SIDEBAR_WIDTH, 820.0);
         assert!(!vertical.primary.overlaps(sidebar));
 
+        let split_closed = compute_layout(LayoutInput {
+            split: true,
+            split_ratio: 0.5,
+            bookmarks_bar: false,
+            show_content: true,
+            overlay: false,
+            ..LayoutInput::default()
+        });
         let split = compute_layout(LayoutInput {
             split: true,
             split_ratio: 0.5,
@@ -537,14 +506,16 @@ mod tests {
             show_content: true,
             overlay: true,
             overlay_full: false,
-            overlay_bottom: TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + 160.0,
             ..LayoutInput::default()
         });
         let secondary = split.secondary.expect("split stays open under a toolbar popover");
         let divider = split.divider.expect("divider stays under a toolbar popover");
-        assert_eq!(split.primary.y, TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + 160.0);
+        let closed_secondary = split_closed.secondary.expect("closed split secondary");
+        assert_eq!(split.primary.y, split_closed.primary.y);
+        assert_eq!(split.primary.height, split_closed.primary.height);
         assert_eq!(secondary.y, split.primary.y);
         assert_eq!(divider.y, split.primary.y);
+        assert_eq!(secondary.height, closed_secondary.height);
         assert!(!split.primary.overlaps(secondary));
         assert!(!split.primary.overlaps(divider));
     }
@@ -566,60 +537,31 @@ mod tests {
     }
 
     #[test]
-    fn popover_below_chrome_does_not_shrink_past_window() {
+    fn toolbar_popover_never_hides_or_insets_the_live_page() {
         let input = LayoutInput {
             overlay: true,
             overlay_full: false,
-            overlay_bottom: 10_000.0,
             bookmarks_bar: false,
             show_content: true,
             window_height: 400.0,
             ..LayoutInput::default()
         };
         let r = compute_layout(input);
-        assert_eq!(r.primary.y, 399.0);
-        assert_eq!(r.primary.height, 1.0);
-        assert!(hides_tab_webviews(&input));
-        let no_inset = content_origin_y(
+        assert_eq!(r.primary.y, r.top_height);
+        assert_eq!(r.primary.height, 400.0 - r.top_height);
+        assert!(!hides_tab_webviews(&input));
+        let origin = content_origin_y(
             92.0,
             &LayoutInput {
                 overlay: true,
                 overlay_full: false,
-                overlay_bottom: 40.0,
                 ..LayoutInput::default()
             },
         );
-        assert_eq!(no_inset, 92.0);
-    }
-
-    #[test]
-    fn tall_popover_hides_tab_when_remaining_page_is_under_24px() {
-        let short = LayoutInput {
-            overlay: true,
-            overlay_full: false,
-            overlay_bottom: 820.0 - 23.0,
-            bookmarks_bar: false,
-            show_content: true,
-            window_height: 820.0,
-            ..LayoutInput::default()
-        };
-        assert_eq!(remaining_inset_content_height(&short), 23.0);
-        assert!(inset_content_too_short(23.0));
-        assert!(hides_tab_webviews(&short));
-
-        let keep = LayoutInput {
-            overlay_bottom: 820.0 - 24.0,
-            ..short
-        };
-        assert_eq!(remaining_inset_content_height(&keep), 24.0);
-        assert!(!inset_content_too_short(24.0));
-        assert!(!hides_tab_webviews(&keep));
-        let kept = compute_layout(keep);
-        assert_eq!(kept.primary.height, 24.0);
+        assert_eq!(origin, 92.0);
         assert!(!hides_tab_webviews(&LayoutInput {
             overlay: true,
             overlay_full: false,
-            overlay_bottom: TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + 220.0,
             bookmarks_bar: false,
             show_content: true,
             ..LayoutInput::default()

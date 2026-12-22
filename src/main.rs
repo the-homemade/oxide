@@ -10,6 +10,7 @@ mod ipc;
 mod layout;
 #[cfg_attr(not(test), allow(dead_code))]
 mod palette;
+mod popup;
 mod reader;
 mod storage;
 mod themes;

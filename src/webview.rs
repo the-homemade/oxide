@@ -12,8 +12,10 @@
 //! * When the active tab shows a built-in page (New Tab, Settings, ...) or the chrome opens a
 //!   full-window overlay (Command Palette, Theme Editor, modal), content webviews are hidden
 //!   and the chrome is visible in full. Toolbar popovers (Ad Blocker, `...` menu, password
-//!   popover, context menus) keep the live page visible and inset the tab webview below the
-//!   popover so chrome can paint it.
+//!   popover, context menus) keep the live page visible and stationary; a floating popup
+//!   window paints the menu on top of the tab webview.
+//! * The popup webview is trusted `oxide://` UI and may use IPC. Tab webviews still have no
+//!   IPC handler.
 //!
 //! Platform notes:
 //! * Windows: child webviews are attached with \`build_as_child\`.
@@ -428,6 +430,8 @@ pub fn shortcut_from_tao(event: &tao::event::KeyEvent) -> Option<Shortcut> {
 pub enum HostEvent {
     /// Raw IPC payload from the chrome webview of \`window\`.
     Ipc { window: WindowId, body: String },
+    /// IPC from the trusted floating popup webview, tagged with the parent browser window.
+    PopupIpc { window: WindowId, body: String },
     PageLoad { window: WindowId, tab: u64, started: bool, url: String },
     TitleChanged { window: WindowId, tab: u64, title: String },
     Favicon { window: WindowId, tab: u64, href: String },
@@ -559,7 +563,8 @@ impl WindowHost {
         self.window.set_background_color(Some(color));
     }
 
-    /// Creates the chrome (browser UI) webview. This is the only webview with an IPC handler.
+    /// Creates the chrome (browser UI) webview. Chrome and the floating popup are the
+    /// only webviews with an IPC handler.
     pub fn build_chrome(
         &self,
         context: &mut WebContext,
@@ -708,7 +713,7 @@ impl WindowHost {
     /// * \`show_content\`: the active tab shows a web page (otherwise the chrome shows a
     ///   built-in page and fills the window).
     /// * \`overlay\`: a chrome overlay is open. Full overlays hide tab webviews; toolbar
-    ///   popovers inset them so the live page stays visible.
+    ///   popovers leave the live page visible and stationary.
     #[allow(dead_code)]
     pub fn layout(
         &self,
@@ -761,13 +766,10 @@ impl WindowHost {
             computed.top_height = chrome_height;
         }
         layout::apply_content_origin(&mut computed, &input, h);
-        // Hide a pane's native webview for built-in pages, a full-window overlay, or a
-        // toolbar popover that would leave less than 24px of live page.
+        // Hide a pane's native webview for built-in pages or a full-window overlay.
+        // Toolbar popovers float above the live page and never inset or hide it.
         // Reader View is per-pane: the other split pane must stay visible.
-        let tiny_inset = layout::popover_insets_tabs(&input)
-            && layout::inset_content_too_short(computed.primary.height);
-        let content_visible =
-            input.show_content && !layout::hides_tab_webviews(&input) && !tiny_inset;
+        let content_visible = input.show_content && !layout::hides_tab_webviews(&input);
         let _ = reader_active;
         // Chrome stays full-window on every layout so WebView2 never has to grow the
         // chrome HWND when a popover opens (that resize flashes white and clips menus).

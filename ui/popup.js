@@ -1,0 +1,141 @@
+/*!
+ * Oxide Browser — floating popup UI
+ * Renders toolbar popovers and tab context menus above the live page.
+ * Talks to Rust through window.ipc; never loads remote content.
+ */
+(function () {
+  "use strict";
+
+  const root = document.getElementById("popup-root");
+  let hideSubTimer = null;
+
+  function send(msg) {
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(msg));
+    }
+  }
+
+  function applyTheme(theme) {
+    if (!theme || !theme.colors) return;
+    const tokens = [
+      ["bg", "--bg"], ["surface", "--surface"], ["surface_2", "--surface-2"],
+      ["deep", "--deep"], ["border", "--border"], ["text", "--text"],
+      ["muted", "--muted"], ["accent", "--accent"], ["accent_2", "--accent-2"],
+      ["olive", "--olive"]
+    ];
+    tokens.forEach(([key, cssVar]) => {
+      const hex = theme.colors[key];
+      if (typeof hex === "string" && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(hex)) {
+        document.documentElement.style.setProperty(cssVar, hex);
+      }
+    });
+  }
+
+  function panelById(id) {
+    return root.querySelector('[data-panel="' + id + '"]');
+  }
+
+  function render(payload) {
+    if (!payload) return;
+    applyTheme(payload.theme);
+    const keep = {};
+    root.querySelectorAll("input").forEach((inp) => {
+      if (inp.id) keep[inp.id] = inp.value;
+    });
+    root.innerHTML = "";
+    (payload.panels || []).forEach((panel) => {
+      const el = document.createElement("div");
+      el.className = panel.className || "popover";
+      el.dataset.panel = panel.id || "";
+      el.setAttribute("role", panel.role || "menu");
+      el.innerHTML = panel.html || "";
+      el.style.left = (Number(panel.left) || 0) + "px";
+      el.style.top = (Number(panel.top) || 0) + "px";
+      if (panel.width) el.style.width = panel.width + "px";
+      if (panel.minWidth) el.style.minWidth = panel.minWidth + "px";
+      root.appendChild(el);
+    });
+    (payload.inputs || []).forEach((item) => {
+      const inp = item && item.id ? document.getElementById(item.id) : null;
+      if (inp && "value" in inp) inp.value = item.value || "";
+    });
+    Object.keys(keep).forEach((id) => {
+      const inp = document.getElementById(id);
+      if (inp && "value" in inp && keep[id] && !inp.value) inp.value = keep[id];
+    });
+    const focusId = payload.focus;
+    if (focusId) {
+      const focusEl = document.getElementById(focusId);
+      if (focusEl && focusEl.focus) setTimeout(() => focusEl.focus(), 0);
+    }
+  }
+
+  function describeClick(target) {
+    const el = target.closest("button, .switch, .color-dot, [data-fill], [data-ctx], [data-bm], [data-action], input, label");
+    if (!el) return null;
+    const clickable = el.closest("button, .switch, .color-dot, [data-fill]") || el;
+    return {
+      cmd: "PopupClick",
+      id: clickable.id || "",
+      data_ctx: clickable.dataset.ctx || "",
+      data_bm: clickable.dataset.bm || "",
+      data_action: clickable.dataset.action || "",
+      data_id: clickable.dataset.id || "",
+      data_group: clickable.dataset.group || "",
+      data_fill: clickable.dataset.fill || "",
+      data_color: clickable.dataset.color || ""
+    };
+  }
+
+  root.addEventListener("click", (e) => {
+    const msg = describeClick(e.target);
+    if (!msg) return;
+    if (e.target.closest("input")) return;
+    e.preventDefault();
+    send(msg);
+  });
+
+  root.addEventListener("input", (e) => {
+    if (!e.target || !e.target.id) return;
+    send({ cmd: "PopupInput", id: e.target.id, value: e.target.value || "" });
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" || e.key === "Enter" || e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      send({ cmd: "PopupKey", key: e.key });
+      if (e.key === "Escape" || e.key === "Enter") e.preventDefault();
+    }
+  });
+
+  root.addEventListener("mouseover", (e) => {
+    const parent = e.target.closest("[data-ctx='tab-delete-multiple']");
+    if (parent) {
+      clearTimeout(hideSubTimer);
+      send({ cmd: "PopupHover", target: "delete-multiple" });
+      return;
+    }
+    if (e.target.closest("#popup-root [data-panel='ctx-submenu']")) {
+      clearTimeout(hideSubTimer);
+      send({ cmd: "PopupHover", target: "submenu" });
+      return;
+    }
+    if (e.target.closest("[data-panel='ctx-menu'] .menu-item, [data-panel='ctx-menu'] .menu-sep, [data-panel='ctx-menu'] .menu-label")) {
+      clearTimeout(hideSubTimer);
+      hideSubTimer = setTimeout(() => send({ cmd: "PopupHover", target: "hide-submenu" }), 180);
+    }
+  });
+
+  root.addEventListener("mouseleave", () => {
+    clearTimeout(hideSubTimer);
+    hideSubTimer = setTimeout(() => send({ cmd: "PopupHover", target: "hide-submenu" }), 180);
+  });
+
+  window.__OXIDE_POPUP__ = function (ev) {
+    if (!ev || typeof ev !== "object") return;
+    if (ev.event === "PopupRender") render(ev.payload || ev);
+    else if (ev.event === "PopupTheme") applyTheme(ev.theme || ev);
+    else if (ev.event === "PopupClear") root.innerHTML = "";
+  };
+
+  send({ cmd: "PopupReady" });
+})();
