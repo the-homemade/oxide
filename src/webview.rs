@@ -952,6 +952,11 @@ if(!s){{s=document.createElement('style');s.id='__oxide_cosmetic';\
 static SHORTCUT_SENDER: std::sync::OnceLock<Box<dyn Fn(WindowId, Shortcut) + Send + Sync>> =
     std::sync::OnceLock::new();
 
+/// Captures browser shortcuts inside the floating popup and delivers them to the parent window.
+pub fn attach_popup_shortcuts(view: &WebView, parent: WindowId) {
+    platform::attach_shortcuts(view, parent);
+}
+
 /// Installs the callback used to deliver shortcuts captured inside webviews to the app.
 pub fn set_shortcut_sender(f: impl Fn(WindowId, Shortcut) + Send + Sync + 'static) {
     let _ = SHORTCUT_SENDER.set(Box::new(f));

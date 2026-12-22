@@ -123,6 +123,15 @@
   });
 
   document.addEventListener("keydown", (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod) {
+      const k = String(e.key || "").toLowerCase();
+      if (k === "tab" || k === "l" || k === "t" || k === "w" || k === "k" || k === "f" || /^[1-9]$/.test(e.key)) {
+        e.preventDefault();
+        send({ cmd: "PopupDismiss" });
+        return;
+      }
+    }
     if (e.key === "Escape" || e.key === "Enter" || e.key === "ArrowRight" || e.key === "ArrowLeft") {
       const active = document.activeElement;
       if (e.key === "Enter" && active && active.closest && active.closest("button")) {

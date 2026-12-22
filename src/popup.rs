@@ -312,6 +312,7 @@ impl PopupHost {
 
         let view = attach_popup(&window, builder)
             .map_err(|e| format!("could not create popup webview: {e}"))?;
+        webview::attach_popup_shortcuts(&view, parent_id);
 
         Ok(Self {
             view,
@@ -365,8 +366,7 @@ impl PopupHost {
         } else {
             self.pending_script = Some(script);
         }
-        // Keep keyboard focus on the parent chrome so Escape still dismisses even if
-        // the popup webview has not yet received a key event.
+        // Focus the popup webview so menu keys and browser shortcuts are handled there.
         let _ = self.view.focus();
     }
 

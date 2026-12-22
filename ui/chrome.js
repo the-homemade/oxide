@@ -821,7 +821,7 @@
   function handleShortcutAction(action) {
     const a = action.toLowerCase().replace(/[^a-z]/g, "");
     const t = activeTab();
-    if (["focusaddress", "address", "focusaddressbar", "focusurl", "openlocation"].includes(a)) focusAddress();
+    if (["focusaddress", "address", "focusaddressbar", "focusurl", "openlocation"].includes(a)) { closeAllPopovers(); focusAddress(); }
     else if (["find", "findinpage"].includes(a)) openFind();
     else if (["newtab"].includes(a)) newTab();
     else if (["closetab"].includes(a)) { if (t) closeTab(t.id); }
@@ -2121,6 +2121,7 @@
     renderAll();
   }
   function newTab(url) {
+    closeAllPopovers();
     sendIpc("tab.new", url ? { url } : {});
     if (demoMode) { const t = normalizeTab({ id: uid("tab"), url: url || "oxide://newtab" }); state.tabs.push(t); state.activeTabId = t.id; }
     renderAll();
@@ -2130,6 +2131,7 @@
   const closedTabs = [];
   function closeTab(id) {
     const t = tabById(id); if (!t) return;
+    closeAllPopovers();
     sendIpc("tab.close", { id: t.id });
     if (demoMode) {
       closedTabs.push(clone(t));
@@ -2179,6 +2181,7 @@
     state.groups = state.groups.filter((g) => state.tabs.some((t) => String(t.groupId) === String(g.id)));
   }
   function activateTab(id) {
+    closeAllPopovers();
     const t = tabById(id); if (!t) return;
     if (String(state.activeTabId) !== String(t.id)) {
       sendIpc("tab.activate", { id: t.id });
@@ -2311,6 +2314,7 @@
   }
 
   function focusAddress() {
+    closeAllPopovers();
     const inp = $("#address-input");
     inp.focus();
     inp.select();
@@ -2351,6 +2355,9 @@
     openPop = null;
     lastPopupUiKey = "";
     syncOverlay();
+  }
+  function closeAllPopovers() {
+    closePopovers();
   }
   function placePopover(pop, anchor, align) {
     pop.hidden = false;
@@ -3159,8 +3166,9 @@
         return;
       }
       const k = key.toLowerCase();
-      if (k === "k" && !e.shiftKey && !e.altKey) { e.preventDefault(); if (ui.paletteOpen) closePalette(); else openPalette(); return; }
+      if (k === "k" && !e.shiftKey && !e.altKey) { e.preventDefault(); closeAllPopovers(); if (ui.paletteOpen) closePalette(); else openPalette(); return; }
       closeChromeOverlays(true);
+      closeAllPopovers();
       if (k === "t" && e.shiftKey) { e.preventDefault(); reopenClosedTab(); return; }
       if (k === "t") { e.preventDefault(); newTab(); return; }
       if (k === "w") { e.preventDefault(); const t = activeTab(); if (t) closeTab(t.id); return; }

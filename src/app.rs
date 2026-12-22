@@ -1072,6 +1072,12 @@ impl App {
 
     fn dismiss_chrome_overlays(&mut self, wid: WindowId) {
         let was_open = self.windows.get(&wid).map(|w| w.overlay).unwrap_or(false);
+        let popup_visible = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.popup.as_ref())
+            .map(|p| p.visible)
+            .unwrap_or(false);
         if let Some(w) = self.windows.get_mut(&wid) {
             w.overlay = false;
             w.overlay_full = false;
@@ -1080,7 +1086,7 @@ impl App {
                 popup.hide();
                 popup.eval(&popup::popup_event_script(&json!({"event":"PopupClear"})));
             }
-            if was_open {
+            if was_open || popup_visible {
                 let cfg = w.config(&self.shared.config).clone();
                 w.relayout(&cfg);
                 w.emit(ChromeEvent::OverlayClosed);
@@ -1791,6 +1797,9 @@ impl App {
     }
 
     fn on_command(&mut self, target: &EventLoopWindowTarget<UserEvent>, wid: WindowId, cmd: IpcCommand) {
+        if ipc_command_dismisses_floating_popup(&cmd) {
+            self.dismiss_chrome_overlays(wid);
+        }
         if !self.windows.contains_key(&wid) {
             return;
         }
@@ -1822,6 +1831,7 @@ impl App {
                 tracing::info!(elapsed_ms = self.started.elapsed().as_millis() as u64, "UI ready");
             }
             IpcCommand::NewTab { url } => {
+                self.dismiss_chrome_overlays(wid);
                 if let Some(u) = url.filter(|u| !u.trim().is_empty()) {
                     let resolved = crate::url::resolve_input_detailed(
                         &u,
@@ -1850,11 +1860,16 @@ impl App {
                     self.sync_tabs(wid);
                 }
             }
-            IpcCommand::CloseTab { id } => self.close_tab(target, wid, id),
+            IpcCommand::CloseTab { id } => {
+                self.dismiss_chrome_overlays(wid);
+                self.close_tab(target, wid, id);
+            }
             IpcCommand::CloseTabsDirection { id, direction } => {
-                self.close_tabs_direction(wid, id, direction)
+                self.dismiss_chrome_overlays(wid);
+                self.close_tabs_direction(wid, id, direction);
             }
             IpcCommand::ReopenClosedTab => {
+                self.dismiss_chrome_overlays(wid);
                 let reopened = self.windows.get_mut(&wid).and_then(|w| w.tabs.reopen_closed());
                 if reopened.is_some() {
                     self.ensure_active_view(wid);
@@ -2800,7 +2815,7 @@ impl App {
                 let _ = w.chrome.focus();
             }
         };
-        if !matches!(sc, Shortcut::CommandPalette) {
+        if shortcut_dismisses_floating_popup(sc) {
             self.dismiss_chrome_overlays(wid);
         }
         match sc {
@@ -3437,6 +3452,23 @@ pub fn vault_access_allowed(private: bool) -> bool {
     !vault::private_window_blocks_vault(private)
 }
 
+/// Browser shortcuts dismiss an open floating popup so it cannot stay over the next tab.
+pub fn shortcut_dismisses_floating_popup(_shortcut: Shortcut) -> bool {
+    true
+}
+
+/// Tab-changing IPC commands dismiss an open floating popup.
+pub fn ipc_command_dismisses_floating_popup(cmd: &IpcCommand) -> bool {
+    matches!(
+        cmd,
+        IpcCommand::NewTab { .. }
+            | IpcCommand::CloseTab { .. }
+            | IpcCommand::CloseTabsDirection { .. }
+            | IpcCommand::ReopenClosedTab
+            | IpcCommand::SelectTab { .. }
+    )
+}
+
 /// True only on the closed → open overlay transition.
 /// Height/mode updates on an already-open overlay must not reset the dismiss grace timer
 /// or steal focus back to chrome.
@@ -3693,6 +3725,25 @@ mod tests {
         assert!(!overlay_opens_fresh(true, true));
         assert!(!overlay_opens_fresh(true, false));
         assert!(!overlay_opens_fresh(false, false));
+    }
+
+    #[test]
+    fn tab_and_focus_shortcuts_dismiss_floating_popups() {
+        assert!(shortcut_dismisses_floating_popup(Shortcut::NextTab));
+        assert!(shortcut_dismisses_floating_popup(Shortcut::PrevTab));
+        assert!(shortcut_dismisses_floating_popup(Shortcut::FocusAddressBar));
+        assert!(shortcut_dismisses_floating_popup(Shortcut::NewTab));
+        assert!(shortcut_dismisses_floating_popup(Shortcut::CloseTab));
+        assert!(shortcut_dismisses_floating_popup(Shortcut::SelectTabNumber(1)));
+        assert!(shortcut_dismisses_floating_popup(Shortcut::CommandPalette));
+        assert!(ipc_command_dismisses_floating_popup(&IpcCommand::SelectTab { id: 1 }));
+        assert!(ipc_command_dismisses_floating_popup(&IpcCommand::NewTab { url: None }));
+        assert!(ipc_command_dismisses_floating_popup(&IpcCommand::CloseTab { id: None }));
+        assert!(ipc_command_dismisses_floating_popup(&IpcCommand::CloseTabsDirection {
+            id: 1,
+            direction: CloseTabsDirection::After,
+        }));
+        assert!(!ipc_command_dismisses_floating_popup(&IpcCommand::Back));
     }
 
     #[test]
