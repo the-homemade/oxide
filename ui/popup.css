@@ -1,0 +1,18 @@
+/* Floating popup surface: transparent around menus so the live page shows through. */
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent !important;
+  overflow: hidden;
+}
+#popup-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+#popup-root .popover {
+  position: absolute;
+  animation: pop .14s var(--ease);
+}

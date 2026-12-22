@@ -66,7 +66,7 @@ Downloads go to the system Downloads folder.
 | OS | Webview | Status | Notes and limits |
 |---|---|---|---|
 | Windows 10/11 | WebView2 (Chromium) | **Primary target** | Needs the WebView2 Runtime. It comes preinstalled on Windows 11 and on most up-to-date Windows 10 machines. WebView2 is the only desktop backend where the app can hook every sub-resource request, through the WebView2 `WebResourceRequested` event (`webview2-com` is already a Windows dependency). That hook is what network-level ad blocking needs. |
-| macOS | WKWebView | Secondary, not yet verified | `wry` 0.57 has no API for intercepting sub-resource requests on macOS. Network blocking would need native `WKContentRuleList` integration outside `wry`. Cosmetic (CSS) hiding can still work through injected scripts. Live-page shortcuts, including `Cmd+K` for the Command Palette, are not yet wired on macOS; they work when the chrome UI has focus. |
+| macOS | WKWebView | Secondary, not yet verified | `wry` 0.57 has no API for intercepting sub-resource requests on macOS. Network blocking would need native `WKContentRuleList` integration outside `wry`. Cosmetic (CSS) hiding can still work through injected scripts. Live-page shortcuts, including `Cmd+K` for the Command Palette, are not yet wired on macOS; they work when the chrome UI has focus. Toolbar popovers use a borderless floating popup window so they can paint over a live page. |
 | Linux | WebKitGTK 4.1 (via `wry`/`webkit2gtk`) | Secondary, not yet verified | Needs the system libraries `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev` and their runtime packages. `wry` 0.57 has no sub-resource interception API on Linux. WebKitGTK's own content filters are not exposed by `wry`. On Linux, `wry` builds the webview as a GTK child, so the window setup has to use the GTK integration. Wayland support depends on that setup. `wry`'s `with_download_started_handler` may not fire on Linux/WebKitGTK, so browser-initiated downloads can land in the working directory instead of `~/Downloads` and `oxide://downloads`. Windows WebView2 remains the primary target. |
 
 **About ad blocking:** `wry` 0.57 does not offer a general "intercept every request" callback on any desktop platform. `src/adblock_engine.rs` decides whether a request should be blocked, but it can only cancel requests where the app installs a platform hook (WebView2 on Windows). On macOS and Linux, only cosmetic filtering can be relied on unless such a hook is added. The UI's `AdblockStats.request_blocking_supported` flag should report this truthfully for each platform.
@@ -95,6 +95,7 @@ git push origin v0.1.0
 | `src/ipc.rs` | Typed chrome ↔ Rust IPC commands and events |
 | `src/tabs.rs` | Tab strip state, split-view panes, per-tab back/forward history, internal pages |
 | `src/layout.rs` | Chrome, vertical-sidebar, and split-pane bounds math |
+| `src/popup.rs` | Floating popup window math and native menu layer |
 | `src/reader.rs` | Reader View extraction helpers and HTML sanitization |
 | `src/config.rs` | TOML settings, search engines, tab layout, ad-block allowlist helpers, OS paths |
 | `src/storage.rs` | SQLite bookmarks, history, top sites, session restore |

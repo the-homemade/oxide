@@ -182,18 +182,28 @@ pub enum IpcCommand {
 
     // ---- shell extensions (not required by the MVP list, but used by the window layer) ----
     /// The chrome tells Rust when a popover/menu/modal is open so native layout can
-    /// keep the overlay visible. Toolbar popovers send `full: false` plus the popover
-    /// bottom in CSS pixels; Command Palette, Theme Editor, and modals send `full: true`.
+    /// keep the overlay visible. Toolbar popovers send `full: false` and float in the
+    /// popup window; Command Palette, Theme Editor, and modals send `full: true`.
     SetChromeOverlay {
         open: bool,
-        /// Bottom of a toolbar popover/menu in CSS pixels from the top of the window.
+        /// Unused for layout. Kept so older chrome payloads still parse.
         #[serde(default)]
         height: Option<u32>,
         /// When true, hide tab webviews (palette, theme editor, modal). When false,
-        /// keep the live page visible and inset it below `height`.
+        /// keep the live page visible and stationary under a floating popup.
         #[serde(default)]
         full: Option<bool>,
     },
+    /// Show or refresh the floating popup that paints toolbar popovers over the live page.
+    ShowChromePopup {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        payload: String,
+    },
+    /// Hide the floating popup without closing full-window overlays.
+    HideChromePopup,
     /// The chrome reports its layout so native tab webviews line up with the content area.
     SetChromeLayout {
         /// Height of tab strip + toolbar (+ bookmarks bar) in CSS pixels.
@@ -614,6 +624,15 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
                 Ok(())
             }
         }
+        IpcCommand::ShowChromePopup { x, y, width, height, payload } => {
+            if ![x, y, width, height].iter().all(|v| v.is_finite()) {
+                Err(IpcError::Validation("invalid popup bounds".into()))
+            } else if *width <= 0.0 || *height <= 0.0 || *width > 4000.0 || *height > 4000.0 {
+                Err(IpcError::Validation("invalid popup size".into()))
+            } else {
+                check_len("popup payload", payload, crate::popup::MAX_POPUP_PAYLOAD)
+            }
+        }
         IpcCommand::VaultSetup { password } | IpcCommand::VaultUnlock { password } => {
             check_secret("password", password.as_str())
         }
@@ -906,6 +925,10 @@ pub enum ChromeEvent {
         theme: crate::themes::Theme,
     },
     OverlayClosed,
+    /// Forward a popup UI event (click, hover, input, key) to the chrome.
+    PopupUi {
+        payload: Value,
+    },
 }
 
 impl ChromeEvent {
@@ -1106,6 +1129,15 @@ mod tests {
         ));
         assert!(parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true,"height":10001}"#).is_err());
         assert!(parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true,"extra":1}"#).is_err());
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"HideChromePopup"}"#),
+            Ok(IpcCommand::HideChromePopup)
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"ShowChromePopup","x":10.0,"y":20.0,"width":280.0,"height":200.0,"payload":"{}"}"#),
+            Ok(IpcCommand::ShowChromePopup { .. })
+        ));
+        assert!(parse_ipc(r#"{"cmd":"ShowChromePopup","x":10.0,"y":20.0,"width":0.0,"height":200.0,"payload":"{}"}"#).is_err());
         assert!(matches!(
             parse_ipc(r#"{"cmd":"SetReaderPrefs","font":"sans","delta":1}"#),
             Ok(IpcCommand::SetReaderPrefs { .. })

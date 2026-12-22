@@ -91,6 +91,15 @@ html, body {
    so Windows WebView2 never flashes white in uncovered or inset regions. */
 html.web-page, html.web-page body,
 html.overlay-open, html.overlay-open body { background: var(--bg); }
+/* Native mode paints toolbar popovers in a floating popup; keep chrome copies measurable but invisible. */
+html.popup-proxy #shield-pop,
+html.popup-proxy #menu-pop,
+html.popup-proxy #password-pop,
+html.popup-proxy #ctx-menu,
+html.popup-proxy #ctx-submenu {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
 
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; border: 0; background: none; padding: 0; }
