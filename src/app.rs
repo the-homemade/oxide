@@ -116,6 +116,8 @@ struct BrowserWindow {
     /// In-flight reader extractions: tab -> (generation, url).
     reader_pending: HashMap<TabId, (u64, String)>,
     reader_generation: u64,
+    /// Session-only badge overrides for a private window.
+    private_badges: HashMap<String, (String, Option<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +271,38 @@ pub struct App {
     filter_stop: Arc<AtomicBool>,
     filter_updates_started: bool,
     adblock_persist: bool,
+}
+
+/// `activeTab`-only extensions may only see the active tab.
+pub fn tabs_query_active_only(has_tabs_permission: bool, requested_active: bool) -> bool {
+    !has_tabs_permission || requested_active
+}
+
+/// `tabs.create` may only open ordinary http(s) pages.
+pub fn tabs_create_url_allowed(url: &str) -> bool {
+    let trimmed = url.trim();
+    if url::Url::parse(trimmed).is_err() {
+        return false;
+    }
+    if webview::tab_navigation_blocked(trimmed) {
+        return false;
+    }
+    if crate::ext_popup::is_extension_scheme_url_for(trimmed, true) {
+        return false;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if parsed
+            .host_str()
+            .map(|h| h.eq_ignore_ascii_case("oxide.localhost"))
+            .unwrap_or(false)
+        {
+            return false;
+        }
+    }
+    if !crate::url::is_storable_user_url(trimmed) {
+        return false;
+    }
+    trimmed.starts_with("http://") || trimmed.starts_with("https://")
 }
 
 fn normalize_area(area: &str) -> String {
@@ -746,6 +780,7 @@ impl App {
             readers: HashMap::new(),
             reader_pending: HashMap::new(),
             reader_generation: 0,
+            private_badges: HashMap::new(),
         };
         win.chrome_height = win.chrome_height_default(&win_cfg);
         match PopupHost::create(
@@ -934,7 +969,10 @@ impl App {
                 .themes
                 .resolve(&w.config(&self.shared.config).active_theme),
         );
-        let init_scripts = inject::document_start_scripts(self.shared.extensions.records(), w.private);
+        let init_scripts = inject::document_start_scripts(
+            &self.shared.extensions.records_for_context(w.private),
+            w.private,
+        );
         match w.host.build_tab(
             ctx,
             tab,
@@ -2581,12 +2619,18 @@ impl App {
                 self.confirm_extension_install(wid, &token, accept);
             }
             IpcCommand::ExtensionSetEnabled { id, enabled } => {
+                if self.reject_private_extension_mutation(wid) {
+                    return;
+                }
                 if let Err(e) = self.shared.extensions.set_enabled(&id, enabled) {
                     self.toast(wid, &e);
                 }
                 self.refresh_extension_runtime();
             }
             IpcCommand::ExtensionSetPinned { id, pinned } => {
+                if self.reject_private_extension_mutation(wid) {
+                    return;
+                }
                 if let Err(e) = self.shared.extensions.set_pinned(&id, pinned) {
                     self.toast(wid, &e);
                 }
@@ -2601,12 +2645,18 @@ impl App {
                 self.refresh_extension_runtime();
             }
             IpcCommand::ExtensionReload { id } => {
+                if self.reject_private_extension_mutation(wid) {
+                    return;
+                }
                 if let Err(e) = self.shared.extensions.reload_unpacked(&id) {
                     self.toast(wid, &e);
                 }
                 self.refresh_extension_runtime();
             }
             IpcCommand::ExtensionRemove { id } => {
+                if self.reject_private_extension_mutation(wid) {
+                    return;
+                }
                 self.close_ext_popup(wid);
                 if let Err(e) = self.shared.extensions.remove(&id) {
                     self.toast(wid, &e);
@@ -3601,8 +3651,22 @@ impl App {
 
     fn send_extensions(&mut self, wid: WindowId) {
         let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+        let mut extensions = self.shared.extensions.ui_list();
+        if private {
+            if let Some(w) = self.windows.get(&wid) {
+                for item in &mut extensions {
+                    let Some(id) = item.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+                        continue;
+                    };
+                    if let Some((text, color)) = w.private_badges.get(&id) {
+                        item["badge_text"] = json!(text);
+                        item["badge_color"] = json!(color);
+                    }
+                }
+            }
+        }
         let ev = ChromeEvent::Extensions {
-            extensions: self.shared.extensions.ui_list(),
+            extensions,
             private,
             can_install: !private,
         };
@@ -3650,17 +3714,8 @@ impl App {
 
     fn inject_content_scripts(&mut self, wid: WindowId, tab: crate::tabs::TabId, url: &str) {
         let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
-        let ids: Vec<String> = self
-            .shared
-            .extensions
-            .records()
-            .iter()
-            .map(|r| r.id.clone())
-            .collect();
-        for id in ids {
-            self.shared.extensions.refresh_storage_cache(&id, private);
-        }
-        let injections = inject::page_load_injections(self.shared.extensions.records(), url, private);
+        let records = self.shared.extensions.records_for_context(private);
+        let injections = inject::page_load_injections(&records, url, private);
         if let Some(view) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
             for script in injections.scripts {
                 if let Err(e) = view.evaluate_script(&script) {
@@ -3704,7 +3759,23 @@ impl App {
         }
     }
 
+    fn private_window(&self, wid: WindowId) -> bool {
+        self.windows.get(&wid).map(|w| w.private).unwrap_or(true)
+    }
+
+    fn reject_private_extension_mutation(&mut self, wid: WindowId) -> bool {
+        if self.private_window(wid) {
+            self.toast(wid, "Private windows cannot change installed extensions");
+            true
+        } else {
+            false
+        }
+    }
+
     fn confirm_extension_install(&mut self, wid: WindowId, token: &str, accept: bool) {
+        if self.reject_private_extension_mutation(wid) {
+            return;
+        }
         match self.shared.extensions.confirm_install(token, accept) {
             Ok(Some(_)) => {
                 self.refresh_extension_runtime();
@@ -3804,30 +3875,47 @@ impl App {
             }
             ExtIpcCommand::ActionSetBadge { request_id, text, color } => {
                 let color = color.and_then(|c| match c {
-                    Value::String(s) => Some(s),
-                    Value::Array(a) if a.len() >= 3 => Some(format!(
-                        "#{:02x}{:02x}{:02x}",
-                        a[0].as_u64().unwrap_or(0) as u8,
-                        a[1].as_u64().unwrap_or(0) as u8,
-                        a[2].as_u64().unwrap_or(0) as u8
-                    )),
+                    Value::String(s) => ext_popup::sanitize_badge_color(&s),
+                    Value::Array(a) if a.len() >= 3 => {
+                        let hex = format!(
+                            "#{:02x}{:02x}{:02x}",
+                            a[0].as_u64().unwrap_or(0) as u8,
+                            a[1].as_u64().unwrap_or(0) as u8,
+                            a[2].as_u64().unwrap_or(0) as u8
+                        );
+                        ext_popup::sanitize_badge_color(&hex)
+                    }
                     _ => None,
                 });
-                if let Some(slot) = self.shared.extensions.get_mut(ext_id) {
-                    if !text.is_empty() {
+                if private {
+                    let entry = self
+                        .windows
+                        .get_mut(&wid)
+                        .map(|w| w.private_badges.entry(ext_id.to_string()).or_insert((String::new(), None)));
+                    if let Some(slot) = entry {
+                        if let Some(text) = text {
+                            slot.0 = text.chars().take(4).collect();
+                        }
+                        if color.is_some() {
+                            slot.1 = color;
+                        }
+                    }
+                    self.send_extensions(wid);
+                } else if let Some(slot) = self.shared.extensions.get_mut(ext_id) {
+                    if let Some(text) = text {
                         slot.badge_text = text.chars().take(4).collect();
                     }
                     if color.is_some() {
                         slot.badge_color = color;
                     }
+                    self.send_extensions_all();
                 }
-                self.send_extensions_all();
                 if let Some(rid) = request_id {
                     self.ext_reply(wid, &rid, json!({}), None);
                 }
             }
             ExtIpcCommand::TabsCreate { request_id, url } => {
-                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                if !tabs_create_url_allowed(&url) {
                     self.ext_reply(wid, &request_id, json!({}), Some("tabs.create only opens http(s) URLs"));
                     return;
                 }
@@ -3848,7 +3936,12 @@ impl App {
                     self.ext_reply(wid, &request_id, json!([]), Some("missing tabs permission"));
                     return;
                 }
-                let tabs = self.query_tabs_for_extension(wid, private, query.as_ref());
+                let tabs = self.query_tabs_for_extension(
+                    wid,
+                    private,
+                    query.as_ref(),
+                    rec.manifest.has_permission("tabs"),
+                );
                 self.ext_reply(wid, &request_id, tabs, None);
             }
             other => self.handle_ext_storage(wid, ext_id, private, rec.private_access(), other),
@@ -3906,7 +3999,6 @@ impl App {
                 ) {
                     Ok(changes) => {
                         self.ext_storage_changed(wid, &changes, &normalize_area(&area));
-                        self.shared.extensions.refresh_storage_cache(ext_id, private);
                         self.ext_reply(wid, &request_id, json!({}), None);
                         None
                     }
@@ -3923,7 +4015,6 @@ impl App {
                 ) {
                     Ok(changes) => {
                         self.ext_storage_changed(wid, &changes, &normalize_area(&area));
-                        self.shared.extensions.refresh_storage_cache(ext_id, private);
                         self.ext_reply(wid, &request_id, json!({}), None);
                         None
                     }
@@ -3939,7 +4030,6 @@ impl App {
                 ) {
                     Ok(changes) => {
                         self.ext_storage_changed(wid, &changes, &normalize_area(&area));
-                        self.shared.extensions.refresh_storage_cache(ext_id, private);
                         self.ext_reply(wid, &request_id, json!({}), None);
                         None
                     }
@@ -3968,17 +4058,24 @@ impl App {
         }
     }
 
-    fn query_tabs_for_extension(&self, wid: WindowId, private: bool, query: Option<&Value>) -> Value {
+    fn query_tabs_for_extension(
+        &self,
+        wid: WindowId,
+        private: bool,
+        query: Option<&Value>,
+        has_tabs_permission: bool,
+    ) -> Value {
         let Some(w) = self.windows.get(&wid) else {
             return json!([]);
         };
         if w.private != private {
             return json!([]);
         }
-        let active_only = query
+        let requested_active = query
             .and_then(|q| q.get("active"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let active_only = tabs_query_active_only(has_tabs_permission, requested_active);
         let mut out = Vec::new();
         for t in w.tabs.tabs() {
             let active = w.tabs.active_id() == Some(t.id);
@@ -4385,6 +4482,26 @@ mod tests {
             tab_security_state(false, "oxide://settings"),
             crate::url::SecurityState::Internal
         );
+    }
+
+    #[test]
+    fn activetab_only_queries_are_forced_active() {
+        assert!(tabs_query_active_only(false, false));
+        assert!(tabs_query_active_only(false, true));
+        assert!(!tabs_query_active_only(true, false));
+        assert!(tabs_query_active_only(true, true));
+    }
+
+    #[test]
+    fn tabs_create_rejects_internal_and_mapped_hosts() {
+        assert!(tabs_create_url_allowed("https://example.com/"));
+        assert!(!tabs_create_url_allowed("oxide://settings"));
+        assert!(!tabs_create_url_allowed("file:///tmp/x"));
+        assert!(!tabs_create_url_allowed("http://oxide.localhost/ui/index.html"));
+        assert!(!tabs_create_url_allowed(
+            "http://oxide-ext.0123456789abcdef0123456789abcdef/popup.html"
+        ));
+        assert!(!tabs_create_url_allowed("javascript:alert(1)"));
     }
 }
 

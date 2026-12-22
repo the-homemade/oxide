@@ -76,7 +76,7 @@ pub enum ExtIpcCommand {
         #[serde(default)]
         request_id: Option<String>,
         #[serde(default)]
-        text: String,
+        text: Option<String>,
         #[serde(default)]
         color: Option<Value>,
     },
@@ -165,7 +165,6 @@ pub fn handle_ext_request(
     ext_id: &str,
     root: &Path,
     request: &Request<Vec<u8>>,
-    shim: Option<&str>,
 ) -> Response<Cow<'static, [u8]>> {
     let uri = request.uri().to_string();
     let Some((host, path)) = parse_ext_uri(&uri) else {
@@ -204,13 +203,8 @@ pub fn handle_ext_request(
         return ext_response(StatusCode::FORBIDDEN, "text/plain", b"forbidden".to_vec(), false);
     }
     match std::fs::read(&canon) {
-        Ok(mut bytes) => {
+        Ok(bytes) => {
             let is_html = mime.starts_with("text/html");
-            if is_html {
-                if let Some(shim) = shim {
-                    bytes = inject_shim_into_html(&bytes, shim);
-                }
-            }
             ext_response(StatusCode::OK, mime, bytes, is_html)
         }
         Err(_) => ext_response(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec(), false),
@@ -224,7 +218,7 @@ fn parse_ext_uri(uri: &str) -> Option<(String, String)> {
     if scheme == EXT_SCHEME {
         return Some((host, parsed.path().to_string()));
     }
-    if scheme == "http" || scheme == "https" {
+    if cfg!(target_os = "windows") && (scheme == "http" || scheme == "https") {
         if let Some(id) = host.strip_prefix("oxide-ext.") {
             return Some((id.to_string(), parsed.path().to_string()));
         }
@@ -254,20 +248,6 @@ fn allowed_mime(path: &str) -> Option<&'static str> {
         "otf" => "font/otf",
         _ => return None,
     })
-}
-
-fn inject_shim_into_html(bytes: &[u8], shim: &str) -> Vec<u8> {
-    let html = String::from_utf8_lossy(bytes);
-    let tag = format!("<script>{shim}</script>");
-    if let Some(idx) = html.to_ascii_lowercase().find("<head>") {
-        let mut out = String::new();
-        out.push_str(&html[..idx + 6]);
-        out.push_str(&tag);
-        out.push_str(&html[idx + 6..]);
-        out.into_bytes()
-    } else {
-        format!("{tag}{html}").into_bytes()
-    }
 }
 
 fn ext_response(
@@ -359,13 +339,16 @@ impl ExtensionPopup {
             .build(target)
             .map_err(|e| format!("could not create extension popup: {e}"))?;
 
+        let nonce: u64 = rand::random();
         let dir = std::env::temp_dir().join(format!(
-            "oxide-ext-popup-{}-{}-{:?}",
+            "oxide-ext-popup-{}-{}-{:?}-{nonce:x}",
             std::process::id(),
             rec.id,
             parent_id
         ));
-        let _ = std::fs::create_dir_all(&dir);
+        crate::extensions::package::mkdir_private(&dir)
+            .map_err(|e| format!("could not create extension popup profile: {e}"))?;
+        let cleanup_dir = PopupDir(dir.clone());
         let mut context = WebContext::new(Some(dir.clone()));
 
         let ext_id = rec.id.clone();
@@ -373,7 +356,6 @@ impl ExtensionPopup {
         let shim = popup_api_shim(rec);
         let proto_id = ext_id.clone();
         let proto_root = root.clone();
-        let proto_shim = shim.clone();
         let nav_id = ext_id.clone();
         let ipc_id = ext_id.clone();
         let ipc_sink = sink.clone();
@@ -381,7 +363,7 @@ impl ExtensionPopup {
         let start = popup_url(&ext_id, &popup_path);
         let builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_custom_protocol(EXT_SCHEME.to_string(), move |_id, request| {
-                handle_ext_request(&proto_id, &proto_root, &request, Some(&proto_shim))
+                handle_ext_request(&proto_id, &proto_root, &request)
             })
             .with_url(&start)
             .with_initialization_script(&shim)
@@ -429,7 +411,7 @@ impl ExtensionPopup {
             context,
             ext_id,
             parent: parent_id,
-            cleanup_dir: Some(PopupDir(dir)),
+            cleanup_dir: Some(cleanup_dir),
         };
         popup.show_near(parent, anchor);
         Ok(popup)
@@ -445,8 +427,9 @@ impl ExtensionPopup {
     }
 
     pub fn resize_clamped(&self, width: f64, height: f64) {
-        let w = width.clamp(MIN_POPUP_W, MAX_POPUP_W);
-        let h = height.clamp(MIN_POPUP_H, MAX_POPUP_H);
+        let Some((w, h)) = clamp_popup_size(width, height) else {
+            return;
+        };
         self.window.set_inner_size(LogicalSize::new(w, h));
         let _ = self.view.set_bounds(wry::Rect {
             position: tao::dpi::LogicalPosition::new(0.0, 0.0).into(),
@@ -518,6 +501,61 @@ fn attach_ext_popup(window: &Window, builder: WebViewBuilder<'_>) -> wry::Result
     }
 }
 
+/// Clamps popup size, rejecting non-finite values.
+pub fn clamp_popup_size(width: f64, height: f64) -> Option<(f64, f64)> {
+    if !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    Some((
+        width.clamp(MIN_POPUP_W, MAX_POPUP_W),
+        height.clamp(MIN_POPUP_H, MAX_POPUP_H),
+    ))
+}
+
+/// Strict badge color allowlist: `#RGB`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`.
+pub fn sanitize_badge_color(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.contains(';')
+        || s.contains('"')
+        || s.contains('\'')
+        || s.to_ascii_lowercase().contains("url(")
+        || s.contains('\\')
+    {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        let ok = matches!(hex.len(), 3 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        return ok.then(|| s.to_ascii_lowercase());
+    }
+    let lower = s.to_ascii_lowercase();
+    let inner = if let Some(rest) = lower.strip_prefix("rgba(") {
+        rest.strip_suffix(')')?
+    } else {
+        let rest = lower.strip_prefix("rgb(")?;
+        rest.strip_suffix(')')?
+    };
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    let expect = if lower.starts_with("rgba(") { 4 } else { 3 };
+    if parts.len() != expect {
+        return None;
+    }
+    for (i, p) in parts.iter().enumerate() {
+        if i < 3 {
+            let n: u16 = p.parse().ok()?;
+            if n > 255 {
+                return None;
+            }
+        } else {
+            let a: f32 = p.parse().ok()?;
+            if !(0.0..=1.0).contains(&a) {
+                return None;
+            }
+        }
+    }
+    Some(s.to_string())
+}
+
 /// Reply script for a completed IPC request.
 pub fn reply_script(request_id: &str, result: &Value, error: Option<&str>) -> String {
     let id = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".into());
@@ -578,6 +616,16 @@ mod tests {
     #[test]
     fn parse_ext_ipc_enforces_cap_and_schema() {
         assert!(parse_ext_ipc(r#"{"cmd":"StorageGet","request_id":"1","area":"local"}"#).is_some());
+        match parse_ext_ipc(r#"{"cmd":"ActionSetBadge","text":""}"#) {
+            Some(ExtIpcCommand::ActionSetBadge { text, .. }) => {
+                assert_eq!(text.as_deref(), Some(""));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_ext_ipc(r##"{"cmd":"ActionSetBadge","color":"#fff"}"##) {
+            Some(ExtIpcCommand::ActionSetBadge { text, .. }) => assert!(text.is_none()),
+            other => panic!("unexpected {other:?}"),
+        }
         assert!(parse_ext_ipc(r#"{"cmd":"StorageGet","request_id":"1","area":"local","ext_id":"x"}"#).is_none());
         let big = format!(
             r#"{{"cmd":"StorageSet","request_id":"1","area":"local","items":{{"k":"{}"}}}}"#,
@@ -598,7 +646,7 @@ mod tests {
             .uri(format!("oxide-ext://{id}/popup.html"))
             .body(Vec::new())
             .unwrap();
-        let resp = handle_ext_request(id, &dir, &req, Some("window.__shim=1;"));
+        let resp = handle_ext_request(id, &dir, &req);
         assert_eq!(resp.status(), StatusCode::OK);
         let csp = resp
             .headers()
@@ -606,21 +654,23 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("script-src 'self'"));
         assert!(resp.headers().get("Access-Control-Allow-Origin").is_none());
         let body = String::from_utf8_lossy(resp.body());
-        assert!(body.contains("window.__shim=1;"));
+        assert!(!body.contains("<script>window.__shim"));
+        assert!(body.contains("<body>hi</body>"));
 
         let other = Request::builder()
             .uri("oxide-ext://ffffffffffffffffffffffffffffffff/popup.html")
             .body(Vec::new())
             .unwrap();
-        let resp = handle_ext_request(id, &dir, &other, None);
+        let resp = handle_ext_request(id, &dir, &other);
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let bad = Request::builder()
             .uri(format!("oxide-ext://{id}/foo\\\\bar.html"))
             .body(Vec::new())
             .unwrap();
-        let resp = handle_ext_request(id, &dir, &bad, None);
+        let resp = handle_ext_request(id, &dir, &bad);
         assert_ne!(resp.status(), StatusCode::OK);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -634,5 +684,34 @@ mod tests {
             true
         ));
         assert!(!is_extension_scheme_url_for("http://oxide-ext.abc/x", false));
+    }
+
+    #[test]
+    fn mapped_http_uris_parse_only_on_windows() {
+        let parsed = parse_ext_uri("http://oxide-ext.0123456789abcdef0123456789abcdef/popup.html");
+        if cfg!(target_os = "windows") {
+            assert_eq!(
+                parsed.as_ref().map(|(h, _)| h.as_str()),
+                Some("0123456789abcdef0123456789abcdef")
+            );
+        } else {
+            assert!(parsed.is_none());
+        }
+        assert!(parse_ext_uri("oxide-ext://0123456789abcdef0123456789abcdef/popup.html").is_some());
+    }
+
+    #[test]
+    fn clamp_and_badge_color_allowlist() {
+        assert_eq!(clamp_popup_size(300.0, 200.0), Some((300.0, 200.0)));
+        assert!(clamp_popup_size(f64::NAN, 200.0).is_none());
+        assert!(clamp_popup_size(200.0, f64::INFINITY).is_none());
+        assert_eq!(sanitize_badge_color("#AbC").as_deref(), Some("#abc"));
+        assert_eq!(sanitize_badge_color("#112233").as_deref(), Some("#112233"));
+        assert_eq!(sanitize_badge_color("#11223344").as_deref(), Some("#11223344"));
+        assert!(sanitize_badge_color("rgb(1, 2, 3)").is_some());
+        assert!(sanitize_badge_color("rgba(1, 2, 3, 0.5)").is_some());
+        assert!(sanitize_badge_color("red; background:url(x)").is_none());
+        assert!(sanitize_badge_color("#fff;").is_none());
+        assert!(sanitize_badge_color("url(https://evil)").is_none());
     }
 }

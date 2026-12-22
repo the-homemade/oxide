@@ -1896,9 +1896,13 @@
     if (!host) return;
     const pinned = (state.extensions || []).filter((e) => e.enabled && e.pinned).slice(0, 6);
     host.innerHTML = pinned.map((e) => {
-      const badge = e.badge_text ? '<span class="badge" style="' + (e.badge_color ? "background:" + esc(e.badge_color) : "") + '">' + esc(e.badge_text) + "</span>" : "";
+      const badge = e.badge_text ? '<span class="badge" data-badge-color="' + esc(e.badge_color || "") + '">' + esc(e.badge_text) + "</span>" : "";
       return '<button class="tool-btn ext-icon" data-ext-open="' + esc(e.id) + '" title="' + esc(e.name) + '" aria-label="' + esc(e.name) + '">' + extIconHtml(e) + badge + "</button>";
     }).join("");
+    host.querySelectorAll("[data-badge-color]").forEach((el) => {
+      const color = el.getAttribute("data-badge-color");
+      if (color) el.style.backgroundColor = color;
+    });
   }
   function renderExtensionsPopover() {
     const body = $("#extensions-pop-body");

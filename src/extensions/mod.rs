@@ -275,17 +275,18 @@ impl ExtensionManager {
             let token = id_from_bytes(
                 format!("{}:{}", path.display(), preview.name).as_bytes(),
             );
+            let hosts = preview.broad_host_patterns();
             self.pending = Some(PendingInstall {
                 token: token.clone(),
                 source,
                 path: path.to_path_buf(),
                 name: preview.name.clone(),
-                hosts: preview.host_permissions.clone(),
+                hosts: hosts.clone(),
             });
             return Ok(InstallOutcome::NeedsConfirm {
                 token,
                 name: preview.name,
-                hosts: preview.host_permissions,
+                hosts,
             });
         }
         let id = self.install_now(path, source)?;
@@ -462,21 +463,25 @@ impl ExtensionManager {
         Ok(())
     }
 
-    pub fn refresh_storage_cache(&mut self, id: &str, private: bool) {
-        let Some(rec) = self.get(id).cloned() else { return };
-        let access = rec.private_access();
-        let local = self
-            .store
-            .storage_get(id, "local", None, access, private)
-            .unwrap_or_default();
-        let sync = self
-            .store
-            .storage_get(id, "sync", None, access, private)
-            .unwrap_or_default();
-        if let Some(slot) = self.get_mut(id) {
-            slot.storage_local = local;
-            slot.storage_sync = sync;
-        }
+    /// Clones installed records and hydrates storage for this window context.
+    /// Never writes private-window storage back onto the shared records.
+    pub fn records_for_context(&self, private: bool) -> Vec<ExtensionRecord> {
+        self.records
+            .iter()
+            .map(|rec| {
+                let mut rec = rec.clone();
+                let access = rec.private_access();
+                rec.storage_local = self
+                    .store
+                    .storage_get(&rec.id, "local", None, access, private)
+                    .unwrap_or_default();
+                rec.storage_sync = self
+                    .store
+                    .storage_get(&rec.id, "sync", None, access, private)
+                    .unwrap_or_default();
+                rec
+            })
+            .collect()
     }
 
     pub fn store_mut(&mut self) -> &mut ExtensionStore {
@@ -667,6 +672,65 @@ mod tests {
         assert!(is_safe_extension_id(&id_xpi));
         assert!(is_safe_extension_id(&id_crx));
         assert_ne!(id_xpi, id_crx);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn records_for_context_does_not_mutate_shared_storage() {
+        let data = std::env::temp_dir().join(format!("oxide-ext-ctx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        let mut mgr = ExtensionManager::open(Some(data.clone()), true);
+        let unpacked = data.join("src");
+        fs::create_dir_all(&unpacked).unwrap();
+        fs::write(
+            unpacked.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Split","version":"1","permissions":["storage"],"incognito":"split"}"#,
+        )
+        .unwrap();
+        let id = match mgr.prepare_install(&unpacked, true, false).unwrap() {
+            InstallOutcome::Installed { id } => id,
+            InstallOutcome::NeedsConfirm { token, .. } => {
+                mgr.confirm_install(&token, true).unwrap().unwrap()
+            }
+        };
+        mgr.set_allow_private(&id, true).unwrap();
+        let mut items = serde_json::Map::new();
+        items.insert("k".into(), serde_json::json!("disk"));
+        mgr.store_mut()
+            .storage_set(&id, "local", &items, crate::extensions::storage::PrivateAccess::Split, false)
+            .unwrap();
+        let mut overlay = serde_json::Map::new();
+        overlay.insert("k".into(), serde_json::json!("private"));
+        mgr.store_mut()
+            .storage_set(&id, "local", &overlay, crate::extensions::storage::PrivateAccess::Split, true)
+            .unwrap();
+        let private_recs = mgr.records_for_context(true);
+        let normal_recs = mgr.records_for_context(false);
+        assert_eq!(private_recs[0].storage_local.get("k"), Some(&serde_json::json!("private")));
+        assert_eq!(normal_recs[0].storage_local.get("k"), Some(&serde_json::json!("disk")));
+        assert!(mgr.get(&id).unwrap().storage_local.get("k").is_none() || mgr.get(&id).unwrap().storage_local.get("k") != Some(&serde_json::json!("private")));
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn content_script_all_urls_requires_confirm() {
+        let data = std::env::temp_dir().join(format!("oxide-ext-broad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        let mut mgr = ExtensionManager::open(Some(data.clone()), true);
+        let unpacked = data.join("src");
+        fs::create_dir_all(&unpacked).unwrap();
+        fs::write(
+            unpacked.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Broad","version":"1","content_scripts":[{"matches":["<all_urls>"],"js":["cs.js"]}]}"#,
+        )
+        .unwrap();
+        fs::write(unpacked.join("cs.js"), "").unwrap();
+        match mgr.prepare_install(&unpacked, true, false).unwrap() {
+            InstallOutcome::NeedsConfirm { hosts, .. } => {
+                assert!(hosts.iter().any(|h| h == "<all_urls>"));
+            }
+            other => panic!("expected confirm, got {other:?}"),
+        }
         let _ = fs::remove_dir_all(&data);
     }
 

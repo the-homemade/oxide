@@ -69,11 +69,12 @@ impl ExtensionStore {
         harden(&path);
         let mut store = Self {
             conn,
-            path: Some(path),
+            path: Some(path.clone()),
             persist: true,
             split_overlay: HashMap::new(),
         };
         store.init_schema()?;
+        harden(&path);
         Ok(store)
     }
 
@@ -231,10 +232,11 @@ impl ExtensionStore {
         Ok(())
     }
 
-    pub fn remove_extension(&self, id: &str) -> Result<(), String> {
+    pub fn remove_extension(&mut self, id: &str) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM extensions WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        self.split_overlay.retain(|(ext, _, _), _| ext != id);
         Ok(())
     }
 
@@ -568,5 +570,12 @@ mod tests {
         assert!(store
             .storage_set("abcd", "local", &overlay, PrivateAccess::Spanning, true)
             .is_err());
+
+        store.remove_extension("abcd").unwrap();
+        store.upsert_extension(&row("abcd"), &["storage".into()]).unwrap();
+        let after = store
+            .storage_get("abcd", "local", None, PrivateAccess::Split, true)
+            .unwrap();
+        assert!(after.get("k").is_none());
     }
 }

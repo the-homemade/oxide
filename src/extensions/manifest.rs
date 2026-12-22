@@ -11,6 +11,8 @@ use super::match_pattern::parse_match_pattern;
 
 /// Largest `manifest.json` accepted.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+/// Hard cap on bytes read from disk before rejecting a manifest.
+pub const MAX_MANIFEST_READ_BYTES: usize = 2 * 1024 * 1024;
 
 const ALLOWED_PERMISSIONS: &[&str] = &["storage", "activeTab", "tabs", "scripting"];
 const DANGEROUS_PERMISSIONS: &[&str] = &[
@@ -100,9 +102,25 @@ impl ExtensionManifest {
     }
 
     pub fn has_broad_hosts(&self) -> bool {
-        self.host_permissions
-            .iter()
-            .any(|p| super::match_pattern::is_broad_host_pattern(p))
+        !self.broad_host_patterns().is_empty()
+    }
+
+    /// Host patterns that should trigger the install confirmation prompt.
+    pub fn broad_host_patterns(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &self.host_permissions {
+            if super::match_pattern::is_broad_host_pattern(p) && !out.contains(p) {
+                out.push(p.clone());
+            }
+        }
+        for cs in &self.content_scripts {
+            for p in &cs.matches {
+                if super::match_pattern::is_broad_host_pattern(p) && !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+        }
+        out
     }
 
     pub fn icon_path(&self) -> Option<&str> {
@@ -116,7 +134,13 @@ impl ExtensionManifest {
 /// Reads and normalizes `manifest.json` from an extracted extension directory.
 pub fn load_manifest(ext_dir: &Path) -> Result<ExtensionManifest, String> {
     let path = ext_dir.join("manifest.json");
-    let bytes = std::fs::read(&path).map_err(|e| format!("manifest.json: {e}"))?;
+    let file = std::fs::File::open(&path).map_err(|e| format!("manifest.json: {e}"))?;
+    let mut limited = std::io::Read::take(file, (MAX_MANIFEST_READ_BYTES as u64) + 1);
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut limited, &mut bytes).map_err(|e| format!("manifest.json: {e}"))?;
+    if bytes.len() > MAX_MANIFEST_READ_BYTES {
+        return Err("manifest.json read exceeded 2 MiB".into());
+    }
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err("manifest.json is larger than 256 KiB".into());
     }
@@ -434,6 +458,32 @@ mod tests {
         fs::write(dir.join("manifest.json"), bytes).unwrap();
         let m = load_manifest(&dir).unwrap();
         assert_eq!(m.name, "Bom");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_script_all_urls_is_broad() {
+        let dir = temp_dir("broad-cs");
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Broad","version":"1","content_scripts":[{"matches":["<all_urls>"],"js":["cs.js"]}]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("cs.js"), "").unwrap();
+        let m = load_manifest(&dir).unwrap();
+        assert!(m.has_broad_hosts());
+        assert!(m.broad_host_patterns().iter().any(|p| p == "<all_urls>"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_oversized_manifest_read() {
+        let dir = temp_dir("huge-man");
+        let mut bytes = br#"{"manifest_version":3,"name":"H","version":"1","pad":""#.to_vec();
+        bytes.extend(std::iter::repeat_n(b'a', MAX_MANIFEST_BYTES + 8));
+        bytes.extend_from_slice(br#""}"#);
+        fs::write(dir.join("manifest.json"), bytes).unwrap();
+        assert!(load_manifest(&dir).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

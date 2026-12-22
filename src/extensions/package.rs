@@ -370,6 +370,10 @@ pub fn extract_zip_hardened(zip_bytes: &[u8], dest: &Path) -> Result<(), String>
             return Err("archive contains more than 2000 files".into());
         }
         reject_special_file(&file)?;
+        let raw_name = file.name().map_err(|e| e.to_string())?;
+        if raw_name.contains('\\') {
+            return Err("archive path contains backslash".into());
+        }
         let enclosed = file
             .enclosed_name()
             .ok_or_else(|| "archive entry has an unsafe path".to_string())?;
@@ -378,6 +382,7 @@ pub fn extract_zip_hardened(zip_bytes: &[u8], dest: &Path) -> Result<(), String>
         let out_path = dest.join(&enclosed);
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            set_unix_mode(parent, 0o700);
         }
         let declared = file.size();
         if declared > MAX_FILE_BYTES {
@@ -404,8 +409,19 @@ pub fn extract_zip_hardened(zip_bytes: &[u8], dest: &Path) -> Result<(), String>
             }
             out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         }
+        set_unix_mode(&out_path, 0o600);
     }
+    set_unix_mode(dest, 0o700);
     Ok(())
+}
+
+fn set_unix_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    let _ = (path, mode);
 }
 
 fn reject_special_file<R: Read + ?Sized>(file: &zip::read::ZipFile<'_, R>) -> Result<(), String> {
@@ -512,6 +528,7 @@ fn copy_unpacked_walk(
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             fs::copy(&path, &dest).map_err(|e| e.to_string())?;
+            set_unix_mode(&dest, 0o600);
         } else {
             return Err("unpacked folder contains a special file".into());
         }
@@ -726,6 +743,36 @@ mod tests {
         assert_ne!(id_from_bytes(b"abc"), id_from_bytes(b"abd"));
         assert!(id_from_bytes(b"abc").chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(id_from_bytes(b"abc").len(), 32);
+    }
+
+    #[test]
+    fn rejects_backslash_zip_names() {
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("foo\\bar.txt", opts).unwrap();
+            zip.write_all(b"nope").unwrap();
+            zip.finish().unwrap();
+        }
+        let dest = std::env::temp_dir().join(format!("oxide-zip-bslash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(extract_zip_hardened(&buf, &dest).is_err());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dest = std::env::temp_dir().join(format!("oxide-zip-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_zip_hardened(&sample_zip(), &dest).unwrap();
+        let mode = fs::metadata(dest.join("manifest.json")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let _ = fs::remove_dir_all(&dest);
     }
 
     #[test]

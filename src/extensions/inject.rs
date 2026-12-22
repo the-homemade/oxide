@@ -73,7 +73,13 @@ fn build_guarded_script(
     cs: &ContentScriptDecl,
     document_start: bool,
 ) -> Result<String, String> {
-    let inner = build_content_script(rec, cs, document_start)?;
+    let mut inner = String::new();
+    if document_start {
+        if let Ok(css) = build_css_injection(rec, cs) {
+            inner.push_str(&css);
+        }
+    }
+    inner.push_str(&build_content_script(rec, cs, document_start)?);
     let matches = serde_json::to_string(&cs.matches).unwrap_or_else(|_| "[]".into());
     let exclude = serde_json::to_string(&cs.exclude_matches).unwrap_or_else(|_| "[]".into());
     let include_globs = serde_json::to_string(&cs.include_globs).unwrap_or_else(|_| "[]".into());
@@ -84,6 +90,10 @@ fn build_guarded_script(
   try {{
     var href = String(window.location.href || "");
     if (!/^https?:/i.test(href)) return;
+    try {{
+      var host = String((new URL(href)).hostname || "").toLowerCase();
+      if (host === "oxide.localhost" || host === "oxide-ext" || host.indexOf("oxide-ext.") === 0) return;
+    }} catch (e) {{ return; }}
     if (!{all_frames} && window !== window.top) return;
     if (!matchUrl(href, {matches}, {exclude}, {include_globs}, {exclude_globs})) return;
     {inner}
@@ -127,6 +137,8 @@ fn build_guarded_script(
     try {{
       var u = new URL(href);
       if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+      var hostName = String(u.hostname || "").toLowerCase();
+      if (hostName === "oxide.localhost" || hostName === "oxide-ext" || hostName.indexOf("oxide-ext.") === 0) return false;
       if (p.all) return true;
       if (p.scheme !== "*" && u.protocol !== p.scheme + ":") return false;
       if (!hostOk(p.host, u.hostname)) return false;
@@ -180,6 +192,7 @@ fn build_content_script(
 ) -> Result<String, String> {
     let mut body = String::new();
     body.push_str(&content_api_shim(rec));
+    body.push_str("const browser = api;\nconst chrome = api;\n");
     for rel in &cs.js {
         let bytes = read_inside(&rec.install_path, rel)?;
         body.push_str(&String::from_utf8_lossy(&bytes));
@@ -198,20 +211,26 @@ else{{window.addEventListener('load',function(){{setTimeout(run,0);}});}}}})();"
     }
 }
 
-/// Scoped read-only `browser` / `chrome` for content scripts. No IPC.
+/// Builds the content-script API object. Callers must lexically bind `browser`/`chrome`.
+/// This never assigns `window.browser` or `window.chrome`.
 pub fn content_api_shim(rec: &ExtensionRecord) -> String {
+    let empty = serde_json::Map::new();
+    let (local, sync) = if rec.manifest.has_permission("storage") {
+        (&rec.storage_local, &rec.storage_sync)
+    } else {
+        (&empty, &empty)
+    };
     let payload = json!({
         "id": rec.id,
         "manifest": rec.manifest.raw,
         "messages": rec.messages,
-        "local": rec.storage_local,
-        "sync": rec.storage_sync,
+        "local": local,
+        "sync": sync,
         "uiLanguage": rec.ui_language,
     });
     let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
     format!(
-        r#"(function(){{
-  var P = {json};
+        r#"var P = {json};
   function clone(v) {{ try {{ return JSON.parse(JSON.stringify(v)); }} catch (e) {{ return v; }} }}
   function pick(store, keys) {{
     store = store || {{}};
@@ -261,21 +280,6 @@ pub fn content_api_shim(rec: &ExtensionRecord) -> String {
   }};
   var storage = {{ local: storageArea(P.local), sync: storageArea(P.sync) }};
   var api = {{ runtime: runtime, i18n: i18n, storage: storage }};
-  try {{
-    if (!window.browser) window.browser = api;
-  }} catch (e) {{}}
-  try {{
-    if (window.chrome && typeof window.chrome === "object") {{
-      window.chrome.runtime = Object.assign(window.chrome.runtime || {{}}, runtime);
-      window.chrome.i18n = Object.assign(window.chrome.i18n || {{}}, i18n);
-      window.chrome.storage = window.chrome.storage || {{}};
-      window.chrome.storage.local = storage.local;
-      window.chrome.storage.sync = storage.sync;
-    }} else {{
-      window.chrome = api;
-    }}
-  }} catch (e) {{}}
-}})();
 "#
     )
 }
@@ -377,11 +381,13 @@ pub fn popup_api_shim(rec: &ExtensionRecord) -> String {
   var action = {{
     setBadgeText: function(details, cb) {{
       details = details || {{}};
-      return withCb(send("ActionSetBadge", {{ text: String(details.text || ""), color: details.color || null }}), cb);
+      var payload = {{ color: details.color == null ? null : details.color }};
+      if (Object.prototype.hasOwnProperty.call(details, "text")) payload.text = details.text == null ? "" : String(details.text);
+      return withCb(send("ActionSetBadge", payload), cb);
     }},
     setBadgeBackgroundColor: function(details, cb) {{
       details = details || {{}};
-      return withCb(send("ActionSetBadge", {{ text: "", color: details.color || null }}), cb);
+      return withCb(send("ActionSetBadge", {{ color: details.color == null ? null : details.color }}), cb);
     }}
   }};
   var api = {{ runtime: runtime, i18n: i18n, storage: storage, tabs: tabs, action: action, browserAction: action }};
@@ -455,10 +461,65 @@ mod tests {
         let inj = page_load_injections(std::slice::from_ref(&rec), "https://example.com/x", false);
         assert!(inj.scripts.iter().any(|s| s.contains("data-oxide-ext")));
         assert!(inj.scripts.iter().any(|s| s.contains("use strict")));
-        assert!(inj.scripts.iter().any(|s| s.contains("window.chrome")));
+        assert!(inj.scripts.iter().any(|s| s.contains("const chrome = api")));
+        assert!(inj.scripts.iter().any(|s| s.contains("const browser = api")));
+        assert!(!inj.scripts.iter().any(|s| s.contains("window.browser = api")));
+        assert!(!inj.scripts.iter().any(|s| s.contains("window.chrome = api")));
         assert!(!inj.scripts.iter().any(|s| s.contains("</style><script>")));
-        let blocked = page_load_injections(&[rec], "oxide://settings", false);
+        let blocked = page_load_injections(std::slice::from_ref(&rec), "oxide://settings", false);
         assert!(blocked.scripts.is_empty());
+        let mapped = page_load_injections(std::slice::from_ref(&rec), "http://oxide.localhost/ui/index.html", false);
+        assert!(mapped.scripts.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_shim_is_lexical_and_omits_storage_without_permission() {
+        let dir = std::env::temp_dir().join(format!("oxide-inj-shim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"I","version":"1","content_scripts":[{"matches":["https://example.com/*"],"js":["cs.js"],"css":["cs.css"],"run_at":"document_start"}]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("cs.js"), "chrome.runtime.id;").unwrap();
+        fs::write(dir.join("cs.css"), "body{color:blue}").unwrap();
+        let manifest = parse_manifest_str(
+            &fs::read_to_string(dir.join("manifest.json")).unwrap(),
+            &dir,
+        )
+        .unwrap();
+        let mut rec = ExtensionRecord {
+            id: "abc123".into(),
+            source: crate::extensions::ExtensionSource::Unpacked,
+            enabled: true,
+            pinned: false,
+            allow_private: false,
+            install_path: dir.clone(),
+            manifest,
+            messages: serde_json::Map::new(),
+            storage_local: {
+                let mut m = serde_json::Map::new();
+                m.insert("secret".into(), serde_json::json!("nope"));
+                m
+            },
+            storage_sync: serde_json::Map::new(),
+            ui_language: "en".into(),
+            badge_text: String::new(),
+            badge_color: None,
+            icon_data_url: None,
+        };
+        let shim = content_api_shim(&rec);
+        assert!(!shim.contains("window.browser"));
+        assert!(!shim.contains("window.chrome"));
+        assert!(!shim.contains("secret"));
+        rec.manifest.permissions.push("storage".into());
+        let shim = content_api_shim(&rec);
+        assert!(shim.contains("secret"));
+        let start = document_start_scripts(std::slice::from_ref(&rec), false);
+        assert!(start.iter().any(|s| s.contains("data-oxide-ext")));
+        assert!(start.iter().any(|s| s.contains("const chrome = api")));
         let _ = fs::remove_dir_all(&dir);
     }
 }

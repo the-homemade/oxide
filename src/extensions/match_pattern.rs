@@ -35,7 +35,11 @@ pub fn is_injectable_url(url: &str) -> bool {
     let Ok(parsed) = Url::parse(url.trim()) else {
         return false;
     };
-    matches!(parsed.scheme(), "http" | "https")
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    !(host == "oxide.localhost" || host == "oxide-ext" || host.starts_with("oxide-ext."))
 }
 
 /// Parses a WebExtension match pattern. Returns `None` for invalid patterns
@@ -214,6 +218,10 @@ mod tests {
         assert!(!pattern_matches(&p, "data:text/html,hi"));
         assert!(!pattern_matches(&p, "blob:https://example.com/1"));
         assert!(!pattern_matches(&p, "file:///tmp/x"));
+        assert!(!is_injectable_url("http://oxide.localhost/ui/index.html"));
+        assert!(!is_injectable_url("https://oxide.localhost/x"));
+        assert!(!is_injectable_url("http://oxide-ext.0123456789abcdef0123456789abcdef/popup.html"));
+        assert!(is_injectable_url("https://example.com/"));
     }
 
     #[test]
