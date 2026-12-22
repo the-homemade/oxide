@@ -31,8 +31,21 @@
     });
   }
 
-  function panelById(id) {
-    return root.querySelector('[data-panel="' + id + '"]');
+  function findInRoot(id) {
+    if (!id) return null;
+    if (root.id === id) return root;
+    return root.querySelector("#" + (window.CSS && CSS.escape ? CSS.escape(id) : id));
+  }
+
+  function isPasswordInput(inp) {
+    return !!(inp && String(inp.type || "").toLowerCase() === "password");
+  }
+
+  function clearSecrets() {
+    root.querySelectorAll("input").forEach((inp) => {
+      if ("value" in inp) inp.value = "";
+    });
+    root.innerHTML = "";
   }
 
   function render(payload) {
@@ -40,7 +53,7 @@
     applyTheme(payload.theme);
     const keep = {};
     root.querySelectorAll("input").forEach((inp) => {
-      if (inp.id) keep[inp.id] = inp.value;
+      if (inp.id && !isPasswordInput(inp)) keep[inp.id] = inp.value;
     });
     root.innerHTML = "";
     (payload.panels || []).forEach((panel) => {
@@ -55,17 +68,22 @@
       if (panel.minWidth) el.style.minWidth = panel.minWidth + "px";
       root.appendChild(el);
     });
+    const authoritative = {};
     (payload.inputs || []).forEach((item) => {
-      const inp = item && item.id ? document.getElementById(item.id) : null;
-      if (inp && "value" in inp) inp.value = item.value || "";
+      const inp = item && item.id ? findInRoot(item.id) : null;
+      if (inp && "value" in inp) {
+        inp.value = item.value || "";
+        authoritative[item.id] = true;
+      }
     });
     Object.keys(keep).forEach((id) => {
-      const inp = document.getElementById(id);
-      if (inp && "value" in inp && keep[id] && !inp.value) inp.value = keep[id];
+      if (authoritative[id]) return;
+      const inp = findInRoot(id);
+      if (inp && "value" in inp && !isPasswordInput(inp) && keep[id] && !inp.value) inp.value = keep[id];
     });
     const focusId = payload.focus;
     if (focusId) {
-      const focusEl = document.getElementById(focusId);
+      const focusEl = findInRoot(focusId);
       if (focusEl && focusEl.focus) setTimeout(() => focusEl.focus(), 0);
     }
   }
@@ -88,6 +106,10 @@
   }
 
   root.addEventListener("click", (e) => {
+    if (!e.target.closest(".popover")) {
+      send({ cmd: "PopupDismiss" });
+      return;
+    }
     const msg = describeClick(e.target);
     if (!msg) return;
     if (e.target.closest("input")) return;
@@ -102,7 +124,18 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" || e.key === "Enter" || e.key === "ArrowRight" || e.key === "ArrowLeft") {
-      send({ cmd: "PopupKey", key: e.key });
+      const active = document.activeElement;
+      if (e.key === "Enter" && active && active.closest && active.closest("button")) {
+        const msg = describeClick(active);
+        if (msg) send(msg);
+        e.preventDefault();
+        return;
+      }
+      send({
+        cmd: "PopupKey",
+        key: e.key,
+        id: active && active.id ? active.id : ""
+      });
       if (e.key === "Escape" || e.key === "Enter") e.preventDefault();
     }
   });
@@ -134,7 +167,7 @@
     if (!ev || typeof ev !== "object") return;
     if (ev.event === "PopupRender") render(ev.payload || ev);
     else if (ev.event === "PopupTheme") applyTheme(ev.theme || ev);
-    else if (ev.event === "PopupClear") root.innerHTML = "";
+    else if (ev.event === "PopupClear") clearSecrets();
   };
 
   send({ cmd: "PopupReady" });

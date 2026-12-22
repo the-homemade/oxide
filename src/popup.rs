@@ -5,13 +5,16 @@
 //! borderless popup `tao` window with a trusted `oxide://` wry webview. The
 //! popup floats above the tab webview with no page shift.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
-use tao::dpi::{LogicalSize, PhysicalPosition};
+use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event_loop::EventLoopWindowTarget;
 use tao::window::{Window, WindowBuilder, WindowId};
 use wry::{WebContext, WebView, WebViewBuilder};
 
 use crate::brand::SCHEME;
+use crate::ipc::SecretString;
 use crate::webview::{self, AssetRoots, EventSink, HostEvent};
 
 /// Extra CSS pixels around menus so box-shadows are not clipped.
@@ -108,9 +111,24 @@ pub struct PopupPlacement {
     pub monitor_h: u32,
 }
 
+/// Popup placement after converting to screen pixels and clamping to the monitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlacedPopup {
+    pub screen: ScreenRect,
+    /// CSS pixels to add to panel offsets after the window was clamped inward.
+    pub dx: f64,
+    pub dy: f64,
+}
+
 /// Places a CSS popup rect on screen, converting with the parent scale factor and
 /// clamping so the popup stays inside the monitor.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn popup_screen_rect(place: PopupPlacement) -> ScreenRect {
+    place_popup(place).screen
+}
+
+/// Same as [`popup_screen_rect`], plus the CSS clamp delta used to keep menus anchored.
+pub fn place_popup(place: PopupPlacement) -> PlacedPopup {
     let PopupPlacement {
         inner_x,
         inner_y,
@@ -126,7 +144,9 @@ pub fn popup_screen_rect(place: PopupPlacement) -> ScreenRect {
     let css_h = finite_or(css.height, MIN_POPUP_SIZE).clamp(MIN_POPUP_SIZE, MAX_POPUP_SIZE);
     let css_x = finite_or(css.x, 0.0);
     let css_y = finite_or(css.y, 0.0);
-    let (mut x, mut y) = css_to_screen(inner_x, inner_y, scale, css_x, css_y);
+    let (unclamped_x, unclamped_y) = css_to_screen(inner_x, inner_y, scale, css_x, css_y);
+    let mut x = unclamped_x;
+    let mut y = unclamped_y;
     let mut width = ((css_w * scale).round() as u32).max(1);
     let mut height = ((css_h * scale).round() as u32).max(1);
 
@@ -152,7 +172,11 @@ pub fn popup_screen_rect(place: PopupPlacement) -> ScreenRect {
     if y > max_y {
         y = max_y;
     }
-    ScreenRect { x, y, width, height }
+    PlacedPopup {
+        screen: ScreenRect { x, y, width, height },
+        dx: (unclamped_x - x) as f64 / scale,
+        dy: (unclamped_y - y) as f64 / scale,
+    }
 }
 
 /// Builds the union popup bounds for a context menu and optional flyout submenu.
@@ -187,6 +211,18 @@ pub struct PopupHost {
     pub ready: bool,
     pub pending_script: Option<String>,
     pub visible: bool,
+    /// Private popup profile directory; dropped last so WebKit can close first.
+    #[allow(dead_code)]
+    cleanup_dir: Option<PrivatePopupDir>,
+}
+
+/// Removes a private popup webview directory after the web context is dropped.
+struct PrivatePopupDir(PathBuf);
+
+impl Drop for PrivatePopupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl PopupHost {
@@ -199,6 +235,7 @@ impl PopupHost {
         sink: std::sync::Arc<EventSink>,
         parent_id: WindowId,
         private: bool,
+        private_root: Option<PathBuf>,
         background: (u8, u8, u8, u8),
     ) -> Result<Self, String> {
         let mut builder = WindowBuilder::new()
@@ -235,14 +272,14 @@ impl PopupHost {
             .map_err(|e| format!("could not create popup window: {e}"))?;
         window.set_visible(false);
 
-        let data_dir = if private {
-            Some(std::env::temp_dir().join(format!(
-                "oxide-popup-private-{}-{:?}",
-                std::process::id(),
-                parent_id
-            )))
+        let (data_dir, cleanup_dir) = if private {
+            let root = private_root.unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("oxide-private-{}", std::process::id()))
+            });
+            let dir = root.join(format!("popup-{:?}", parent_id));
+            (Some(dir.clone()), Some(PrivatePopupDir(dir)))
         } else {
-            crate::config::data_dir().map(|d| d.join("popup-webview"))
+            (crate::config::data_dir().map(|d| d.join("popup-webview")), None)
         };
         if let Some(dir) = data_dir.as_ref() {
             let _ = std::fs::create_dir_all(dir);
@@ -283,6 +320,7 @@ impl PopupHost {
             ready: false,
             pending_script: None,
             visible: false,
+            cleanup_dir,
         })
     }
 
@@ -305,17 +343,15 @@ impl PopupHost {
     }
 
     /// Shows the popup at an already computed physical screen rectangle.
-    pub fn show_screen(&mut self, screen: ScreenRect, scale: f64, script: String) {
-        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-        let logical_w = (screen.width as f64 / scale.max(0.1)).max(MIN_POPUP_SIZE);
-        let logical_h = (screen.height as f64 / scale.max(0.1)).max(MIN_POPUP_SIZE);
-        self.window
-            .set_inner_size(LogicalSize::new(logical_w, logical_h));
+    pub fn show_screen(&mut self, screen: ScreenRect, _scale: f64, script: String) {
+        // Move first so a later size change uses the destination monitor's DPI.
         self.window
             .set_outer_position(PhysicalPosition::new(screen.x, screen.y));
+        self.window
+            .set_inner_size(PhysicalSize::new(screen.width, screen.height));
         let _ = self.view.set_bounds(wry::Rect {
-            position: tao::dpi::LogicalPosition::new(0.0, 0.0).into(),
-            size: LogicalSize::new(logical_w, logical_h).into(),
+            position: PhysicalPosition::new(0, 0).into(),
+            size: PhysicalSize::new(screen.width, screen.height).into(),
         });
         let _ = self.view.set_visible(true);
         #[cfg(not(target_os = "windows"))]
@@ -406,10 +442,12 @@ pub enum PopupIpcCommand {
     },
     PopupInput {
         id: String,
-        value: String,
+        value: SecretString,
     },
     PopupKey {
         key: String,
+        #[serde(default)]
+        id: String,
     },
 }
 
@@ -538,5 +576,45 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert!(parse_popup_ipc(r#"{"cmd":"Navigate","input":"x"}"#).is_none());
+        match parse_popup_ipc(r#"{"cmd":"PopupInput","id":"pw-pop-pass","value":"s3cret"}"#) {
+            Some(PopupIpcCommand::PopupInput { id, value }) => {
+                assert_eq!(id, "pw-pop-pass");
+                assert_eq!(value.as_str(), "s3cret");
+                assert_eq!(format!("{value:?}"), "[redacted]");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn edge_clamp_reports_css_offset_to_keep_menus_anchored() {
+        let placed = place_popup(PopupPlacement {
+            inner_x: 100,
+            inner_y: 80,
+            scale: 1.0,
+            css: CssRect::new(1200.0, 700.0, 280.0, 240.0),
+            monitor_x: 0,
+            monitor_y: 0,
+            monitor_w: 1280,
+            monitor_h: 800,
+        });
+        assert_eq!(placed.screen.x, 1000);
+        assert_eq!(placed.screen.y, 560);
+        assert_eq!(placed.dx, 300.0);
+        assert_eq!(placed.dy, 220.0);
+
+        let scaled = place_popup(PopupPlacement {
+            inner_x: 0,
+            inner_y: 0,
+            scale: 2.0,
+            css: CssRect::new(900.0, 10.0, 200.0, 100.0),
+            monitor_x: 0,
+            monitor_y: 0,
+            monitor_w: 1920,
+            monitor_h: 1080,
+        });
+        assert_eq!(scaled.screen.x, 1520);
+        assert_eq!(scaled.dx, 140.0);
+        assert_eq!(scaled.dy, 0.0);
     }
 }

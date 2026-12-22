@@ -514,14 +514,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
                     match event {
                         WindowEvent::CloseRequested => app.dismiss_chrome_overlays(parent),
                         WindowEvent::Focused(false) => {
-                            let parent_focused = app
-                                .windows
-                                .get(&parent)
-                                .map(|w| w.host.window.is_focused())
-                                .unwrap_or(false);
-                            if !parent_focused {
-                                app.dismiss_chrome_overlays(parent);
-                            }
+                            app.dismiss_popup_if_unfocused(parent);
                         }
                         WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                             // Popup move/resize is driven by the parent; ignore self events.
@@ -548,15 +541,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
                             app.dismiss_toolbar_popup(window_id);
                         }
                         WindowEvent::Focused(false) => {
-                            let popup_focused = app
-                                .windows
-                                .get(&window_id)
-                                .and_then(|w| w.popup.as_ref())
-                                .map(|p| p.visible && p.window.is_focused())
-                                .unwrap_or(false);
-                            if !popup_focused {
-                                app.dismiss_toolbar_popup(window_id);
-                            }
+                            app.dismiss_popup_if_unfocused(window_id);
                         }
                         WindowEvent::ModifiersChanged(m) => webview::set_modifiers(m),
                         // Shortcuts are not handled at the window level: on Linux the tao window
@@ -717,6 +702,11 @@ impl App {
             self.sink.clone(),
             id,
             private,
+            if private {
+                Some(self.private_data_dir.clone())
+            } else {
+                None
+            },
             background,
         ) {
             Ok(popup) => win.popup = Some(popup),
@@ -2249,6 +2239,7 @@ impl App {
                         w.overlay_opened_at = None;
                         if let Some(popup) = w.popup.as_mut() {
                             popup.hide();
+                            popup.eval(&popup::popup_event_script(&json!({"event":"PopupClear"})));
                         }
                     }
                     let cfg = w.config(&self.shared.config).clone();
@@ -2265,6 +2256,7 @@ impl App {
                 if let Some(w) = self.windows.get_mut(&wid) {
                     if let Some(popup) = w.popup.as_mut() {
                         popup.hide();
+                        popup.eval(&popup::popup_event_script(&json!({"event":"PopupClear"})));
                     }
                 }
             }
@@ -2885,6 +2877,7 @@ impl App {
                     w.overlay_opened_at = Some(Instant::now());
                     if let Some(popup) = w.popup.as_mut() {
                         popup.hide();
+                        popup.eval(&popup::popup_event_script(&json!({"event":"PopupClear"})));
                     }
                     let cfg = w.config(&self.shared.config).clone();
                     w.relayout(&cfg);
@@ -3464,6 +3457,34 @@ impl App {
         }
     }
 
+    fn popup_focus_grace_active(&self, wid: WindowId) -> bool {
+        self.windows
+            .get(&wid)
+            .and_then(|w| w.overlay_opened_at)
+            .map(|t| t.elapsed() < std::time::Duration::from_millis(250))
+            .unwrap_or(false)
+    }
+
+    fn dismiss_popup_if_unfocused(&mut self, wid: WindowId) {
+        if self.popup_focus_grace_active(wid) {
+            return;
+        }
+        let still_focused = self
+            .windows
+            .get(&wid)
+            .map(|w| {
+                w.host.window.is_focused()
+                    || w.popup
+                        .as_ref()
+                        .map(|p| p.visible && p.window.is_focused())
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !still_focused {
+            self.dismiss_toolbar_popup(wid);
+        }
+    }
+
     fn show_chrome_popup(
         &mut self,
         wid: WindowId,
@@ -3473,11 +3494,7 @@ impl App {
         height: f64,
         payload: &str,
     ) {
-        let parsed: Value = serde_json::from_str(payload).unwrap_or(json!({}));
-        let script = popup::popup_event_script(&json!({
-            "event": "PopupRender",
-            "payload": parsed,
-        }));
+        let mut parsed: Value = serde_json::from_str(payload).unwrap_or(json!({}));
         if let Some(w) = self.windows.get_mut(&wid) {
             w.overlay = true;
             w.overlay_full = false;
@@ -3502,7 +3519,7 @@ impl App {
             } else {
                 (0, 0, 1920, 1080)
             };
-            let screen = popup::popup_screen_rect(popup::PopupPlacement {
+            let placed = popup::place_popup(popup::PopupPlacement {
                 inner_x: inner.x,
                 inner_y: inner.y,
                 scale,
@@ -3512,8 +3529,24 @@ impl App {
                 monitor_w: mon_w,
                 monitor_h: mon_h,
             });
+            if placed.dx != 0.0 || placed.dy != 0.0 {
+                if let Some(panels) = parsed.get_mut("panels").and_then(|v| v.as_array_mut()) {
+                    for panel in panels {
+                        if let Some(left) = panel.get("left").and_then(|v| v.as_f64()) {
+                            panel["left"] = json!(left + placed.dx);
+                        }
+                        if let Some(top) = panel.get("top").and_then(|v| v.as_f64()) {
+                            panel["top"] = json!(top + placed.dy);
+                        }
+                    }
+                }
+            }
+            let script = popup::popup_event_script(&json!({
+                "event": "PopupRender",
+                "payload": parsed,
+            }));
             if let Some(popup) = w.popup.as_mut() {
-                popup.show_screen(screen, scale, script);
+                popup.show_screen(placed.screen, scale, script);
             }
             let cfg = w.config(&self.shared.config).clone();
             w.relayout(&cfg);

@@ -1420,12 +1420,26 @@
     if (window.CSS && CSS.escape) return CSS.escape(String(value));
     return String(value).replace(/["\\]/g, "\\$&");
   }
+  function popoverRoots() {
+    return ["#shield-pop", "#menu-pop", "#password-pop", "#ctx-menu", "#ctx-submenu"].map((s) => $(s)).filter(Boolean);
+  }
+  function findInPopovers(id) {
+    if (!id) return null;
+    const roots = popoverRoots();
+    for (let i = 0; i < roots.length; i++) {
+      const root = roots[i];
+      if (root.id === id) return root;
+      const el = root.querySelector("#" + cssEscape(id));
+      if (el) return el;
+    }
+    return null;
+  }
   function findPopupTarget(p) {
     if (p.id) {
-      const byId = document.getElementById(p.id);
+      const byId = findInPopovers(p.id);
       if (byId) return byId;
     }
-    const roots = ["#ctx-menu", "#ctx-submenu", "#menu-pop", "#shield-pop", "#password-pop"].map((s) => $(s)).filter(Boolean);
+    const roots = popoverRoots();
     for (let i = 0; i < roots.length; i++) {
       const root = roots[i];
       if (p.data_fill) {
@@ -1455,17 +1469,31 @@
   }
   let lastPopupUiKey = "";
   let lastPopupUiAt = 0;
+  let lastPopupDismissedAt = 0;
+  function popupUiCacheKey(p) {
+    if (!p || typeof p !== "object") return "";
+    if ((p.cmd || p.kind) === "PopupInput") {
+      return "PopupInput:" + String(p.id || "") + ":" + String((p.value || "").length);
+    }
+    return JSON.stringify(p);
+  }
+  function clearPasswordPopoverSecrets() {
+    ["pw-pop-unlock", "pw-pop-user", "pw-pop-pass"].forEach((id) => {
+      const el = findInPopovers(id);
+      if (el && "value" in el) el.value = "";
+    });
+  }
   function handlePopupUi(p) {
     if (!p || typeof p !== "object") return;
     // Rust delivers each chrome event twice (`__OXIDE_EVENT__` and the `oxide` CustomEvent).
-    const stamp = JSON.stringify(p);
+    const stamp = popupUiCacheKey(p);
     const now = Date.now();
     if (stamp === lastPopupUiKey && now - lastPopupUiAt < 80) return;
     lastPopupUiKey = stamp;
     lastPopupUiAt = now;
     const cmd = p.cmd || p.kind;
     if (cmd === "PopupInput") {
-      const inp = p.id ? document.getElementById(p.id) : null;
+      const inp = p.id ? findInPopovers(p.id) : null;
       if (inp && "value" in inp) inp.value = p.value || "";
       return;
     }
@@ -1483,9 +1511,25 @@
     }
     if (cmd === "PopupKey") {
       if (p.key === "Escape") { closePopovers(); return; }
+      if (p.key === "ArrowLeft") {
+        hideCtxSubmenu();
+        syncOverlay();
+        return;
+      }
       if (p.key === "Enter") {
-        const unlock = $("#pw-pop-unlock-go");
-        if (unlock && $("#password-pop") && !$("#password-pop").hidden) unlock.click();
+        const passwordOpen = $("#password-pop") && !$("#password-pop").hidden;
+        if (passwordOpen && (p.id === "pw-pop-unlock" || p.id === "pw-pop-unlock-go")) {
+          const unlock = findInPopovers("pw-pop-unlock-go");
+          if (unlock) unlock.click();
+          return;
+        }
+        if (passwordOpen && (p.id === "pw-pop-save" || p.id === "pw-pop-user" || p.id === "pw-pop-pass")) {
+          const save = findInPopovers("pw-pop-save");
+          if (save) save.click();
+          return;
+        }
+        const focused = p.id ? findInPopovers(p.id) : null;
+        if (focused && !focused.disabled && typeof focused.click === "function") focused.click();
       }
       if (p.key === "ArrowRight") {
         const parent = $("#ctx-menu [data-ctx='tab-delete-multiple']");
@@ -2307,11 +2351,13 @@
   }
   function closePopovers() {
     hideCtxSubmenu();
+    clearPasswordPopoverSecrets();
     ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
     $("#shield-btn").classList.remove("open");
     $("#menu-btn").classList.remove("open");
     const pwBtn = $("#password-btn"); if (pwBtn) pwBtn.classList.remove("open");
     openPop = null;
+    lastPopupUiKey = "";
     syncOverlay();
   }
   function placePopover(pop, anchor, align) {
@@ -2327,6 +2373,7 @@
   }
   function togglePopover(pop, anchor, align) {
     const wasOpen = !pop.hidden;
+    if (!wasOpen && Date.now() - lastPopupDismissedAt < 250) return;
     closePopovers();
     if (wasOpen) return;
     placePopover(pop, anchor, align);
@@ -3652,6 +3699,9 @@
   }
   function closeChromeOverlays(notify) {
     hideCtxSubmenu();
+    clearPasswordPopoverSecrets();
+    lastPopupDismissedAt = Date.now();
+    lastPopupUiKey = "";
     ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
     const shieldBtn = $("#shield-btn"); if (shieldBtn) shieldBtn.classList.remove("open");
     const menuBtn = $("#menu-btn"); if (menuBtn) menuBtn.classList.remove("open");
