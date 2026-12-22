@@ -58,6 +58,11 @@ pub enum UserEvent {
         tab: TabId,
         article: ReaderArticle,
     },
+    /// Re-check popup focus after the overlay-open grace window.
+    PopupFocusRecheck {
+        window: WindowId,
+        opened_at: Instant,
+    },
 }
 
 /// Shared state used by every window.
@@ -471,6 +476,9 @@ pub fn run(start_private: bool) -> Result<(), String> {
                 }
             }
             Event::UserEvent(UserEvent::Host(h)) => app.on_host_event(target, h),
+            Event::UserEvent(UserEvent::PopupFocusRecheck { window, opened_at }) => {
+                app.on_popup_focus_recheck(window, opened_at);
+            }
             Event::UserEvent(UserEvent::ReaderImagesReady { window, tab, article }) => {
                 app.apply_reader_article(window, tab, article);
             }
@@ -3465,12 +3473,8 @@ impl App {
             .unwrap_or(false)
     }
 
-    fn dismiss_popup_if_unfocused(&mut self, wid: WindowId) {
-        if self.popup_focus_grace_active(wid) {
-            return;
-        }
-        let still_focused = self
-            .windows
+    fn popup_still_focused(&self, wid: WindowId) -> bool {
+        self.windows
             .get(&wid)
             .map(|w| {
                 w.host.window.is_focused()
@@ -3479,8 +3483,46 @@ impl App {
                         .map(|p| p.visible && p.window.is_focused())
                         .unwrap_or(false)
             })
+            .unwrap_or(false)
+    }
+
+    fn dismiss_popup_if_unfocused(&mut self, wid: WindowId) {
+        if self.popup_focus_grace_active(wid) {
+            self.schedule_popup_focus_recheck(wid);
+            return;
+        }
+        if !self.popup_still_focused(wid) {
+            self.dismiss_toolbar_popup(wid);
+        }
+    }
+
+    fn schedule_popup_focus_recheck(&self, wid: WindowId) {
+        let Some(opened_at) = self.windows.get(&wid).and_then(|w| w.overlay_opened_at) else {
+            return;
+        };
+        let elapsed = opened_at.elapsed();
+        let grace = std::time::Duration::from_millis(250);
+        let delay = grace.saturating_sub(elapsed) + std::time::Duration::from_millis(20);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let _ = proxy.send_event(UserEvent::PopupFocusRecheck {
+                window: wid,
+                opened_at,
+            });
+        });
+    }
+
+    fn on_popup_focus_recheck(&mut self, wid: WindowId, opened_at: Instant) {
+        let same_generation = self
+            .windows
+            .get(&wid)
+            .map(|w| w.overlay && !w.overlay_full && w.overlay_opened_at == Some(opened_at))
             .unwrap_or(false);
-        if !still_focused {
+        if !same_generation {
+            return;
+        }
+        if !self.popup_still_focused(wid) {
             self.dismiss_toolbar_popup(wid);
         }
     }

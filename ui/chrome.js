@@ -1469,12 +1469,9 @@
   }
   let lastPopupUiKey = "";
   let lastPopupUiAt = 0;
-  let lastPopupDismissedAt = 0;
+  const toggleWasOpen = { shield: false, menu: false, password: false };
   function popupUiCacheKey(p) {
     if (!p || typeof p !== "object") return "";
-    if ((p.cmd || p.kind) === "PopupInput") {
-      return "PopupInput:" + String(p.id || "") + ":" + String((p.value || "").length);
-    }
     return JSON.stringify(p);
   }
   function clearPasswordPopoverSecrets() {
@@ -1485,18 +1482,19 @@
   }
   function handlePopupUi(p) {
     if (!p || typeof p !== "object") return;
+    const cmd = p.cmd || p.kind;
+    if (cmd === "PopupInput") {
+      const inp = p.id ? findInPopovers(p.id) : null;
+      const next = p.value || "";
+      if (inp && "value" in inp && inp.value !== next) inp.value = next;
+      return;
+    }
     // Rust delivers each chrome event twice (`__OXIDE_EVENT__` and the `oxide` CustomEvent).
     const stamp = popupUiCacheKey(p);
     const now = Date.now();
     if (stamp === lastPopupUiKey && now - lastPopupUiAt < 80) return;
     lastPopupUiKey = stamp;
     lastPopupUiAt = now;
-    const cmd = p.cmd || p.kind;
-    if (cmd === "PopupInput") {
-      const inp = p.id ? findInPopovers(p.id) : null;
-      if (inp && "value" in inp) inp.value = p.value || "";
-      return;
-    }
     if (cmd === "PopupHover") {
       const parent = $("#ctx-menu [data-ctx='tab-delete-multiple']");
       if (p.target === "delete-multiple" && parent) {
@@ -1849,13 +1847,7 @@
         if (e.target.id === "pw-unlock-pass") { e.preventDefault(); const b = $("#pw-unlock-go"); if (b) b.click(); }
       });
     }
-    const pwBtn = $("#password-btn");
-    if (pwBtn) pwBtn.addEventListener("click", (e) => {
-      e.preventDefault(); e.stopPropagation();
-      sendIpc("vault.lookup", {});
-      renderPasswordPopover();
-      togglePopover($("#password-pop"), pwBtn);
-    });
+    bindToolbarToggle($("#password-btn"), $("#password-pop"), "password");
     const pop = $("#password-pop");
     if (pop) pop.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && e.target.id === "pw-pop-unlock") { e.preventDefault(); const b = $("#pw-pop-unlock-go"); if (b) b.click(); }
@@ -2373,13 +2365,35 @@
   }
   function togglePopover(pop, anchor, align) {
     const wasOpen = !pop.hidden;
-    if (!wasOpen && Date.now() - lastPopupDismissedAt < 250) return;
     closePopovers();
     if (wasOpen) return;
     placePopover(pop, anchor, align);
     anchor.classList.add("open");
     openPop = pop;
     syncOverlay();
+  }
+  function bindToolbarToggle(btn, pop, key, align) {
+    if (!btn) return;
+    btn.addEventListener("pointerdown", () => {
+      toggleWasOpen[key] = !!(pop && !pop.hidden);
+    });
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (toggleWasOpen[key]) {
+        toggleWasOpen[key] = false;
+        closePopovers();
+        return;
+      }
+      if (key === "shield") {
+        sendIpc("adblock.get", {});
+        renderShield();
+      } else if (key === "password") {
+        sendIpc("vault.lookup", {});
+        renderPasswordPopover();
+      }
+      togglePopover(pop, btn, align);
+    });
   }
   function showContextMenu(x, y, html) {
     closePopovers();
@@ -2792,14 +2806,8 @@
     });
 
     $("#star-btn").addEventListener("click", toggleBookmark);
-    $("#shield-btn").addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      sendIpc("adblock.get", {});
-      renderShield();
-      togglePopover($("#shield-pop"), $("#shield-btn"));
-    });
-    $("#menu-btn").addEventListener("click", (e) => { e.stopPropagation(); togglePopover($("#menu-pop"), $("#menu-btn")); });
+    bindToolbarToggle($("#shield-btn"), $("#shield-pop"), "shield");
+    bindToolbarToggle($("#menu-btn"), $("#menu-pop"), "menu");
 
     $("#shield-master").addEventListener("click", () => {
       const on = !(state.adblock.enabled && state.settings.adblockEnabled);
@@ -3700,7 +3708,6 @@
   function closeChromeOverlays(notify) {
     hideCtxSubmenu();
     clearPasswordPopoverSecrets();
-    lastPopupDismissedAt = Date.now();
     lastPopupUiKey = "";
     ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
     const shieldBtn = $("#shield-btn"); if (shieldBtn) shieldBtn.classList.remove("open");
