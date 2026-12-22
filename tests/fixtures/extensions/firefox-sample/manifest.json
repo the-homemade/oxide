@@ -1,0 +1,23 @@
+{
+  "manifest_version": 2,
+  "name": "Oxide Firefox Sample",
+  "version": "1.0.0",
+  "description": "MV2 Firefox sample with content scripts and a browser_action popup.",
+  "browser_specific_settings": {
+    "gecko": { "id": "oxide-firefox-sample@example" }
+  },
+  "permissions": ["storage", "tabs", "https://example.com/*", "http://example.com/*"],
+  "browser_action": {
+    "default_popup": "popup.html",
+    "default_title": "Oxide Firefox Sample"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://example.com/*", "http://example.com/*"],
+      "exclude_matches": ["https://example.com/excluded"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}

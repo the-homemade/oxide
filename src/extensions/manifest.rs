@@ -1,0 +1,448 @@
+//! Unified MV2 / MV3 extension manifest parsing and permission allowlisting.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::i18n::{strip_bom, MessageCatalog};
+use super::match_pattern::parse_match_pattern;
+
+/// Largest `manifest.json` accepted.
+pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+
+const ALLOWED_PERMISSIONS: &[&str] = &["storage", "activeTab", "tabs", "scripting"];
+const DANGEROUS_PERMISSIONS: &[&str] = &[
+    "nativeMessaging",
+    "debugger",
+    "proxy",
+    "cookies",
+    "webRequestBlocking",
+    "webRequest",
+    "declarativeNetRequest",
+    "declarativeNetRequestFeedback",
+    "history",
+    "downloads",
+    "management",
+    "privacy",
+    "clipboardRead",
+    "clipboardWrite",
+    "geolocation",
+    "identity",
+];
+
+/// How the extension may run in private windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IncognitoMode {
+    Spanning,
+    Split,
+    #[default]
+    NotAllowed,
+}
+
+/// When a content script runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
+pub enum RunAt {
+    DocumentStart,
+    #[default]
+    DocumentEnd,
+    DocumentIdle,
+}
+
+/// One content script declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentScriptDecl {
+    pub matches: Vec<String>,
+    #[serde(default)]
+    pub exclude_matches: Vec<String>,
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+    #[serde(default)]
+    pub js: Vec<String>,
+    #[serde(default)]
+    pub css: Vec<String>,
+    #[serde(default)]
+    pub run_at: RunAt,
+    #[serde(default)]
+    pub all_frames: bool,
+}
+
+/// Normalized extension manifest used by the rest of the engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionManifest {
+    pub manifest_version: u8,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub default_locale: Option<String>,
+    pub gecko_id: Option<String>,
+    pub permissions: Vec<String>,
+    pub host_permissions: Vec<String>,
+    pub unsupported_permissions: Vec<String>,
+    pub content_scripts: Vec<ContentScriptDecl>,
+    pub icons: Vec<(u32, String)>,
+    pub action_popup: Option<String>,
+    pub action_default_icon: Option<String>,
+    pub action_default_title: Option<String>,
+    pub incognito: IncognitoMode,
+    pub raw: Value,
+}
+
+impl ExtensionManifest {
+    pub fn has_permission(&self, name: &str) -> bool {
+        self.permissions.iter().any(|p| p == name)
+    }
+
+    pub fn has_broad_hosts(&self) -> bool {
+        self.host_permissions
+            .iter()
+            .any(|p| super::match_pattern::is_broad_host_pattern(p))
+    }
+
+    pub fn icon_path(&self) -> Option<&str> {
+        if let Some((_, path)) = self.icons.iter().max_by_key(|(s, _)| *s) {
+            return Some(path.as_str());
+        }
+        self.action_default_icon.as_deref()
+    }
+}
+
+/// Reads and normalizes `manifest.json` from an extracted extension directory.
+pub fn load_manifest(ext_dir: &Path) -> Result<ExtensionManifest, String> {
+    let path = ext_dir.join("manifest.json");
+    let bytes = std::fs::read(&path).map_err(|e| format!("manifest.json: {e}"))?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err("manifest.json is larger than 256 KiB".into());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "manifest.json is not UTF-8".to_string())?;
+    parse_manifest_str(strip_bom(&text), ext_dir)
+}
+
+pub fn parse_manifest_str(text: &str, ext_dir: &Path) -> Result<ExtensionManifest, String> {
+    let raw: Value = serde_json::from_str(text).map_err(|e| format!("invalid manifest.json: {e}"))?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "manifest.json must be an object".to_string())?;
+
+    let manifest_version = obj
+        .get("manifest_version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "manifest_version is required".to_string())?;
+    if manifest_version != 2 && manifest_version != 3 {
+        return Err("manifest_version must be 2 or 3".into());
+    }
+    let manifest_version = manifest_version as u8;
+
+    let default_locale = obj
+        .get("default_locale")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let catalog = MessageCatalog::load(ext_dir, default_locale.as_deref());
+    let ui_lang = "en";
+
+    let name = required_string(obj, "name")?;
+    let name = catalog.substitute(&name, ui_lang);
+    let version = required_string(obj, "version")?;
+    let description = obj
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|s| catalog.substitute(s, ui_lang))
+        .unwrap_or_default();
+
+    let gecko_id = gecko_id_from(obj);
+
+    let mut api_perms = BTreeSet::new();
+    let mut host_perms = BTreeSet::new();
+    let mut unsupported = BTreeSet::new();
+
+    if let Some(list) = obj.get("permissions").and_then(|v| v.as_array()) {
+        for item in list {
+            let Some(p) = item.as_str() else { continue };
+            classify_permission(p, manifest_version, &mut api_perms, &mut host_perms, &mut unsupported);
+        }
+    }
+    if manifest_version == 3 {
+        if let Some(list) = obj.get("host_permissions").and_then(|v| v.as_array()) {
+            for item in list {
+                let Some(p) = item.as_str() else { continue };
+                if parse_match_pattern(p).is_some() || p == "<all_urls>" {
+                    host_perms.insert(p.to_string());
+                } else {
+                    unsupported.insert(p.to_string());
+                }
+            }
+        }
+        if let Some(list) = obj.get("optional_host_permissions").and_then(|v| v.as_array()) {
+            for item in list {
+                if let Some(p) = item.as_str() {
+                    unsupported.insert(format!("optional:{p}"));
+                }
+            }
+        }
+    }
+
+    let content_scripts = parse_content_scripts(obj.get("content_scripts"))?;
+    for cs in &content_scripts {
+        for m in &cs.matches {
+            if parse_match_pattern(m).is_none() {
+                return Err(format!("invalid content script match pattern: {m}"));
+            }
+        }
+    }
+
+    let icons = parse_icons(obj.get("icons"));
+    let (action_popup, action_default_icon, action_default_title) = parse_action(obj);
+
+    let incognito = match obj.get("incognito").and_then(|v| v.as_str()) {
+        Some("spanning") => IncognitoMode::Spanning,
+        Some("split") => IncognitoMode::Split,
+        Some("not_allowed") => IncognitoMode::NotAllowed,
+        _ => IncognitoMode::Spanning,
+    };
+
+    Ok(ExtensionManifest {
+        manifest_version,
+        name,
+        version,
+        description,
+        default_locale,
+        gecko_id,
+        permissions: api_perms.into_iter().collect(),
+        host_permissions: host_perms.into_iter().collect(),
+        unsupported_permissions: unsupported.into_iter().collect(),
+        content_scripts,
+        icons,
+        action_popup,
+        action_default_icon,
+        action_default_title,
+        incognito,
+        raw,
+    })
+}
+
+fn required_string(obj: &serde_json::Map<String, Value>, key: &str) -> Result<String, String> {
+    obj.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("{key} is required"))
+}
+
+fn gecko_id_from(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    obj.get("browser_specific_settings")
+        .and_then(|v| v.get("gecko"))
+        .and_then(|v| v.get("id"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            obj.get("applications")
+                .and_then(|v| v.get("gecko"))
+                .and_then(|v| v.get("id"))
+                .and_then(|v| v.as_str())
+        })
+        .map(|s| s.to_string())
+}
+
+fn classify_permission(
+    p: &str,
+    manifest_version: u8,
+    api: &mut BTreeSet<String>,
+    hosts: &mut BTreeSet<String>,
+    unsupported: &mut BTreeSet<String>,
+) {
+    if ALLOWED_PERMISSIONS.contains(&p) {
+        api.insert(p.to_string());
+        return;
+    }
+    if parse_match_pattern(p).is_some() || p == "<all_urls>" {
+        // MV2 stores host patterns in `permissions`.
+        if manifest_version == 2 || parse_match_pattern(p).is_some() {
+            hosts.insert(p.to_string());
+        }
+        return;
+    }
+    if DANGEROUS_PERMISSIONS.contains(&p) || !p.is_empty() {
+        unsupported.insert(p.to_string());
+        tracing::warn!(permission = p, "ignoring unsupported extension permission");
+    }
+}
+
+fn parse_content_scripts(value: Option<&Value>) -> Result<Vec<ContentScriptDecl>, String> {
+    let Some(arr) = value.and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let matches = string_list(item.get("matches"));
+        if matches.is_empty() {
+            return Err("content_scripts.matches is required".into());
+        }
+        let run_at = match item.get("run_at").and_then(|v| v.as_str()) {
+            Some("document_start") => RunAt::DocumentStart,
+            Some("document_idle") => RunAt::DocumentIdle,
+            _ => RunAt::DocumentEnd,
+        };
+        out.push(ContentScriptDecl {
+            matches,
+            exclude_matches: string_list(item.get("exclude_matches")),
+            include_globs: string_list(item.get("include_globs")),
+            exclude_globs: string_list(item.get("exclude_globs")),
+            js: string_list(item.get("js")),
+            css: string_list(item.get("css")),
+            run_at,
+            all_frames: item.get("all_frames").and_then(|v| v.as_bool()).unwrap_or(false),
+        });
+    }
+    Ok(out)
+}
+
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_icons(value: Option<&Value>) -> Vec<(u32, String)> {
+    let Some(obj) = value.and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut icons = Vec::new();
+    for (k, v) in obj {
+        if let (Ok(size), Some(path)) = (k.parse::<u32>(), v.as_str()) {
+            icons.push((size, path.to_string()));
+        }
+    }
+    icons.sort_by_key(|(s, _)| *s);
+    icons
+}
+
+fn parse_action(obj: &serde_json::Map<String, Value>) -> (Option<String>, Option<String>, Option<String>) {
+    let action = obj
+        .get("action")
+        .or_else(|| obj.get("browser_action"))
+        .or_else(|| obj.get("page_action"));
+    let Some(action) = action.and_then(|v| v.as_object()) else {
+        return (None, None, None);
+    };
+    let popup = action
+        .get("default_popup")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let title = action
+        .get("default_title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let icon = match action.get("default_icon") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Object(map)) => map
+            .iter()
+            .filter_map(|(k, v)| Some((k.parse::<u32>().ok()?, v.as_str()?.to_string())))
+            .max_by_key(|(s, _)| *s)
+            .map(|(_, p)| p),
+        _ => None,
+    };
+    (popup, icon, title)
+}
+
+/// True when a relative extension path stays inside the extension root.
+pub fn is_safe_extension_relpath(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return false;
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return false;
+    }
+    if rel.len() >= 2 && rel.as_bytes()[1] == b':' {
+        return false;
+    }
+    let path = Path::new(rel);
+    path.components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("oxide-man-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parses_mv3_and_splits_permissions() {
+        let dir = temp_dir("mv3");
+        let json = r#"{
+            "manifest_version": 3,
+            "name": "MV3",
+            "version": "1.0",
+            "permissions": ["storage", "nativeMessaging", "tabs"],
+            "host_permissions": ["https://example.com/*", "<all_urls>"],
+            "action": { "default_popup": "popup.html" },
+            "content_scripts": [{ "matches": ["https://example.com/*"], "js": ["cs.js"] }]
+        }"#;
+        fs::write(dir.join("manifest.json"), json).unwrap();
+        let m = load_manifest(&dir).unwrap();
+        assert_eq!(m.manifest_version, 3);
+        assert!(m.has_permission("storage"));
+        assert!(m.has_permission("tabs"));
+        assert!(m.unsupported_permissions.iter().any(|p| p == "nativeMessaging"));
+        assert!(m.host_permissions.iter().any(|p| p == "<all_urls>"));
+        assert_eq!(m.action_popup.as_deref(), Some("popup.html"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_mv2_host_patterns_from_permissions() {
+        let dir = temp_dir("mv2");
+        let json = r#"{
+            "manifest_version": 2,
+            "name": "MV2",
+            "version": "0.1",
+            "permissions": ["storage", "https://*.example.com/*", "debugger"],
+            "browser_action": { "default_popup": "popup.html" },
+            "browser_specific_settings": { "gecko": { "id": "mv2@example" } }
+        }"#;
+        fs::write(dir.join("manifest.json"), json).unwrap();
+        let m = load_manifest(&dir).unwrap();
+        assert_eq!(m.manifest_version, 2);
+        assert_eq!(m.gecko_id.as_deref(), Some("mv2@example"));
+        assert!(m.host_permissions.iter().any(|p| p.contains("example.com")));
+        assert!(m.unsupported_permissions.iter().any(|p| p == "debugger"));
+        assert_eq!(m.action_popup.as_deref(), Some("popup.html"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_utf8_bom() {
+        let dir = temp_dir("bom");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"{"manifest_version":3,"name":"Bom","version":"1"}"#);
+        fs::write(dir.join("manifest.json"), bytes).unwrap();
+        let m = load_manifest(&dir).unwrap();
+        assert_eq!(m.name, "Bom");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_unsafe_relpaths() {
+        assert!(is_safe_extension_relpath("popup.html"));
+        assert!(is_safe_extension_relpath("js/app.js"));
+        assert!(!is_safe_extension_relpath("../secret"));
+        assert!(!is_safe_extension_relpath("/etc/passwd"));
+        assert!(!is_safe_extension_relpath("foo\\bar"));
+    }
+}

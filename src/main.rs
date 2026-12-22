@@ -6,6 +6,8 @@ mod app;
 mod brand;
 mod config;
 mod downloads;
+mod ext_popup;
+mod extensions;
 mod ipc;
 mod layout;
 #[cfg_attr(not(test), allow(dead_code))]

@@ -17,6 +17,10 @@ use crate::adblock_engine::AdblockEngine;
 use crate::brand::BRAND_NAME;
 use crate::config::{self, Config, StartupBehavior};
 use crate::downloads::DownloadManager;
+use crate::ext_popup::{self, ExtIpcCommand, ExtensionPopup};
+use crate::extensions::{
+    inject, pick_extension_file, pick_unpacked_folder, ExtensionManager, InstallOutcome,
+};
 use crate::ipc::{self, ActiveTabState, BrandInfo, ChromeEvent, IpcCommand, ShortcutTile};
 use crate::layout::{self, LayoutInput};
 use crate::popup::{self, CssRect, PopupHost, PopupIpcCommand};
@@ -77,6 +81,7 @@ pub struct Shared {
     pub shortcuts_path: Option<PathBuf>,
     pub vault: Vault,
     pub themes: ThemeStore,
+    pub extensions: ExtensionManager,
 }
 
 struct BrowserWindow {
@@ -84,6 +89,8 @@ struct BrowserWindow {
     views: HashMap<TabId, WebView>,
     /// Floating menu popup; dropped before the parent window.
     popup: Option<PopupHost>,
+    /// Isolated extension action popup; dropped before the parent window.
+    ext_popup: Option<ExtensionPopup>,
     chrome: WebView,
     host: WindowHost,
     tabs: TabManager,
@@ -125,6 +132,10 @@ impl BrowserWindow {
             popup.hide();
         }
         self.popup.take();
+        if let Some(popup) = self.ext_popup.as_mut() {
+            popup.hide();
+        }
+        self.ext_popup.take();
         self.host.prepare_close();
         self.views.clear();
     }
@@ -258,6 +269,28 @@ pub struct App {
     filter_stop: Arc<AtomicBool>,
     filter_updates_started: bool,
     adblock_persist: bool,
+}
+
+fn normalize_area(area: &str) -> String {
+    if area == "sync" {
+        "sync".into()
+    } else {
+        "local".into()
+    }
+}
+
+fn ext_request_id(cmd: &ExtIpcCommand) -> Option<String> {
+    match cmd {
+        ExtIpcCommand::StorageGet { request_id, .. }
+        | ExtIpcCommand::StorageSet { request_id, .. }
+        | ExtIpcCommand::StorageRemove { request_id, .. }
+        | ExtIpcCommand::StorageClear { request_id, .. }
+        | ExtIpcCommand::StorageBytesInUse { request_id, .. }
+        | ExtIpcCommand::TabsQuery { request_id, .. }
+        | ExtIpcCommand::TabsCreate { request_id, .. } => Some(request_id.clone()),
+        ExtIpcCommand::ActionSetBadge { request_id, .. } => request_id.clone(),
+        ExtIpcCommand::PopupResize { .. } => None,
+    }
 }
 
 fn spawn_filter_updates(update_proxy: EventLoopProxy<UserEvent>, stop: Arc<AtomicBool>) {
@@ -437,6 +470,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
                     ThemeStore::load(dir)
                 }
             },
+            extensions: ExtensionManager::open(config::data_dir(), !start_private),
         },
         windows: HashMap::new(),
         normal_context,
@@ -518,7 +552,14 @@ pub fn run(start_private: bool) -> Result<(), String> {
                 app.send_downloads(window);
             }
             Event::WindowEvent { window_id, event, .. } => {
-                if let Some(parent) = app.parent_for_popup(window_id) {
+                if let Some(parent) = app.parent_for_ext_popup(window_id) {
+                    match event {
+                        WindowEvent::CloseRequested | WindowEvent::Focused(false) => {
+                            app.close_ext_popup(parent);
+                        }
+                        _ => {}
+                    }
+                } else if let Some(parent) = app.parent_for_popup(window_id) {
                     match event {
                         WindowEvent::CloseRequested => app.dismiss_chrome_overlays(parent),
                         WindowEvent::Focused(false) => {
@@ -635,6 +676,9 @@ impl App {
             self.filter_updates_started = true;
         }
         self.shared.themes.enable_persistence();
+        if !self.shared.extensions.records().is_empty() || config::data_dir().is_some() {
+            self.shared.extensions = ExtensionManager::open(config::data_dir(), true);
+        }
     }
 
     fn open_window(
@@ -678,6 +722,7 @@ impl App {
             private,
             chrome_height: 0.0,
             popup: None,
+            ext_popup: None,
             overlay: false,
             overlay_full: false,
             overlay_opened_at: None,
@@ -889,7 +934,19 @@ impl App {
                 .themes
                 .resolve(&w.config(&self.shared.config).active_theme),
         );
-        match w.host.build_tab(ctx, tab, url, wid, w.private, sink, hooks, dl_dir, background) {
+        let init_scripts = inject::document_start_scripts(self.shared.extensions.records(), w.private);
+        match w.host.build_tab(
+            ctx,
+            tab,
+            url,
+            wid,
+            w.private,
+            sink,
+            hooks,
+            dl_dir,
+            background,
+            &init_scripts,
+        ) {
             Ok(view) => {
                 let zoom = w.tabs.get(tab).map(|t| t.zoom).unwrap_or(1.0);
                 if (zoom - 1.0).abs() > f64::EPSILON {
@@ -1086,6 +1143,10 @@ impl App {
                 popup.hide();
                 popup.eval(&popup::popup_event_script(&json!({"event":"PopupClear"})));
             }
+            if let Some(popup) = w.ext_popup.as_mut() {
+                popup.hide();
+            }
+            w.ext_popup.take();
             if was_open || popup_visible {
                 let cfg = w.config(&self.shared.config).clone();
                 w.relayout(&cfg);
@@ -1515,6 +1576,9 @@ impl App {
             HostEvent::PopupIpc { window, body } => {
                 self.on_popup_ipc(window, &body);
             }
+            HostEvent::ExtIpc { window, ext_id, body } => {
+                self.on_ext_ipc(target, window, &ext_id, &body);
+            }
             HostEvent::PageLoad { window, tab, started, url } => {
                 let Some(w) = self.windows.get_mut(&window) else { return };
                 let Some(t) = w.tabs.get_mut(tab) else { return };
@@ -1554,6 +1618,7 @@ impl App {
                 }
                 if !started {
                     self.apply_cosmetics(window, tab, &url);
+                    self.inject_content_scripts(window, tab, &url);
                     self.probe_favicon(window, tab);
                     self.send_adblock_stats(window);
                 }
@@ -1586,6 +1651,7 @@ impl App {
             HostEvent::OpenInNewTab { window, url } => {
                 if url.is_empty()
                     || webview::is_internal_scheme_url(&url)
+                    || ext_popup::is_extension_scheme_url(&url)
                     || !crate::url::is_storable_user_url(&url)
                 {
                     return;
@@ -1828,6 +1894,7 @@ impl App {
                 self.send_vault_state(wid);
                 self.send_origin_matches(wid);
                 self.send_themes(wid);
+                self.send_extensions(wid);
                 tracing::info!(elapsed_ms = self.started.elapsed().as_millis() as u64, "UI ready");
             }
             IpcCommand::NewTab { url } => {
@@ -2503,6 +2570,53 @@ impl App {
             IpcCommand::DuplicateTheme { id } => self.duplicate_theme(wid, &id),
             IpcCommand::ExportTheme { id } => self.export_theme(wid, &id),
             IpcCommand::ImportTheme { contents } => self.import_theme(wid, &contents),
+            IpcCommand::GetExtensions => self.send_extensions(wid),
+            IpcCommand::ExtensionInstallFile { path } => {
+                self.install_extension(wid, path, false);
+            }
+            IpcCommand::ExtensionInstallUnpacked { path } => {
+                self.install_extension(wid, path, true);
+            }
+            IpcCommand::ExtensionInstallConfirm { token, accept } => {
+                self.confirm_extension_install(wid, &token, accept);
+            }
+            IpcCommand::ExtensionSetEnabled { id, enabled } => {
+                if let Err(e) = self.shared.extensions.set_enabled(&id, enabled) {
+                    self.toast(wid, &e);
+                }
+                self.refresh_extension_runtime();
+            }
+            IpcCommand::ExtensionSetPinned { id, pinned } => {
+                if let Err(e) = self.shared.extensions.set_pinned(&id, pinned) {
+                    self.toast(wid, &e);
+                }
+                self.send_extensions_all();
+            }
+            IpcCommand::ExtensionSetAllowPrivate { id, allow } => {
+                if self.windows.get(&wid).map(|w| w.private).unwrap_or(true) {
+                    self.toast(wid, "Private windows cannot change extension private-window access");
+                } else if let Err(e) = self.shared.extensions.set_allow_private(&id, allow) {
+                    self.toast(wid, &e);
+                }
+                self.refresh_extension_runtime();
+            }
+            IpcCommand::ExtensionReload { id } => {
+                if let Err(e) = self.shared.extensions.reload_unpacked(&id) {
+                    self.toast(wid, &e);
+                }
+                self.refresh_extension_runtime();
+            }
+            IpcCommand::ExtensionRemove { id } => {
+                self.close_ext_popup(wid);
+                if let Err(e) = self.shared.extensions.remove(&id) {
+                    self.toast(wid, &e);
+                }
+                self.refresh_extension_runtime();
+            }
+            IpcCommand::ExtensionOpenPopup { id, x, y } => {
+                self.open_extension_popup(target, wid, &id, x, y);
+            }
+            IpcCommand::ExtensionClosePopup => self.close_ext_popup(wid),
         }
     }
 
@@ -3477,6 +3591,430 @@ pub fn overlay_opens_fresh(was_open: bool, now_open: bool) -> bool {
 }
 
 impl App {
+    fn toast(&mut self, wid: WindowId, message: &str) {
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ChromeEvent::Toast {
+                message: message.to_string(),
+            });
+        }
+    }
+
+    fn send_extensions(&mut self, wid: WindowId) {
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+        let ev = ChromeEvent::Extensions {
+            extensions: self.shared.extensions.ui_list(),
+            private,
+            can_install: !private,
+        };
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ev);
+        }
+    }
+
+    fn send_extensions_all(&mut self) {
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.send_extensions(id);
+        }
+    }
+
+    fn refresh_extension_runtime(&mut self) {
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for wid in ids {
+            self.close_ext_popup(wid);
+            let tabs: Vec<(crate::tabs::TabId, String)> = self
+                .windows
+                .get(&wid)
+                .map(|w| {
+                    w.tabs
+                        .tabs()
+                        .iter()
+                        .filter(|t| !t.is_internal() && !t.url.is_empty())
+                        .map(|t| (t.id, t.url.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(w) = self.windows.get_mut(&wid) {
+                w.views.clear();
+            }
+            for (tab, url) in tabs {
+                self.ensure_view(wid, tab, &url);
+            }
+            if let Some(w) = self.windows.get(&wid) {
+                let cfg = w.config(&self.shared.config).clone();
+                w.relayout(&cfg);
+            }
+            self.send_extensions(wid);
+        }
+    }
+
+    fn inject_content_scripts(&mut self, wid: WindowId, tab: crate::tabs::TabId, url: &str) {
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+        let ids: Vec<String> = self
+            .shared
+            .extensions
+            .records()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        for id in ids {
+            self.shared.extensions.refresh_storage_cache(&id, private);
+        }
+        let injections = inject::page_load_injections(self.shared.extensions.records(), url, private);
+        if let Some(view) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
+            for script in injections.scripts {
+                if let Err(e) = view.evaluate_script(&script) {
+                    tracing::debug!(error = %e, "content script injection failed");
+                }
+            }
+        }
+    }
+
+    fn install_extension(&mut self, wid: WindowId, path: Option<String>, unpacked: bool) {
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(true);
+        if private {
+            self.toast(wid, "Extensions cannot be installed from a private window");
+            return;
+        }
+        let picked = if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
+            PathBuf::from(p)
+        } else if unpacked {
+            match pick_unpacked_folder() {
+                Some(p) => p,
+                None => return,
+            }
+        } else {
+            match pick_extension_file() {
+                Some(p) => p,
+                None => return,
+            }
+        };
+        match self.shared.extensions.prepare_install(&picked, unpacked, private) {
+            Ok(InstallOutcome::Installed { id }) => {
+                tracing::info!(%id, "extension installed");
+                self.refresh_extension_runtime();
+                self.toast(wid, "Extension installed");
+            }
+            Ok(InstallOutcome::NeedsConfirm { token, name, hosts }) => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::ExtensionInstallPrompt { token, name, hosts });
+                }
+            }
+            Err(e) => self.toast(wid, &e),
+        }
+    }
+
+    fn confirm_extension_install(&mut self, wid: WindowId, token: &str, accept: bool) {
+        match self.shared.extensions.confirm_install(token, accept) {
+            Ok(Some(_)) => {
+                self.refresh_extension_runtime();
+                self.toast(wid, "Extension installed");
+            }
+            Ok(None) => {}
+            Err(e) => self.toast(wid, &e),
+        }
+    }
+
+    fn open_extension_popup(
+        &mut self,
+        target: &EventLoopWindowTarget<UserEvent>,
+        wid: WindowId,
+        id: &str,
+        x: f64,
+        y: f64,
+    ) {
+        self.close_ext_popup(wid);
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+        let Some(rec) = self.shared.extensions.get(id).cloned() else {
+            self.toast(wid, "Unknown extension");
+            return;
+        };
+        if !rec.active_in(private) {
+            self.toast(wid, "This extension is disabled in this window");
+            return;
+        }
+        if rec.manifest.action_popup.is_none() {
+            self.toast(wid, "This extension has no popup");
+            return;
+        }
+        let background = self.native_background_for(wid);
+        let Some(w) = self.windows.get(&wid) else { return };
+        let parent = &w.host.window;
+        match ExtensionPopup::create(
+            target,
+            parent,
+            wid,
+            &rec,
+            self.sink.clone(),
+            private,
+            background,
+            popup::CssRect::new(x.max(8.0), y.max(8.0), 360.0, 420.0),
+        ) {
+            Ok(popup) => {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.ext_popup = Some(popup);
+                }
+            }
+            Err(e) => self.toast(wid, &e),
+        }
+    }
+
+    fn close_ext_popup(&mut self, wid: WindowId) {
+        if let Some(w) = self.windows.get_mut(&wid) {
+            if let Some(popup) = w.ext_popup.as_mut() {
+                popup.hide();
+            }
+            w.ext_popup.take();
+        }
+    }
+
+    fn parent_for_ext_popup(&self, id: WindowId) -> Option<WindowId> {
+        self.windows.iter().find_map(|(wid, w)| {
+            w.ext_popup
+                .as_ref()
+                .filter(|p| p.id() == id)
+                .map(|_| *wid)
+        })
+    }
+
+    fn on_ext_ipc(
+        &mut self,
+        target: &EventLoopWindowTarget<UserEvent>,
+        wid: WindowId,
+        ext_id: &str,
+        body: &str,
+    ) {
+        let Some(cmd) = ext_popup::parse_ext_ipc(body) else { return };
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+        let Some(rec) = self.shared.extensions.get(ext_id).cloned() else { return };
+        if self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.ext_popup.as_ref())
+            .map(|p| p.ext_id.as_str())
+            != Some(ext_id)
+        {
+            return;
+        }
+        match cmd {
+            ExtIpcCommand::PopupResize { width, height } => {
+                if let Some(popup) = self.windows.get(&wid).and_then(|w| w.ext_popup.as_ref()) {
+                    popup.resize_clamped(width, height);
+                }
+            }
+            ExtIpcCommand::ActionSetBadge { request_id, text, color } => {
+                let color = color.and_then(|c| match c {
+                    Value::String(s) => Some(s),
+                    Value::Array(a) if a.len() >= 3 => Some(format!(
+                        "#{:02x}{:02x}{:02x}",
+                        a[0].as_u64().unwrap_or(0) as u8,
+                        a[1].as_u64().unwrap_or(0) as u8,
+                        a[2].as_u64().unwrap_or(0) as u8
+                    )),
+                    _ => None,
+                });
+                if let Some(slot) = self.shared.extensions.get_mut(ext_id) {
+                    if !text.is_empty() {
+                        slot.badge_text = text.chars().take(4).collect();
+                    }
+                    if color.is_some() {
+                        slot.badge_color = color;
+                    }
+                }
+                self.send_extensions_all();
+                if let Some(rid) = request_id {
+                    self.ext_reply(wid, &rid, json!({}), None);
+                }
+            }
+            ExtIpcCommand::TabsCreate { request_id, url } => {
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    self.ext_reply(wid, &request_id, json!({}), Some("tabs.create only opens http(s) URLs"));
+                    return;
+                }
+                if !rec.manifest.has_permission("tabs") && !rec.manifest.has_permission("activeTab") {
+                    self.ext_reply(wid, &request_id, json!({}), Some("missing tabs permission"));
+                    return;
+                }
+                let tab = match self.windows.get_mut(&wid) {
+                    Some(w) => w.tabs.open_url(&url, true),
+                    None => return,
+                };
+                self.ensure_view(wid, tab, &url);
+                self.sync_tabs(wid);
+                self.ext_reply(wid, &request_id, json!({ "id": tab, "url": url }), None);
+            }
+            ExtIpcCommand::TabsQuery { request_id, query } => {
+                if !rec.manifest.has_permission("tabs") && !rec.manifest.has_permission("activeTab") {
+                    self.ext_reply(wid, &request_id, json!([]), Some("missing tabs permission"));
+                    return;
+                }
+                let tabs = self.query_tabs_for_extension(wid, private, query.as_ref());
+                self.ext_reply(wid, &request_id, tabs, None);
+            }
+            other => self.handle_ext_storage(wid, ext_id, private, rec.private_access(), other),
+        }
+        let _ = target;
+    }
+
+    fn handle_ext_storage(
+        &mut self,
+        wid: WindowId,
+        ext_id: &str,
+        private: bool,
+        access: crate::extensions::storage::PrivateAccess,
+        cmd: ExtIpcCommand,
+    ) {
+        let allowed = self
+            .shared
+            .extensions
+            .get(ext_id)
+            .map(|r| r.manifest.has_permission("storage"))
+            .unwrap_or(false);
+        if !allowed {
+            if let Some(rid) = ext_request_id(&cmd) {
+                self.ext_reply(wid, &rid, json!({}), Some("missing storage permission"));
+            }
+            return;
+        }
+        let result = match cmd {
+            ExtIpcCommand::StorageGet { request_id, area, keys } => {
+                match self.shared.extensions.store().storage_get(
+                    ext_id,
+                    &normalize_area(&area),
+                    keys.as_ref(),
+                    access,
+                    private,
+                ) {
+                    Ok(map) => {
+                        self.ext_reply(wid, &request_id, Value::Object(map), None);
+                        None
+                    }
+                    Err(e) => Some((request_id, e)),
+                }
+            }
+            ExtIpcCommand::StorageSet { request_id, area, items } => {
+                let Some(obj) = items.as_object() else {
+                    self.ext_reply(wid, &request_id, json!({}), Some("items must be an object"));
+                    return;
+                };
+                match self.shared.extensions.store_mut().storage_set(
+                    ext_id,
+                    &normalize_area(&area),
+                    obj,
+                    access,
+                    private,
+                ) {
+                    Ok(changes) => {
+                        self.ext_storage_changed(wid, &changes, &normalize_area(&area));
+                        self.shared.extensions.refresh_storage_cache(ext_id, private);
+                        self.ext_reply(wid, &request_id, json!({}), None);
+                        None
+                    }
+                    Err(e) => Some((request_id, e)),
+                }
+            }
+            ExtIpcCommand::StorageRemove { request_id, area, keys } => {
+                match self.shared.extensions.store_mut().storage_remove(
+                    ext_id,
+                    &normalize_area(&area),
+                    &keys,
+                    access,
+                    private,
+                ) {
+                    Ok(changes) => {
+                        self.ext_storage_changed(wid, &changes, &normalize_area(&area));
+                        self.shared.extensions.refresh_storage_cache(ext_id, private);
+                        self.ext_reply(wid, &request_id, json!({}), None);
+                        None
+                    }
+                    Err(e) => Some((request_id, e)),
+                }
+            }
+            ExtIpcCommand::StorageClear { request_id, area } => {
+                match self.shared.extensions.store_mut().storage_clear(
+                    ext_id,
+                    &normalize_area(&area),
+                    access,
+                    private,
+                ) {
+                    Ok(changes) => {
+                        self.ext_storage_changed(wid, &changes, &normalize_area(&area));
+                        self.shared.extensions.refresh_storage_cache(ext_id, private);
+                        self.ext_reply(wid, &request_id, json!({}), None);
+                        None
+                    }
+                    Err(e) => Some((request_id, e)),
+                }
+            }
+            ExtIpcCommand::StorageBytesInUse { request_id, area, keys } => {
+                match self.shared.extensions.store().bytes_in_use(
+                    ext_id,
+                    &normalize_area(&area),
+                    keys.as_ref(),
+                    access,
+                    private,
+                ) {
+                    Ok(n) => {
+                        self.ext_reply(wid, &request_id, json!(n), None);
+                        None
+                    }
+                    Err(e) => Some((request_id, e)),
+                }
+            }
+            _ => None,
+        };
+        if let Some((rid, err)) = result {
+            self.ext_reply(wid, &rid, json!({}), Some(&err));
+        }
+    }
+
+    fn query_tabs_for_extension(&self, wid: WindowId, private: bool, query: Option<&Value>) -> Value {
+        let Some(w) = self.windows.get(&wid) else {
+            return json!([]);
+        };
+        if w.private != private {
+            return json!([]);
+        }
+        let active_only = query
+            .and_then(|q| q.get("active"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut out = Vec::new();
+        for t in w.tabs.tabs() {
+            let active = w.tabs.active_id() == Some(t.id);
+            if active_only && !active {
+                continue;
+            }
+            if t.is_internal() {
+                continue;
+            }
+            out.push(json!({
+                "id": t.id,
+                "url": t.url,
+                "title": t.title,
+                "active": active,
+                "windowId": 1,
+                "incognito": w.private,
+            }));
+        }
+        json!(out)
+    }
+
+    fn ext_reply(&self, wid: WindowId, request_id: &str, result: Value, error: Option<&str>) {
+        if let Some(popup) = self.windows.get(&wid).and_then(|w| w.ext_popup.as_ref()) {
+            popup.eval(&ext_popup::reply_script(request_id, &result, error));
+        }
+    }
+
+    fn ext_storage_changed(&self, wid: WindowId, changes: &serde_json::Map<String, Value>, area: &str) {
+        if let Some(popup) = self.windows.get(&wid).and_then(|w| w.ext_popup.as_ref()) {
+            popup.eval(&ext_popup::storage_changed_script(
+                &Value::Object(changes.clone()),
+                area,
+            ));
+        }
+    }
+
     fn parent_for_popup(&self, id: WindowId) -> Option<WindowId> {
         self.windows.iter().find_map(|(wid, w)| {
             w.popup

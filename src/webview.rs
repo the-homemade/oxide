@@ -148,6 +148,11 @@ pub fn is_internal_scheme_url_for(url: &str, allow_localhost_rewrite: bool) -> b
             .unwrap_or(false)
 }
 
+/// True when a tab must not navigate to `url` (`oxide://`, `oxide-ext://`, mapped hosts).
+pub fn tab_navigation_blocked(url: &str) -> bool {
+    is_internal_scheme_url(url) || crate::ext_popup::is_extension_scheme_url(url)
+}
+
 /// Navigation policy for the chrome webview: only internal pages may load.
 pub fn chrome_navigation_allowed(url: &str) -> bool {
     let ok = is_internal_scheme_url(url) || url.trim().eq_ignore_ascii_case("about:blank");
@@ -432,6 +437,8 @@ pub enum HostEvent {
     Ipc { window: WindowId, body: String },
     /// IPC from the trusted floating popup webview, tagged with the parent browser window.
     PopupIpc { window: WindowId, body: String },
+    /// IPC from an isolated extension action popup. `ext_id` is bound in Rust.
+    ExtIpc { window: WindowId, ext_id: String, body: String },
     PageLoad { window: WindowId, tab: u64, started: bool, url: String },
     TitleChanged { window: WindowId, tab: u64, title: String },
     Favicon { window: WindowId, tab: u64, href: String },
@@ -619,13 +626,14 @@ impl WindowHost {
         hooks: RequestHooks,
         download_dir: PathBuf,
         background: (u8, u8, u8, u8),
+        initialization_scripts: &[String],
     ) -> wry::Result<WebView> {
         let s1 = sink.clone();
         let s2 = sink.clone();
         let s3 = sink.clone();
         let s4 = sink.clone();
         let s5 = sink.clone();
-        let builder = WebViewBuilder::new_with_web_context(context)
+        let mut builder = WebViewBuilder::new_with_web_context(context)
             .with_url(if url.is_empty() { "about:blank" } else { url })
             .with_incognito(private)
             .with_background_color(background)
@@ -633,13 +641,18 @@ impl WindowHost {
             .with_clipboard(true)
             .with_devtools(cfg!(debug_assertions))
             .with_navigation_handler(move |target| {
-                // Pages must not navigate themselves into the internal UI origin.
-                let internal = is_internal_scheme_url(&target);
-                if internal {
-                    tracing::warn!(url = %target, "blocked page navigation to internal UI scheme");
+                // Pages must not navigate themselves into the internal UI origin
+                // or an extension origin.
+                let blocked = tab_navigation_blocked(&target);
+                if blocked {
+                    tracing::warn!(url = %target, "blocked page navigation to internal or extension scheme");
                 }
-                !internal
-            })
+                !blocked
+            });
+        for script in initialization_scripts {
+            builder = builder.with_initialization_script(script);
+        }
+        let builder = builder
             .with_on_page_load_handler(move |ev, url| {
                 s1(HostEvent::PageLoad {
                     window: window_id,
@@ -1319,6 +1332,37 @@ mod tests {
         assert!(!is_internal_scheme_url_for("http://oxide.settings/", true));
         assert!(!is_internal_scheme_url_for("http://not-oxide.localhost/", true));
         assert!(!is_internal_scheme_url_for("http://oxide.example/", true));
+    }
+
+    #[test]
+    fn tab_webviews_have_no_ipc_handler() {
+        let src = include_str!("webview.rs");
+        let start = src
+            .find("pub fn build_tab(")
+            .expect("build_tab must exist");
+        let rest = &src[start..];
+        let end = rest
+            .find("\n    pub fn full_rect(")
+            .expect("build_tab must be followed by full_rect");
+        let body = &rest[..end];
+        assert!(
+            !body.contains("with_ipc_handler"),
+            "build_tab must remain strictly zero-IPC"
+        );
+        assert!(body.contains("with_initialization_script"));
+        assert!(body.contains("tab_navigation_blocked"));
+    }
+
+    #[test]
+    fn tabs_cannot_navigate_to_extension_origins() {
+        assert!(tab_navigation_blocked("oxide://settings"));
+        assert!(tab_navigation_blocked("oxide-ext://0123456789abcdef0123456789abcdef/popup.html"));
+        assert!(!tab_navigation_blocked("https://example.com/"));
+        if maps_custom_scheme_to_localhost() {
+            assert!(tab_navigation_blocked(
+                "http://oxide-ext.0123456789abcdef0123456789abcdef/popup.html"
+            ));
+        }
     }
 
     #[test]

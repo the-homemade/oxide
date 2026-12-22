@@ -1,0 +1,5 @@
+{
+  "extName": { "message": "Oxide Chrome Sample" },
+  "extDesc": { "message": "MV3 sample with content scripts, i18n, storage, and an action popup." },
+  "hello": { "message": "Hello from the Chrome sample" }
+}

@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_extName__",
+  "version": "1.0.0",
+  "description": "__MSG_extDesc__",
+  "default_locale": "en",
+  "permissions": ["storage", "tabs"],
+  "host_permissions": ["https://example.com/*", "http://example.com/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Oxide Chrome Sample"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://example.com/*", "http://example.com/*", "https://*.example.com/*"],
+      "exclude_matches": ["https://example.com/excluded"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_end"
+    }
+  ]
+}
