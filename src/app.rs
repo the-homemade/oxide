@@ -504,7 +504,11 @@ pub fn run(start_private: bool) -> Result<(), String> {
                     ThemeStore::load(dir)
                 }
             },
-            extensions: ExtensionManager::open(config::data_dir(), !start_private),
+            extensions: if start_private {
+                ExtensionManager::open_private(config::data_dir())
+            } else {
+                ExtensionManager::open(config::data_dir(), true)
+            },
         },
         windows: HashMap::new(),
         normal_context,
@@ -4502,6 +4506,19 @@ mod tests {
             "http://oxide-ext.0123456789abcdef0123456789abcdef/popup.html"
         ));
         assert!(!tabs_create_url_allowed("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn chrome_js_matches_popup_rows_by_data_id() {
+        let src = include_str!("../ui/chrome.js");
+        let start = src.find("if (p.data_action)").expect("data_action matcher");
+        let block = &src[start..start + 700];
+        assert!(block.contains("data-id"));
+        assert!(block.contains("p.data_id"));
+        assert!(src.contains("function extensionVisibleInWindow"));
+        assert!(src.contains("state.private && !e.allow_private"));
+        assert!(src.contains("data-ext-remove"));
+        assert!(src.contains("confirmModal(\"Remove extension\""));
     }
 }
 

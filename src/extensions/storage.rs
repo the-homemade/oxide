@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{Map, Value};
 
 use super::manifest::IncognitoMode;
@@ -76,6 +76,28 @@ impl ExtensionStore {
         store.init_schema()?;
         harden(&path);
         Ok(store)
+    }
+
+    /// Opens an existing database read-only without creating WAL/SHM files.
+    pub fn open_readonly(db_path: &Path) -> Result<Self, String> {
+        let path_str = db_path.to_string_lossy().replace('\\', "/");
+        let uri = if path_str.starts_with('/') {
+            format!("file://{path_str}?mode=ro&immutable=1")
+        } else {
+            format!("file:///{path_str}?mode=ro&immutable=1")
+        };
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&uri, flags).map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn,
+            path: Some(db_path.to_path_buf()),
+            persist: false,
+            split_overlay: HashMap::new(),
+        })
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
@@ -287,7 +309,7 @@ impl ExtensionStore {
             }
             return Ok(changes);
         }
-        if private {
+        if private || (self.path.is_some() && !self.persist) {
             return Err("private windows cannot write extension storage".into());
         }
         for (k, v) in items {
@@ -327,7 +349,7 @@ impl ExtensionStore {
             }
             return Ok(changes);
         }
-        if private {
+        if private || (self.path.is_some() && !self.persist) {
             return Err("private windows cannot write extension storage".into());
         }
         for k in keys {
@@ -577,5 +599,26 @@ mod tests {
             .storage_get("abcd", "local", None, PrivateAccess::Split, true)
             .unwrap();
         assert!(after.get("k").is_none());
+    }
+
+    #[test]
+    fn readonly_open_does_not_create_sidecar_files() {
+        let dir = std::env::temp_dir().join(format!("oxide-ext-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("extensions").join("extensions.db");
+        {
+            let store = ExtensionStore::open(&dir, true).unwrap();
+            store.upsert_extension(&row("abcd"), &["storage".into()]).unwrap();
+        }
+        let wal = dir.join("extensions").join("extensions.db-wal");
+        let shm = dir.join("extensions").join("extensions.db-shm");
+        let before_wal = wal.exists();
+        let before_shm = shm.exists();
+        let ro = ExtensionStore::open_readonly(&path).unwrap();
+        assert_eq!(ro.list_extensions().unwrap().len(), 1);
+        assert_eq!(wal.exists(), before_wal);
+        assert_eq!(shm.exists(), before_shm);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

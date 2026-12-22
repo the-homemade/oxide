@@ -1476,7 +1476,14 @@
         if (bm) return bm;
       }
       if (p.data_action) {
-        const act = root.querySelector('[data-action="' + cssEscape(p.data_action) + '"]');
+        let sel = '[data-action="' + cssEscape(p.data_action) + '"]';
+        if (p.data_id) sel += '[data-id="' + cssEscape(p.data_id) + '"]';
+        if (p.data_group) sel += '[data-group="' + cssEscape(p.data_group) + '"]';
+        if (p.data_color) sel += '[data-color="' + cssEscape(p.data_color) + '"]';
+        if (p.data_fill) sel += '[data-fill="' + cssEscape(p.data_fill) + '"]';
+        if (p.data_ctx) sel += '[data-ctx="' + cssEscape(p.data_ctx) + '"]';
+        if (p.data_bm) sel += '[data-bm="' + cssEscape(p.data_bm) + '"]';
+        const act = root.querySelector(sel);
         if (act) return act;
       }
     }
@@ -1891,10 +1898,15 @@
     renderExtensionsPopover();
     if (ui.settingsSection === "extensions" && $("#view-settings") && !$("#view-settings").hidden) renderSettings();
   }
+  function extensionVisibleInWindow(e) {
+    if (!e || !e.enabled) return false;
+    if (state.private && !e.allow_private) return false;
+    return true;
+  }
   function renderPinnedExtensions() {
     const host = $("#ext-pinned");
     if (!host) return;
-    const pinned = (state.extensions || []).filter((e) => e.enabled && e.pinned).slice(0, 6);
+    const pinned = (state.extensions || []).filter((e) => extensionVisibleInWindow(e) && e.pinned).slice(0, 6);
     host.innerHTML = pinned.map((e) => {
       const badge = e.badge_text ? '<span class="badge" data-badge-color="' + esc(e.badge_color || "") + '">' + esc(e.badge_text) + "</span>" : "";
       return '<button class="tool-btn ext-icon" data-ext-open="' + esc(e.id) + '" title="' + esc(e.name) + '" aria-label="' + esc(e.name) + '">' + extIconHtml(e) + badge + "</button>";
@@ -1907,7 +1919,7 @@
   function renderExtensionsPopover() {
     const body = $("#extensions-pop-body");
     if (!body) return;
-    const list = (state.extensions || []).filter((e) => e.enabled);
+    const list = (state.extensions || []).filter((e) => extensionVisibleInWindow(e));
     if (!list.length) {
       body.innerHTML = '<p class="pop-note">No enabled extensions. Open Manage extensions to install one.</p>';
       return;
@@ -1987,8 +1999,15 @@
     if (rel) { sendCmd("ExtensionReload", { id: rel.dataset.extReload }); return true; }
     const rm = e.target.closest("[data-ext-remove]");
     if (rm && !rm.disabled) {
-      const ext = extById(rm.dataset.extRemove);
-      confirmModal("Remove extension", "Remove " + ((ext && ext.name) || "this extension") + "?", "Remove", () => sendCmd("ExtensionRemove", { id: rm.dataset.extRemove }));
+      e.preventDefault();
+      e.stopPropagation();
+      const id = rm.getAttribute("data-ext-remove") || rm.dataset.extRemove;
+      const ext = extById(id);
+      confirmModal("Remove extension", "Remove " + ((ext && ext.name) || "this extension") + "?", "Remove", () => {
+        sendCmd("ExtensionRemove", { id: id });
+        state.extensions = (state.extensions || []).filter((x) => String(x.id) !== String(id));
+        renderExtensionsUi();
+      });
       return true;
     }
     return false;

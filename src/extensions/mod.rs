@@ -171,6 +171,52 @@ impl ExtensionManager {
         mgr
     }
 
+    /// Private-window startup: never create profile files. If `extensions.db`
+    /// already exists, load `allow_private` extensions from a read-only snapshot.
+    pub fn open_private(data_dir: Option<PathBuf>) -> Self {
+        let Some(data_dir) = data_dir else {
+            return Self::open(None, false);
+        };
+        let db = data_dir.join("extensions").join(crate::extensions::storage::DB_FILE_NAME);
+        if !db.is_file() {
+            return Self {
+                installed_dir: data_dir.join("extensions").join("installed"),
+                data_dir,
+                store: ExtensionStore::open_in_memory().expect("in-memory extension store"),
+                records: Vec::new(),
+                persist: false,
+                pending: None,
+            };
+        }
+        let store = match ExtensionStore::open_readonly(&db) {
+            Ok(store) => store,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not open extensions.db read-only");
+                return Self {
+                    installed_dir: data_dir.join("extensions").join("installed"),
+                    data_dir,
+                    store: ExtensionStore::open_in_memory().expect("in-memory extension store"),
+                    records: Vec::new(),
+                    persist: false,
+                    pending: None,
+                };
+            }
+        };
+        let mut mgr = Self {
+            installed_dir: data_dir.join("extensions").join("installed"),
+            data_dir,
+            store,
+            records: Vec::new(),
+            persist: false,
+            pending: None,
+        };
+        if let Err(e) = mgr.reload_from_disk() {
+            tracing::warn!(error = %e, "could not load private-window extensions");
+        }
+        mgr.records.retain(|r| r.allow_private);
+        mgr
+    }
+
     pub fn records(&self) -> &[ExtensionRecord] {
         &self.records
     }
@@ -741,5 +787,50 @@ mod tests {
             .prepare_install(Path::new("/tmp/nope.crx"), false, true)
             .unwrap_err();
         assert!(err.contains("private"));
+    }
+
+    #[test]
+    fn private_open_fresh_profile_creates_nothing() {
+        let data = std::env::temp_dir().join(format!("oxide-ext-priv-fresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(&data).unwrap();
+        let mgr = ExtensionManager::open_private(Some(data.clone()));
+        assert!(mgr.records().is_empty());
+        assert!(!data.join("extensions").exists());
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn private_open_loads_allow_private_readonly() {
+        let data = std::env::temp_dir().join(format!("oxide-ext-priv-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        let mut mgr = ExtensionManager::open(Some(data.clone()), true);
+        let unpacked = data.join("src");
+        fs::create_dir_all(&unpacked).unwrap();
+        fs::write(
+            unpacked.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Priv","version":"1","permissions":["storage"]}"#,
+        )
+        .unwrap();
+        let id = match mgr.prepare_install(&unpacked, true, false).unwrap() {
+            InstallOutcome::Installed { id } => id,
+            InstallOutcome::NeedsConfirm { token, .. } => {
+                mgr.confirm_install(&token, true).unwrap().unwrap()
+            }
+        };
+        mgr.set_allow_private(&id, true).unwrap();
+        drop(mgr);
+        let db = data.join("extensions").join("extensions.db");
+        let wal = data.join("extensions").join("extensions.db-wal");
+        let shm = data.join("extensions").join("extensions.db-shm");
+        let before_wal = wal.exists();
+        let before_shm = shm.exists();
+        let private = ExtensionManager::open_private(Some(data.clone()));
+        assert_eq!(private.records().len(), 1);
+        assert!(private.records()[0].allow_private);
+        assert_eq!(wal.exists(), before_wal);
+        assert_eq!(shm.exists(), before_shm);
+        assert!(db.is_file());
+        let _ = fs::remove_dir_all(&data);
     }
 }
