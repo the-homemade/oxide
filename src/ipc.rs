@@ -1009,11 +1009,24 @@ pub enum ChromeEvent {
         private: bool,
         can_install: bool,
     },
-    ExtensionInstallPrompt {
+    /// Pre-install security review: verdict is "warning" (Cancel + Install
+    /// anyway) or "blocked" (Close only). findings are "file - rule" lines.
+    ExtensionInstallReview {
         token: String,
         name: String,
-        hosts: Vec<String>,
+        verdict: String,
+        findings: Vec<ScanFindingLine>,
+        more: usize,
+        files_scanned: usize,
     },
+}
+
+/// One line of the install review modal.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ScanFindingLine {
+    pub file: String,
+    pub rule: String,
+    pub detail: String,
 }
 
 impl ChromeEvent {

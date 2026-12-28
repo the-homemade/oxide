@@ -8,6 +8,7 @@ pub mod inject;
 pub mod manifest;
 pub mod match_pattern;
 pub mod package;
+pub mod scanner;
 pub mod storage;
 
 use std::fs;
@@ -114,12 +115,17 @@ impl ExtensionRecord {
     }
 }
 
-/// Pending install waiting for broad-host confirmation.
+/// Pending install waiting for the user's review (security-scan warnings
+/// and/or broad host access). Holds the staged copy that was scanned, so the
+/// files installed on confirmation are exactly the files that were reviewed.
 #[derive(Debug, Clone)]
 pub struct PendingInstall {
     pub token: String,
     pub source: ExtensionSource,
-    pub path: PathBuf,
+    /// Staged, scanned copy of the extension.
+    pub staged: PathBuf,
+    /// Extension id computed while staging.
+    pub id: String,
     #[allow(dead_code)]
     pub name: String,
     #[allow(dead_code)]
@@ -298,64 +304,26 @@ impl ExtensionManager {
         })
     }
 
-    /// Inspects a package and either installs it or returns a confirmation prompt.
-    pub fn prepare_install(
-        &mut self,
+    /// Drops any pending review and deletes its staged files.
+    fn discard_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            let _ = fs::remove_dir_all(&pending.staged);
+        }
+    }
+
+    /// Extracts / copies `path` into a fresh staging directory under
+    /// `extensions/installed/.staging-*` and returns the staging dir, source,
+    /// computed extension id, and validated manifest.
+    fn stage_package(
+        &self,
         path: &Path,
         unpacked: bool,
-        private_window: bool,
-    ) -> Result<InstallOutcome, String> {
-        if private_window {
-            return Err("extensions cannot be installed from a private window".into());
-        }
-        if !self.persist {
-            return Err("extensions cannot be installed in this session".into());
-        }
+    ) -> Result<(PathBuf, ExtensionSource, String, ExtensionManifest), String> {
         let source = if unpacked {
             ExtensionSource::Unpacked
         } else {
             source_from_path(path)?
         };
-        let preview = preview_manifest(path, source)?;
-        if preview.has_broad_hosts() {
-            let token = id_from_bytes(
-                format!("{}:{}", path.display(), preview.name).as_bytes(),
-            );
-            let hosts = preview.broad_host_patterns();
-            self.pending = Some(PendingInstall {
-                token: token.clone(),
-                source,
-                path: path.to_path_buf(),
-                name: preview.name.clone(),
-                hosts: hosts.clone(),
-            });
-            return Ok(InstallOutcome::NeedsConfirm {
-                token,
-                name: preview.name,
-                hosts,
-            });
-        }
-        let id = self.install_now(path, source)?;
-        Ok(InstallOutcome::Installed { id })
-    }
-
-    pub fn confirm_install(&mut self, token: &str, accept: bool) -> Result<Option<String>, String> {
-        let pending = self
-            .pending
-            .take()
-            .ok_or_else(|| "no pending extension install".to_string())?;
-        if pending.token != token {
-            self.pending = Some(pending);
-            return Err("install confirmation token mismatch".into());
-        }
-        if !accept {
-            return Ok(None);
-        }
-        let id = self.install_now(&pending.path, pending.source)?;
-        Ok(Some(id))
-    }
-
-    fn install_now(&mut self, path: &Path, source: ExtensionSource) -> Result<String, String> {
         mkdir_private(&self.installed_dir)?;
         let staging = unique_staging_dir(&self.installed_dir);
         let _ = fs::remove_dir_all(&staging);
@@ -392,43 +360,178 @@ impl ExtensionManager {
                 }
             };
             let manifest = load_and_validate_manifest(&staging)?;
-            let dest = self.installed_dir.join(&id);
-            if dest.exists() {
-                fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
+            Ok((id, manifest))
+        })();
+        match result {
+            Ok((id, manifest)) => Ok((staging, source, id, manifest)),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging);
+                Err(e)
             }
-            fs::rename(&staging, &dest).map_err(|e| e.to_string())?;
-            mkdir_private(&dest)?;
-            let row = StoredExtension {
-                id: id.clone(),
-                name: manifest.name.clone(),
-                version: manifest.version.clone(),
-                source: source.as_str().into(),
-                enabled: true,
-                pinned: false,
-                allow_private: false,
-                manifest_json: manifest.raw.to_string(),
-                install_path: dest.to_string_lossy().into_owned(),
-            };
-            let mut perms = manifest.permissions.clone();
-            perms.extend(manifest.host_permissions.clone());
-            self.store.upsert_extension(&row, &perms)?;
-            let rec = self.hydrate(
-                id.clone(),
-                source,
-                true,
-                false,
-                false,
-                dest,
-                manifest,
-            )?;
-            self.records.retain(|r| r.id != id);
-            self.records.push(rec);
-            Ok(id)
+        }
+    }
+
+    /// Stages, validates, and security-scans a package, then either installs it
+    /// (clean scan, no broad hosts), asks for review (warnings), or blocks it.
+    /// Nothing is written to `extensions.db` or `installed/<id>` until a clean
+    /// scan or an explicit confirmation of a warning.
+    pub fn prepare_install(
+        &mut self,
+        path: &Path,
+        unpacked: bool,
+        private_window: bool,
+    ) -> Result<InstallOutcome, String> {
+        if private_window {
+            return Err("extensions cannot be installed from a private window".into());
+        }
+        if !self.persist {
+            return Err("extensions cannot be installed in this session".into());
+        }
+        self.discard_pending();
+        let (staging, source, id, manifest) = match self.stage_package(path, unpacked) {
+            Ok(staged) => staged,
+            Err(e) => {
+                if scanner::is_unsafe_staging_error(&e) {
+                    return Ok(InstallOutcome::Blocked {
+                        name: path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "extension".into()),
+                        report: scanner::blocked_staging_report(&e),
+                    });
+                }
+                return Err(e);
+            }
+        };
+        let report = scanner::scan_extension_dir(&staging, source == ExtensionSource::Unpacked, &manifest);
+        match report.verdict {
+            scanner::ScanVerdict::Blocked => {
+                let _ = fs::remove_dir_all(&staging);
+                Ok(InstallOutcome::Blocked {
+                    name: manifest.name.clone(),
+                    report,
+                })
+            }
+            scanner::ScanVerdict::Warning => {
+                let token = review_token(path, &manifest.name);
+                let hosts = manifest.broad_host_patterns();
+                self.pending = Some(PendingInstall {
+                    token: token.clone(),
+                    source,
+                    staged: staging,
+                    id,
+                    name: manifest.name.clone(),
+                    hosts: hosts.clone(),
+                });
+                Ok(InstallOutcome::NeedsConfirm {
+                    token,
+                    name: manifest.name,
+                    report,
+                })
+            }
+            scanner::ScanVerdict::Clean if manifest.has_broad_hosts() => {
+                // Kept for completeness: broad hosts are scan warnings today.
+                let token = review_token(path, &manifest.name);
+                let hosts = manifest.broad_host_patterns();
+                self.pending = Some(PendingInstall {
+                    token: token.clone(),
+                    source,
+                    staged: staging,
+                    id,
+                    name: manifest.name.clone(),
+                    hosts: hosts.clone(),
+                });
+                Ok(InstallOutcome::NeedsConfirm {
+                    token,
+                    name: manifest.name,
+                    report,
+                })
+            }
+            scanner::ScanVerdict::Clean => {
+                let id = self.commit_staged(&staging, &id, source);
+                if id.is_err() {
+                    let _ = fs::remove_dir_all(&staging);
+                }
+                Ok(InstallOutcome::Installed { id: id? })
+            }
+        }
+    }
+
+    /// Confirms or cancels a pending review. A staged copy that now scans as
+    /// `Blocked` is never installed, even if the caller passes `accept = true`.
+    pub fn confirm_install(&mut self, token: &str, accept: bool) -> Result<Option<String>, String> {
+        let pending = self
+            .pending
+            .take()
+            .ok_or_else(|| "no pending extension install".to_string())?;
+        if pending.token != token {
+            self.pending = Some(pending);
+            return Err("install confirmation token mismatch".into());
+        }
+        if !accept {
+            let _ = fs::remove_dir_all(&pending.staged);
+            return Ok(None);
+        }
+        let result = (|| {
+            let manifest = load_and_validate_manifest(&pending.staged)?;
+            let report = scanner::scan_extension_dir(
+                &pending.staged,
+                pending.source == ExtensionSource::Unpacked,
+                &manifest,
+            );
+            if report.verdict == scanner::ScanVerdict::Blocked {
+                return Err("extension was blocked by the security scan".to_string());
+            }
+            self.commit_staged(&pending.staged, &pending.id, pending.source)
         })();
         if result.is_err() {
-            let _ = fs::remove_dir_all(&staging);
+            let _ = fs::remove_dir_all(&pending.staged);
         }
-        result
+        result.map(Some)
+    }
+
+    /// Moves a staged copy into `installed/<id>` and records it in the DB.
+    /// Re-scans first and refuses anything `Blocked`.
+    fn commit_staged(
+        &mut self,
+        staging: &Path,
+        id: &str,
+        source: ExtensionSource,
+    ) -> Result<String, String> {
+        let id = id.to_string();
+        let manifest = load_and_validate_manifest(staging)?;
+        let report = scanner::scan_extension_dir(
+            staging,
+            source == ExtensionSource::Unpacked,
+            &manifest,
+        );
+        if report.verdict == scanner::ScanVerdict::Blocked {
+            return Err("extension was blocked by the security scan".to_string());
+        }
+        let dest = self.installed_dir.join(&id);
+        if dest.exists() {
+            fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
+        }
+        fs::rename(staging, &dest).map_err(|e| e.to_string())?;
+        mkdir_private(&dest)?;
+        let row = StoredExtension {
+            id: id.clone(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            source: source.as_str().into(),
+            enabled: true,
+            pinned: false,
+            allow_private: false,
+            manifest_json: manifest.raw.to_string(),
+            install_path: dest.to_string_lossy().into_owned(),
+        };
+        let mut perms = manifest.permissions.clone();
+        perms.extend(manifest.host_permissions.clone());
+        self.store.upsert_extension(&row, &perms)?;
+        let rec = self.hydrate(id.clone(), source, true, false, false, dest, manifest)?;
+        self.records.retain(|r| r.id != id);
+        self.records.push(rec);
+        Ok(id)
     }
 
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {
@@ -470,6 +573,17 @@ impl ExtensionManager {
             return Err("only unpacked extensions can be reloaded".into());
         }
         let manifest = load_and_validate_manifest(&rec.install_path)?;
+        // Files in an installed unpacked folder can change on disk; refuse to
+        // reload if they now trip a hard-block rule.
+        let report = scanner::scan_extension_dir(&rec.install_path, true, &manifest);
+        if report.verdict == scanner::ScanVerdict::Blocked {
+            let first = report
+                .display_findings()
+                .first()
+                .map(|f| format!("{} - {}", f.file, f.rule))
+                .unwrap_or_default();
+            return Err(format!("reload blocked by security scan: {first}"));
+        }
         let hydrated = self.hydrate(
             rec.id.clone(),
             rec.source,
@@ -547,8 +661,21 @@ pub enum InstallOutcome {
     NeedsConfirm {
         token: String,
         name: String,
-        hosts: Vec<String>,
+        report: scanner::ScanReport,
     },
+    /// The security scan hard-blocked this package. Nothing was installed.
+    Blocked {
+        name: String,
+        report: scanner::ScanReport,
+    },
+}
+
+fn review_token(path: &Path, name: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    id_from_bytes(format!("{}:{name}:{nanos}", path.display()).as_bytes())
 }
 
 fn parse_source(s: &str) -> ExtensionSource {
@@ -580,32 +707,6 @@ fn read_archive(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| e.to_string())
 }
 
-fn preview_manifest(path: &Path, source: ExtensionSource) -> Result<ExtensionManifest, String> {
-    let tmp = std::env::temp_dir().join(format!(
-        "oxide-ext-preview-{}-{}",
-        std::process::id(),
-        id_from_bytes(path.to_string_lossy().as_bytes())
-    ));
-    let _ = fs::remove_dir_all(&tmp);
-    mkdir_private(&tmp)?;
-    let result = (|| {
-        match source {
-            ExtensionSource::Unpacked => copy_unpacked_hardened(path, &tmp)?,
-            ExtensionSource::Xpi => {
-                let bytes = read_archive(path)?;
-                extract_zip_hardened(&bytes, &tmp)?;
-            }
-            ExtensionSource::Crx => {
-                let bytes = read_archive(path)?;
-                let info = parse_crx(&bytes)?;
-                extract_zip_hardened(&bytes[info.zip_offset..], &tmp)?;
-            }
-        }
-        load_and_validate_manifest(&tmp)
-    })();
-    let _ = fs::remove_dir_all(&tmp);
-    result
-}
 
 fn icon_data_url(root: &Path, rel: &str) -> Option<String> {
     let bytes = package::read_inside(root, rel).ok()?;
@@ -684,6 +785,7 @@ mod tests {
                     let id = mgr.confirm_install(&token, true).unwrap().unwrap();
                     assert!(is_safe_extension_id(&id));
                 }
+                InstallOutcome::Blocked { name, .. } => panic!("unexpected block: {name}"),
             }
             assert!(!mgr.records().is_empty());
         }
@@ -718,12 +820,14 @@ mod tests {
             InstallOutcome::NeedsConfirm { token, .. } => {
                 mgr.confirm_install(&token, true).unwrap().unwrap()
             }
+            InstallOutcome::Blocked { name, .. } => panic!("unexpected block: {name}"),
         };
         let id_crx = match mgr.prepare_install(&crx, false, false).unwrap() {
             InstallOutcome::Installed { id } => id,
             InstallOutcome::NeedsConfirm { token, .. } => {
                 mgr.confirm_install(&token, true).unwrap().unwrap()
             }
+            InstallOutcome::Blocked { name, .. } => panic!("unexpected block: {name}"),
         };
         assert!(is_safe_extension_id(&id_xpi));
         assert!(is_safe_extension_id(&id_crx));
@@ -748,6 +852,7 @@ mod tests {
             InstallOutcome::NeedsConfirm { token, .. } => {
                 mgr.confirm_install(&token, true).unwrap().unwrap()
             }
+            InstallOutcome::Blocked { name, .. } => panic!("unexpected block: {name}"),
         };
         mgr.set_allow_private(&id, true).unwrap();
         let mut items = serde_json::Map::new();
@@ -782,8 +887,8 @@ mod tests {
         .unwrap();
         fs::write(unpacked.join("cs.js"), "").unwrap();
         match mgr.prepare_install(&unpacked, true, false).unwrap() {
-            InstallOutcome::NeedsConfirm { hosts, .. } => {
-                assert!(hosts.iter().any(|h| h == "<all_urls>"));
+            InstallOutcome::NeedsConfirm { report, .. } => {
+                assert!(report.findings.iter().any(|f| f.rule == "broad host access <all_urls>"));
             }
             other => panic!("expected confirm, got {other:?}"),
         }
@@ -827,6 +932,7 @@ mod tests {
             InstallOutcome::NeedsConfirm { token, .. } => {
                 mgr.confirm_install(&token, true).unwrap().unwrap()
             }
+            InstallOutcome::Blocked { name, .. } => panic!("unexpected block: {name}"),
         };
         mgr.set_allow_private(&id, true).unwrap();
         drop(mgr);
@@ -841,6 +947,129 @@ mod tests {
         assert_eq!(wal.exists(), before_wal);
         assert_eq!(shm.exists(), before_shm);
         assert!(db.is_file());
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    fn scan_temp(tag: &str) -> PathBuf {
+        let data = std::env::temp_dir().join(format!("oxide-ext-scanmgr-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(&data).unwrap();
+        data
+    }
+
+    fn write_basic_manifest(dir: &Path, extra: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            format!(r#"{{"manifest_version":3,"name":"ScanMgr","version":"1"{extra}}}"#),
+        )
+        .unwrap();
+    }
+
+    fn installed_entries(data: &Path) -> Vec<String> {
+        let dir = data.join("extensions").join("installed");
+        fs::read_dir(&dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn blocked_extension_is_never_installed() {
+        let data = scan_temp("blocked");
+        let mut mgr = ExtensionManager::open(Some(data.clone()), true);
+        let src = data.join("evil");
+        write_basic_manifest(&src, "");
+        fs::write(src.join("icon.png"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        match mgr.prepare_install(&src, true, false).unwrap() {
+            InstallOutcome::Blocked { report, .. } => {
+                assert_eq!(report.verdict, scanner::ScanVerdict::Blocked);
+            }
+            other => panic!("expected blocked, got {other:?}"),
+        }
+        assert!(mgr.records().is_empty());
+        assert!(installed_entries(&data).is_empty(), "{:?}", installed_entries(&data));
+        // Nothing pending, so a crafted confirm cannot install it.
+        assert!(mgr.confirm_install("deadbeef", true).is_err());
+        assert!(mgr.records().is_empty());
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn warning_requires_explicit_install_anyway_and_cancel_cleans_staging() {
+        let data = scan_temp("warn");
+        let mut mgr = ExtensionManager::open(Some(data.clone()), true);
+        let src = data.join("warn");
+        write_basic_manifest(&src, "");
+        fs::write(src.join("bg.js"), "eval('1');").unwrap();
+        let token = match mgr.prepare_install(&src, true, false).unwrap() {
+            InstallOutcome::NeedsConfirm { token, report, .. } => {
+                assert_eq!(report.verdict, scanner::ScanVerdict::Warning);
+                assert!(report.findings.iter().any(|f| f.file == "bg.js" && f.rule == "eval()"));
+                token
+            }
+            other => panic!("expected review, got {other:?}"),
+        };
+        assert!(mgr.records().is_empty());
+        assert!(installed_entries(&data).iter().any(|n| n.starts_with(".staging-")));
+        // Wrong token cannot install.
+        assert!(mgr.confirm_install("0000", true).is_err());
+        assert!(mgr.records().is_empty());
+        // Cancel removes the staged copy.
+        assert!(mgr.confirm_install(&token, false).unwrap().is_none());
+        assert!(installed_entries(&data).is_empty(), "{:?}", installed_entries(&data));
+        assert!(mgr.records().is_empty());
+
+        // Accept installs exactly the reviewed staging copy.
+        let token = match mgr.prepare_install(&src, true, false).unwrap() {
+            InstallOutcome::NeedsConfirm { token, .. } => token,
+            other => panic!("expected review, got {other:?}"),
+        };
+        let id = mgr.confirm_install(&token, true).unwrap().unwrap();
+        assert!(is_safe_extension_id(&id));
+        assert_eq!(mgr.records().len(), 1);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn packaged_shell_script_is_blocked_via_crx() {
+        let data = scan_temp("crxsh");
+        let mut mgr = ExtensionManager::open(Some(data.clone()), true);
+        let src = data.join("pkg");
+        write_basic_manifest(&src, "");
+        fs::write(src.join("install.sh"), "echo hi\n").unwrap();
+        let zip = zip_directory(&src).unwrap();
+        let crx = build_crx3(b"scanner-test-key", &zip);
+        let crx_path = data.join("pkg.crx");
+        fs::write(&crx_path, crx).unwrap();
+        match mgr.prepare_install(&crx_path, false, false).unwrap() {
+            InstallOutcome::Blocked { report, .. } => {
+                assert!(report.findings.iter().any(|f| f.file == "install.sh"));
+            }
+            other => panic!("expected blocked, got {other:?}"),
+        }
+        // Same folder loaded unpacked only warns.
+        match mgr.prepare_install(&src, true, false).unwrap() {
+            InstallOutcome::NeedsConfirm { report, .. } => {
+                assert_eq!(report.verdict, scanner::ScanVerdict::Warning);
+            }
+            other => panic!("expected warning, got {other:?}"),
+        }
+        assert!(mgr.records().is_empty());
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn private_window_cannot_install_even_clean_extension() {
+        let data = scan_temp("priv");
+        let mut mgr = ExtensionManager::open(Some(data.clone()), true);
+        let src = data.join("clean");
+        write_basic_manifest(&src, "");
+        assert!(mgr.prepare_install(&src, true, true).is_err());
+        assert!(mgr.records().is_empty());
         let _ = fs::remove_dir_all(&data);
     }
 }
