@@ -1,26 +1,88 @@
+<p align="center">
+  <img src="assets/brand/banner.png" alt="Oxide {th}: a small desktop browser written in Rust" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/the-homemade/oxide/releases/tag/v0.1.5"><img alt="Release: v0.1.5 beta" src="https://img.shields.io/badge/release-v0.1.5%20beta-EE8434?style=for-the-badge&labelColor=2A1D14"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-D4A24C?style=for-the-badge&labelColor=2A1D14"></a>
+  <img alt="Platforms: Windows 10/11 primary, Linux and macOS secondary" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-8FA84B?style=for-the-badge&labelColor=2A1D14">
+  <img alt="Rust 1.89 or newer" src="https://img.shields.io/badge/rust-1.89%2B-BFA98F?style=for-the-badge&labelColor=2A1D14">
+  <a href="https://github.com/the-homemade/oxide/actions/workflows/ci.yml"><img alt="CI: GitHub Actions" src="https://img.shields.io/badge/CI-GitHub%20Actions-3A2A1D?style=for-the-badge&labelColor=2A1D14&color=54402E"></a>
+</p>
+
+<p align="center">
+  <a href="#download">Download</a> &middot;
+  <a href="#features">Features</a> &middot;
+  <a href="#extensions">Extensions</a> &middot;
+  <a href="#privacy">Privacy</a> &middot;
+  <a href="#build-from-source">Build</a> &middot;
+  <a href="#keyboard-shortcuts">Shortcuts</a> &middot;
+  <a href="#os-support">OS support</a>
+</p>
+
 # Oxide Browser
 
-Oxide is a small desktop web browser written in Rust. It uses [`tao`](https://crates.io/crates/tao) for windows and [`wry`](https://crates.io/crates/wry) to embed each platform's native webview. It does not ship its own rendering engine: pages are rendered by WebView2 on Windows, WKWebView on macOS and WebKitGTK on Linux.
+**Oxide** is a small desktop web browser written in Rust. It uses [`tao`](https://crates.io/crates/tao) for windows and [`wry`](https://crates.io/crates/wry) to embed each platform's native webview. It does not ship its own rendering engine: pages are rendered by WebView2 on Windows, WKWebView on macOS and WebKitGTK on Linux.
 
-MVP features: tabs (including a private window), an address bar that tells URLs from searches, bookmarks with a bookmarks bar, history with "most visited" tiles on New Tab, session restore, built-in ad and tracker blocking (EasyList + EasyPrivacy), downloads, a local password vault, and TOML settings.
+It is built around a dark warm autumn look, with **zero telemetry** and **no AI features**.
 
-Power-user layout features (no AI, no telemetry):
+<p align="center">
+  <img src="assets/brand/newtab.png" alt="Oxide New Tab page with the warm autumn theme, search box and shortcut tiles" width="100%">
+</p>
 
-- **Vertical Tabs** — switch the tab strip to a 232 px left sidebar (collapsible to a 52 px icon rail). Toggle in Settings → Appearance, the toolbar / `...` menu, or `Ctrl+Shift+V`.
-- **Split View** — show two tabs side by side, with a draggable divider, pane focus, Swap Panes, and Close Split. Toggle with the split toolbar button, the `...` menu, or `Ctrl+Shift+S`.
-- **Reader View** — distraction-free article view for `http://` / `https://` pages, with font, size, and column-width controls. Toggle with the book icon in the address bar or `Ctrl+Alt+R`.
-- **Passwords** — local encrypted vault (`oxide://passwords`) with a master password, auto-lock, generator, CSV import/export, and user-initiated autofill. Private windows cannot use the vault. Toggle with the `...` menu or `Ctrl+Shift+P`.
-- **Command Palette** — `Ctrl+K` (or the `...` menu) searches open tabs, browser actions, bookmarks, recent history, and themes, with URL/search fallbacks. Works on internal pages and live sites, including Split View and Vertical Tabs.
-- **Themes & `.tob` files** — Warm Autumn plus Midnight Slate, Forest Moss, Ember Rose, Nordic Dusk, and Parchment Light. Custom themes live in `themes/` as validated JSON `.tob` files and can be imported or exported from Settings → Appearance.
-- **Extensions** — Chrome `.crx` / unpacked MV2 & MV3 and Firefox `.xpi` / unpacked WebExtensions. Supported in v1: content scripts on `http://` and `https://` pages, isolated action popups, persistent `storage.local` / `storage.sync`, and i18n. `webRequest`, `declarativeNetRequest`, and background service workers are out of scope. Install from Settings → Extensions. Private windows cannot install extensions; extensions stay off in private windows unless you turn on **Allow in Private Windows**.
+> **Status:** early MVP, currently the **v0.1.5 beta**. Check the feature list below against what actually builds before relying on any of it.
 
-> **Status:** early MVP. Check the feature list below against what actually builds before relying on any of it.
+## Download
 
-## Branding
+The latest beta is [**v0.1.5**](https://github.com/the-homemade/oxide/releases/tag/v0.1.5).
 
-The product name is defined in one place, `src/brand.rs` (`BRAND_NAME`, currently `"Oxide"`), together with `BRAND_WORDMARK`, `BRAND_TAG`, `SCHEME` (`oxide`, used for `oxide://` internal pages) and `APP_DIR_NAME`. The small brand tag `{th}` (`BRAND_TAG`) is drawn in the **VCR OSD Mono** font, which is bundled at `assets/fonts/VCR_OSD_Mono.ttf`. The logo is `assets/logo.svg`.
+| Platform | Download |
+|---|---|
+| Windows x86_64 (primary target) | [`oxide-browser-0.1.5-windows-x86_64.zip`](https://github.com/the-homemade/oxide/releases/download/v0.1.5/oxide-browser-0.1.5-windows-x86_64.zip) |
+| Linux x86_64 | [`oxide-browser-0.1.5-linux-x86_64.tar.gz`](https://github.com/the-homemade/oxide/releases/download/v0.1.5/oxide-browser-0.1.5-linux-x86_64.tar.gz) |
+| Checksums | [`SHA256SUMS.txt`](https://github.com/the-homemade/oxide/releases/download/v0.1.5/SHA256SUMS.txt) |
 
-## Build & run
+Each archive contains the binary, `README.md`, `LICENSE`, and the `ui/` and `assets/` files the browser loads at runtime. Unpack it and run `oxide-browser` (Windows needs the WebView2 Runtime). You can also [build from source](#build-from-source).
+
+## Features
+
+| | |
+|---|---|
+| **Tabs and windows** | Tabs, including a private window, session restore, and reopening closed tabs. |
+| **Address bar** | Tells URLs from searches, with an optional HTTPS-only mode. |
+| **Bookmarks and history** | Bookmarks with a bookmarks bar, history, and "most visited" tiles on New Tab. |
+| **Ad and tracker blocking** | Built-in blocking with EasyList + EasyPrivacy. |
+| **Downloads** | Download tracking with collision-free file names. |
+| **Passwords** | Local encrypted vault (`oxide://passwords`) with a master password, auto-lock, generator, CSV import/export, and user-initiated autofill. Private windows cannot use the vault. |
+| **Vertical Tabs** | Switch the tab strip to a 232 px left sidebar, collapsible to a 52 px icon rail. Settings, the toolbar / `...` menu, or `Ctrl+Shift+V`. |
+| **Split View** | Two tabs side by side, with a draggable divider, pane focus, Swap Panes, and Close Split. Toolbar button, the `...` menu, or `Ctrl+Shift+S`. |
+| **Reader View** | Distraction-free article view for `http://` / `https://` pages, with font, size, and column-width controls. Book icon in the address bar or `Ctrl+Alt+R`. |
+| **Command Palette** | `Ctrl+K` (or the `...` menu) searches open tabs, browser actions, bookmarks, recent history, and themes, with URL/search fallbacks. |
+| **Right-click menu** | A themed context menu that changes with what you click: links, images, selected text, and editable fields. Includes navigation, reload, copy and editing actions, Save page as, Print, and View page source. |
+| **Themes and `.tob` files** | Warm Autumn plus Midnight Slate, Forest Moss, Ember Rose, Nordic Dusk, and Parchment Light. Custom themes live in `themes/` as validated JSON `.tob` files. |
+| **Extensions** | Chrome and Firefox WebExtensions, with a pre-install security scan. See [Extensions](#extensions). |
+| **Settings** | TOML settings in `config.toml`. |
+
+## Extensions
+
+Oxide supports Chrome `.crx` / unpacked MV2 & MV3 extensions and Firefox `.xpi` / unpacked WebExtensions.
+
+- **What works in v1:** content scripts on `http://` and `https://` pages, isolated action popups, persistent `storage.local` / `storage.sync`, and i18n.
+- **Out of scope:** `webRequest`, `declarativeNetRequest`, and background service workers.
+- **Installing:** install from Settings, Extensions, from a file or unpacked folder, or paste a Chrome Web Store or Firefox Add-ons URL. The install buttons on Chrome Web Store and Firefox Add-ons pages install into Oxide and open Oxide's own review flow instead of Microsoft Edge's install dialog.
+- **Security scan:** before anything is installed, Oxide's extension scanner checks the package for malicious or risky files. The review popup shows the result as **Clean**, **Warning** (you can choose "Install anyway"), or **Blocked** (the extension cannot be installed).
+- **Private windows:** private windows cannot install extensions, including from store pages. Extensions stay off in private windows unless you turn on **Allow in Private Windows**.
+- **Toolbar:** the puzzle-piece button lists enabled extensions; pin up to six.
+
+## Privacy
+
+- **Zero telemetry.** Oxide sends no usage data or analytics. Logging is local only (stderr).
+- **No AI features.**
+- **Ad and tracker blocking** uses EasyList and EasyPrivacy, cached locally. Filter lists are refreshed at most once a day. See [OS support](#os-support) for where network-level blocking works.
+- **Passwords** stay in a local encrypted vault (Argon2id + AES-256-GCM).
+- **Private windows** do not write history or session data.
+
+## Build from source
 
 Requirements: Rust **1.89** or newer (`rust-version` in `Cargo.toml`), plus the platform webview described below. The locked dependencies currently need at least 1.89 (`uuid` 1.29 as a dev-dependency; `icu_*` 2.4 needs 1.88). If the build fails with "requires rustc …", update to a current stable toolchain.
 
@@ -52,15 +114,27 @@ Downloads go to the system Downloads folder.
 | `Ctrl+T` | New tab |
 | `Ctrl+W` | Close tab |
 | `Ctrl+Shift+T` | Reopen closed tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+1` ... `Ctrl+9` | Switch to tab by number |
+| `Ctrl+Shift+N` | New private window |
+| `Ctrl+L` | Focus address bar |
+| `Ctrl+R` / `F5` | Reload |
+| `Alt+Left` / `Alt+Right` | Back / forward |
+| `Ctrl+F` / `F3` | Find in page |
+| `Ctrl+D` | Bookmark the current page |
+| `Ctrl+Shift+B` | Show / hide bookmarks bar |
+| `Ctrl+Shift+O` | Bookmarks |
+| `Ctrl+H` | History |
+| `Ctrl+J` | Downloads |
+| `Ctrl+Shift+P` | Passwords |
+| `Ctrl+K` | Command Palette |
 | `Ctrl+Shift+V` | Toggle Vertical Tabs |
 | `Ctrl+Shift+S` | Toggle Split View |
 | `Ctrl+Alt+R` | Toggle Reader View |
-| `Ctrl+Shift+B` | Show / hide bookmarks bar |
-| `Ctrl+L` | Focus address bar |
-| `Ctrl+F` | Find in page |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
 | `Ctrl+,` | Settings |
-| `Ctrl+Shift+P` | Passwords |
-| `Ctrl+K` | Command Palette |
+
+
 
 ## OS support
 
@@ -86,6 +160,25 @@ git push origin v0.1.0
 ```
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) then builds `oxide-browser` in `--release` mode for Windows (`x86_64-pc-windows-msvc`) and Linux (`x86_64-unknown-linux-gnu`). Each archive contains the binary, `README.md`, `LICENSE`, the `ui/` and `assets/` files the browser loads at runtime, and a `SHA256SUMS.txt`. The workflow publishes a GitHub Release with `oxide-browser-<version>-windows-x86_64.zip`, `oxide-browser-<version>-linux-x86_64.tar.gz`, and a combined `SHA256SUMS.txt`. Running the Release workflow from the Actions tab (`workflow_dispatch`) builds the same archives and uploads them as workflow artifacts without creating a GitHub Release.
+
+## Branding
+
+The product name is defined in one place, `src/brand.rs` (`BRAND_NAME`, currently `"Oxide"`), together with `BRAND_WORDMARK`, `BRAND_TAG`, `SCHEME` (`oxide`, used for `oxide://` internal pages) and `APP_DIR_NAME`. The small brand tag `{th}` (`BRAND_TAG`) is drawn in the **VCR OSD Mono** font, which is bundled at `assets/fonts/VCR_OSD_Mono.ttf`. The other bundled fonts are Inter and Space Grotesk.
+
+| Asset | Path |
+|---|---|
+| Logo (autumn Oxide leaf + `{th}`) | [`assets/logo.svg`](assets/logo.svg) |
+| README banner | [`assets/brand/banner.svg`](assets/brand/banner.svg), [`assets/brand/banner.png`](assets/brand/banner.png) |
+
+The default Warm Autumn palette:
+
+| Token | Color | Token | Color |
+|---|---|---|---|
+| Background | `#1E1510` | Text | `#F4E8D8` |
+| Surface | `#2A1D14` | Muted | `#BFA98F` |
+| Surface 2 | `#3A2A1D` | Accent | `#EE8434` |
+| Deep | `#150E0A` | Accent 2 | `#D4A24C` |
+| Border | `#54402E` | Olive | `#8FA84B` |
 
 ## Modules
 
@@ -166,3 +259,17 @@ Extension action popups use a separate borderless window and `WebContext`. They 
 
 - **Rust version:** the crate requires Rust 1.89 or newer. Use a current stable toolchain.
 - **`AdblockEngine` is not `Send`/`Sync`.** `adblock` 0.13 is built with its default `single-thread` feature. Code that puts it in an `Arc<Mutex<_>>` or moves it to another thread will not compile; keep it on the UI thread, e.g. in an `Rc<RefCell<_>>`. Alternatively, disable that feature in `Cargo.toml`: `adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }`. The crate's README says this makes `Engine` `Send + Sync`.
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a pull request, run `cargo test`, `cargo clippy`, and `node --check ui/chrome.js`. CI builds and tests on Linux and Windows. Please keep changes free of telemetry and AI features.
+
+## License
+
+Oxide is released under the [MIT License](LICENSE).
+
+---
+
+<p align="center">
+  <sub>Oxide <code>{th}</code> &middot; a <code>{th}</code> project &middot; made by <code>{the homemade}</code></sub>
+</p>
