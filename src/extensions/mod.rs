@@ -630,6 +630,13 @@ fn icon_data_url(root: &Path, rel: &str) -> Option<String> {
 }
 
 /// Native file picker for `.crx` / `.xpi`.
+///
+/// Blocks the calling thread until the dialog closes. On Linux the `gtk3`
+/// backend of `rfd` queues the dialog on GLib's default main context and waits
+/// on a channel, so calling this from the `tao` GTK main thread (inside an
+/// event callback) deadlocks: the main loop can never run the queued dialog.
+/// Call it from a background thread and deliver the result through the event
+/// loop proxy instead.
 pub fn pick_extension_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter("Browser extensions", &["crx", "xpi"])
@@ -638,6 +645,9 @@ pub fn pick_extension_file() -> Option<PathBuf> {
 }
 
 /// Native folder picker for unpacked extensions.
+///
+/// Same threading rule as [`pick_extension_file`]: never call it synchronously
+/// from the `tao` main thread on Linux.
 pub fn pick_unpacked_folder() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("Load unpacked extension")

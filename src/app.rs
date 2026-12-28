@@ -67,6 +67,13 @@ pub enum UserEvent {
         window: WindowId,
         opened_at: Instant,
     },
+    /// Extension install picker (`.crx` / `.xpi` file or unpacked folder)
+    /// closed on its background thread. `path` is `None` when cancelled.
+    ExtensionPickerDone {
+        window: WindowId,
+        unpacked: bool,
+        path: Option<PathBuf>,
+    },
 }
 
 /// Shared state used by every window.
@@ -270,6 +277,10 @@ pub struct App {
     exit_requested: bool,
     filter_stop: Arc<AtomicBool>,
     filter_updates_started: bool,
+    /// True while an extension install file/folder picker is open. Cleared when
+    /// the result is handled on the event loop (pick or cancel), or by the
+    /// picker thread if the dialog panics or the thread cannot be spawned.
+    extension_picker_open: Arc<AtomicBool>,
     adblock_persist: bool,
 }
 
@@ -522,6 +533,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
         exit_requested: false,
         filter_stop,
         filter_updates_started,
+        extension_picker_open: Arc::new(AtomicBool::new(false)),
         adblock_persist: !start_private,
     };
 
@@ -550,6 +562,13 @@ pub fn run(start_private: bool) -> Result<(), String> {
             Event::UserEvent(UserEvent::Host(h)) => app.on_host_event(target, h),
             Event::UserEvent(UserEvent::PopupFocusRecheck { window, opened_at }) => {
                 app.on_popup_focus_recheck(window, opened_at);
+            }
+            Event::UserEvent(UserEvent::ExtensionPickerDone {
+                window,
+                unpacked,
+                path,
+            }) => {
+                app.on_extension_picker_done(window, unpacked, path);
             }
             Event::UserEvent(UserEvent::ReaderImagesReady { window, tab, article }) => {
                 app.apply_reader_article(window, tab, article);
@@ -3644,6 +3663,12 @@ pub fn overlay_opens_fresh(was_open: bool, now_open: bool) -> bool {
     now_open && !was_open
 }
 
+/// A picked extension path may only be installed into a window that still
+/// exists and is not private.
+pub fn extension_picker_target_ok(window_exists: bool, private: bool) -> bool {
+    window_exists && !private
+}
+
 impl App {
     fn toast(&mut self, wid: WindowId, message: &str) {
         if let Some(w) = self.windows.get_mut(&wid) {
@@ -3735,19 +3760,83 @@ impl App {
             self.toast(wid, "Extensions cannot be installed from a private window");
             return;
         }
-        let picked = if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
-            PathBuf::from(p)
-        } else if unpacked {
-            match pick_unpacked_folder() {
-                Some(p) => p,
-                None => return,
-            }
-        } else {
-            match pick_extension_file() {
-                Some(p) => p,
-                None => return,
-            }
+        if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
+            self.install_extension_from_path(wid, PathBuf::from(p), unpacked);
+            return;
+        }
+        // No path: show the native picker on a background thread. Calling the
+        // blocking `rfd` dialog here, inside the `tao` event callback, deadlocks
+        // the GTK main loop on Linux (see `pick_extension_file`).
+        if self
+            .extension_picker_open
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            tracing::debug!("extension picker already open; ignoring request");
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let guard = Arc::clone(&self.extension_picker_open);
+        let spawned = std::thread::Builder::new()
+            .name("extension-picker".into())
+            .spawn(move || {
+                let picked = std::panic::catch_unwind(|| {
+                    if unpacked {
+                        pick_unpacked_folder()
+                    } else {
+                        pick_extension_file()
+                    }
+                });
+                let path = match picked {
+                    Ok(path) => path,
+                    Err(_) => {
+                        // Dialog failed: unlock so the user can try again.
+                        guard.store(false, Ordering::Release);
+                        None
+                    }
+                };
+                let _ = proxy.send_event(UserEvent::ExtensionPickerDone {
+                    window: wid,
+                    unpacked,
+                    path,
+                });
+            });
+        if let Err(e) = spawned {
+            self.extension_picker_open.store(false, Ordering::Release);
+            tracing::warn!(error = %e, "could not start extension picker thread");
+            self.toast(wid, "Could not open the file picker");
+        }
+    }
+
+    fn on_extension_picker_done(&mut self, wid: WindowId, unpacked: bool, path: Option<PathBuf>) {
+        // Normally already cleared by the picker thread; make sure a lost or
+        // failed thread can never leave the picker locked.
+        self.extension_picker_open.store(false, Ordering::Release);
+        let Some(path) = path else {
+            return;
         };
+        // The window may have closed, or turned out to be private, while the
+        // dialog was open.
+        let target_ok = self
+            .windows
+            .get(&wid)
+            .map(|w| extension_picker_target_ok(true, w.private))
+            .unwrap_or(false);
+        if !target_ok {
+            if self.windows.contains_key(&wid) {
+                self.toast(wid, "Extensions cannot be installed from a private window");
+            }
+            return;
+        }
+        self.install_extension_from_path(wid, path, unpacked);
+    }
+
+    fn install_extension_from_path(&mut self, wid: WindowId, picked: PathBuf, unpacked: bool) {
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(true);
+        if private {
+            self.toast(wid, "Extensions cannot be installed from a private window");
+            return;
+        }
         match self.shared.extensions.prepare_install(&picked, unpacked, private) {
             Ok(InstallOutcome::Installed { id }) => {
                 tracing::info!(%id, "extension installed");
@@ -4519,6 +4608,27 @@ mod tests {
         assert!(src.contains("state.private && !e.allow_private"));
         assert!(src.contains("data-ext-remove"));
         assert!(src.contains("confirmModal(\"Remove extension\""));
+    }
+
+    #[test]
+    fn extension_picker_result_requires_existing_non_private_window() {
+        assert!(extension_picker_target_ok(true, false));
+        assert!(!extension_picker_target_ok(true, true));
+        assert!(!extension_picker_target_ok(false, false));
+        assert!(!extension_picker_target_ok(false, true));
+    }
+
+    #[test]
+    fn extension_pickers_are_not_called_synchronously_from_install() {
+        let src = include_str!("app.rs");
+        let start = src.find("fn install_extension(").expect("install_extension");
+        let end = src[start..].find("fn on_extension_picker_done(").expect("picker done") + start;
+        let body = &src[start..end];
+        assert!(body.contains("thread::Builder::new()"));
+        assert!(body.contains("compare_exchange(false, true"));
+        let spawn = body.find(".spawn(move ||").expect("picker thread");
+        assert!(body.find("pick_unpacked_folder()").unwrap() > spawn);
+        assert!(body.find("pick_extension_file()").unwrap() > spawn);
     }
 }
 
