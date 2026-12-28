@@ -461,6 +461,22 @@ pub enum HostEvent {
     StoreInstallRequested { window: WindowId, tab: u64, url: String },
     /// Reader extraction JSON from a tab webview.
     ReaderExtracted { window: WindowId, tab: u64, payload: String, generation: u64 },
+    /// A tab webview asked for a context menu (right-click). Coordinates are
+    /// window-relative logical pixels. Page strings are untrusted.
+    PageContextMenu {
+        window: WindowId,
+        tab: u64,
+        x: f64,
+        y: f64,
+        page_url: String,
+        link_url: Option<String>,
+        image_url: Option<String>,
+        selection: String,
+        editable: bool,
+    },
+    /// The user clicked, scrolled, or pressed a key inside a tab webview while a
+    /// page context menu may be open.
+    PageContextDismiss { window: WindowId },
 }
 
 pub type EventSink = dyn Fn(HostEvent) + Send + Sync + 'static;
@@ -662,6 +678,64 @@ fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
         background: (u8, u8, u8, u8),
         initialization_scripts: &[String],
     ) -> wry::Result<WebView> {
+        self.build_tab_inner(
+            context,
+            tab,
+            url,
+            window_id,
+            private,
+            sink,
+            hooks,
+            download_dir,
+            background,
+            initialization_scripts,
+            false,
+        )
+    }
+
+    /// Creates a "View page source" tab webview that serves its document from
+    /// memory through the oxide-src custom scheme. **No IPC handler is attached.**
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_view_source_tab(
+        &self,
+        context: &mut WebContext,
+        tab: u64,
+        url: &str,
+        window_id: WindowId,
+        private: bool,
+        sink: Arc<EventSink>,
+        background: (u8, u8, u8, u8),
+    ) -> wry::Result<WebView> {
+        self.build_tab_inner(
+            context,
+            tab,
+            url,
+            window_id,
+            private,
+            sink,
+            RequestHooks::default(),
+            PathBuf::new(),
+            background,
+            &[],
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_tab_inner(
+        &self,
+        context: &mut WebContext,
+        tab: u64,
+        url: &str,
+        window_id: WindowId,
+        private: bool,
+        sink: Arc<EventSink>,
+        hooks: RequestHooks,
+        download_dir: PathBuf,
+        background: (u8, u8, u8, u8),
+        initialization_scripts: &[String],
+        view_source: bool,
+    ) -> wry::Result<WebView> {
         let s1 = sink.clone();
         let s2 = sink.clone();
         let s3 = sink.clone();
@@ -676,6 +750,15 @@ fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
             .with_clipboard(true)
             .with_devtools(cfg!(debug_assertions))
             .with_navigation_handler(move |target| {
+                if view_source {
+                    // A view-source tab only ever shows its own in-memory document.
+                    let allowed = crate::context_menu::is_view_source_url(&target)
+                        || target.trim().eq_ignore_ascii_case("about:blank");
+                    if !allowed {
+                        tracing::debug!(url = %target, "blocked navigation in a view-source tab");
+                    }
+                    return allowed;
+                }
                 // Store-page hook: the store's own install button navigates to a
                 // sentinel URL. Cancel it and let the app decide (it checks the
                 // tab's committed host and private state) whether to start the
@@ -690,7 +773,8 @@ fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
                 }
                 // Pages must not navigate themselves into the internal UI origin
                 // or an extension origin.
-                let blocked = tab_navigation_blocked(&target);
+                let blocked = tab_navigation_blocked(&target)
+                    || crate::context_menu::is_view_source_url(&target);
                 if blocked {
                     tracing::warn!(url = %target, "blocked page navigation to internal or extension scheme");
                 }
@@ -698,6 +782,13 @@ fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
             });
         for script in initialization_scripts {
             builder = builder.with_initialization_script(script);
+        }
+        let mut builder = builder;
+        if view_source {
+            builder = builder.with_custom_protocol(
+                crate::context_menu::VIEW_SOURCE_SCHEME.to_string(),
+                move |_id, request| crate::context_menu::handle_view_source_request(&request),
+            );
         }
         let builder = builder
             .with_on_page_load_handler(move |ev, url| {
@@ -738,7 +829,8 @@ fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
         let view = self.attach(builder)?;
         platform::attach_shortcuts(&view, window_id);
         platform::attach_tab_focus(&view, window_id, tab, sink.clone());
-        platform::install_request_blocking(&view, tab, window_id, sink, hooks);
+        platform::install_request_blocking(&view, tab, window_id, sink.clone(), hooks);
+        platform::attach_tab_context_menu(&view, window_id, tab, sink);
         Ok(view)
     }
 
@@ -1046,6 +1138,21 @@ fn deliver_shortcut(window: WindowId, s: Shortcut) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
+/// Stops tracking a tab webview's native window for page-menu dismissal.
+/// Call before dropping the view.
+pub fn forget_tab_context_menu(view: &WebView) {
+    #[cfg(target_os = "windows")]
+    platform::forget_tab_hwnd(view);
+    #[cfg(not(target_os = "windows"))]
+    let _ = view;
+}
+
+/// Removes the native mouse hook used to dismiss page menus (Windows only).
+pub fn unhook_tab_context_menu_mouse() {
+    #[cfg(target_os = "windows")]
+    platform::unhook_mouse_hook();
+}
+
 // Platform hooks
 // ---------------------------------------------------------------------------------------------
 
@@ -1118,6 +1225,100 @@ mod platform {
         _hooks: RequestHooks,
     ) {
         // wry exposes no per-request hook on WebKitGTK; cosmetic filtering is applied after load.
+    }
+
+    /// Replaces the stock WebKitGTK context menu with the Oxide menu.
+    pub fn attach_tab_context_menu(view: &WebView, window: WindowId, tab: u64, sink: Arc<EventSink>) {
+        use webkit2gtk::{HitTestResultExt, WebViewExt};
+        let widget = view.webview();
+        let menu_widget = widget.clone();
+        let menu_sink = sink.clone();
+        widget.connect_context_menu(move |wv, _menu, event, hit| {
+            use javascriptcore::ValueExt;
+            let (ox, oy) = menu_widget
+                .toplevel()
+                .and_then(|top| menu_widget.translate_coordinates(&top, 0, 0))
+                .unwrap_or((0, 0));
+            let (cx, cy) = event.coords().unwrap_or((12.0, 12.0));
+            let link_url = if hit.context_is_link() {
+                hit.link_uri().map(|u| u.to_string())
+            } else {
+                None
+            };
+            let image_url = if hit.context_is_image() {
+                hit.image_uri().map(|u| u.to_string())
+            } else {
+                None
+            };
+            let editable = hit.context_is_editable();
+            let page_url = wv.uri().map(|u| u.to_string()).unwrap_or_default();
+            let x = ox as f64 + cx;
+            let y = oy as f64 + cy;
+            let probe_sink = menu_sink.clone();
+            let emit = move |selection: String, probe_editable: bool| {
+                probe_sink(HostEvent::PageContextMenu {
+                    window,
+                    tab,
+                    x,
+                    y,
+                    page_url: page_url.clone(),
+                    link_url: link_url.clone(),
+                    image_url: image_url.clone(),
+                    selection,
+                    editable: editable || probe_editable,
+                });
+            };
+            // Selection text is not exposed by the hit test; ask the page.
+            let fallback = std::rc::Rc::new(std::cell::RefCell::new(Some(emit)));
+            let fallback_cb = fallback.clone();
+            wv.run_javascript(
+                crate::context_menu::SELECTION_PROBE_JS,
+                None::<&webkit2gtk::gio::Cancellable>,
+                move |result| {
+                    let Some(emit) = fallback_cb.borrow_mut().take() else { return };
+                    let mut selection = String::new();
+                    let mut probe_editable = false;
+                    if let Ok(js) = result {
+                        if let Some(value) = js.js_value() {
+                            let raw = value.to_str().to_string();
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                selection = v.get("selection").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                                probe_editable = v.get("editable").and_then(|s| s.as_bool()).unwrap_or(false);
+                            }
+                        }
+                    }
+                    emit(selection, probe_editable);
+                },
+            );
+            // If the selection probe never calls back (hung or crashed web
+            // process), still show the menu without a selection.
+            let fallback_timer = fallback.clone();
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(750), move || {
+                if let Some(emit) = fallback_timer.borrow_mut().take() {
+                    emit(String::new(), false);
+                }
+            });
+            // Suppress the default WebKitGTK menu.
+            true
+        });
+        // Any click or scroll inside the page dismisses an open page menu. The
+        // right-click that opens the menu arrives before `context-menu`, so it is
+        // harmless.
+        let dismiss_sink = sink.clone();
+        widget.connect_button_press_event(move |_, _| {
+            dismiss_sink(HostEvent::PageContextDismiss { window });
+            gtk::glib::Propagation::Proceed
+        });
+        let scroll_sink = sink.clone();
+        widget.connect_scroll_event(move |_, _| {
+            scroll_sink(HostEvent::PageContextDismiss { window });
+            gtk::glib::Propagation::Proceed
+        });
+        let key_sink = sink;
+        widget.connect_key_press_event(move |_, _| {
+            key_sink(HostEvent::PageContextDismiss { window });
+            gtk::glib::Propagation::Proceed
+        });
     }
 }
 
@@ -1298,6 +1499,219 @@ mod platform {
             tracing::warn!(error = %e, "could not install WebView2 request filter");
         }
     }
+
+    // -------------------------------------------------------------------------------------
+    // Custom page context menu (WebView2 ContextMenuRequested)
+    // -------------------------------------------------------------------------------------
+
+    struct TabHwnd {
+        hwnd: isize,
+        window: WindowId,
+        sink: Arc<EventSink>,
+    }
+
+    thread_local! {
+        static TAB_HWNDS: std::cell::RefCell<Vec<TabHwnd>> = const { std::cell::RefCell::new(Vec::new()) };
+        static MOUSE_HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Forgets a tab's container window so the mouse hook never matches a
+    /// closed (or later reused) HWND.
+    pub fn forget_tab_hwnd(view: &WebView) {
+        if let Some(hwnd) = controller_hwnd(view) {
+            let key = hwnd.0 as isize;
+            TAB_HWNDS.with(|t| t.borrow_mut().retain(|e| e.hwnd != key));
+        }
+    }
+
+    /// Removes the thread mouse hook installed for page-menu dismissal.
+    pub fn unhook_mouse_hook() {
+        use windows::Win32::UI::WindowsAndMessaging::{HHOOK, UnhookWindowsHookEx};
+        let h = MOUSE_HOOK.with(|c| c.replace(0));
+        if h != 0 {
+            // SAFETY: `h` is the hook handle returned by SetWindowsHookExW on this thread.
+            let _ = unsafe { UnhookWindowsHookEx(HHOOK(h as *mut _)) };
+        }
+    }
+
+    fn controller_hwnd(view: &WebView) -> Option<windows::Win32::Foundation::HWND> {
+        let mut hwnd = windows::Win32::Foundation::HWND::default();
+        // SAFETY: COM getter with a valid out-pointer.
+        unsafe { view.controller().ParentWindow(&mut hwnd) }.ok()?;
+        Some(hwnd)
+    }
+
+    fn pwstr_getter(
+        f: impl FnOnce(*mut windows::core::PWSTR) -> windows::core::Result<()>,
+    ) -> String {
+        let mut p = windows::core::PWSTR::null();
+        if f(&mut p).is_ok() {
+            take_pwstr(p)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Replaces the stock WebView2 (Edge) context menu with the Oxide menu.
+    pub fn attach_tab_context_menu(view: &WebView, window: WindowId, tab: u64, sink: Arc<EventSink>) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_11, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND,
+            COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE,
+        };
+        use webview2_com::ContextMenuRequestedEventHandler;
+        use windows::core::Interface;
+        use windows::Win32::Foundation::POINT;
+
+        if let Some(hwnd) = controller_hwnd(view) {
+            TAB_HWNDS.with(|t| {
+                t.borrow_mut().push(TabHwnd { hwnd: hwnd.0 as isize, window, sink: sink.clone() })
+            });
+            install_mouse_hook();
+        }
+
+        let controller = view.controller();
+        let core = view.webview();
+        let Ok(core11) = core.cast::<ICoreWebView2_11>() else {
+            tracing::warn!("WebView2 runtime too old for ContextMenuRequested; keeping default menu");
+            return;
+        };
+        let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else { return Ok(()) };
+            // Suppress the default Edge menu no matter what happens below.
+            // SAFETY: COM setter on live args.
+            unsafe { args.SetHandled(true)? };
+
+            let mut pt = POINT::default();
+            // SAFETY: COM getter with a valid out-pointer.
+            let _ = unsafe { args.Location(&mut pt) };
+            let mut scale = 1.0f64;
+            // SAFETY: COM getter with a valid out-pointer.
+            if let Ok(c3) = controller.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller3>() {
+                let mut s = 0.0f64;
+                if unsafe { c3.RasterizationScale(&mut s) }.is_ok() && s > 0.0 {
+                    scale = s;
+                }
+            }
+            let mut bounds = windows::Win32::Foundation::RECT::default();
+            // SAFETY: COM getter with a valid out-pointer.
+            let _ = unsafe { controller.Bounds(&mut bounds) };
+            let x = (bounds.left + pt.x) as f64 / scale;
+            let y = (bounds.top + pt.y) as f64 / scale;
+
+            let mut link_url = None;
+            let mut image_url = None;
+            let mut selection = String::new();
+            let mut editable = false;
+            let mut page_url = String::new();
+            // SAFETY: COM getters on the live target object.
+            unsafe {
+                if let Ok(target) = args.ContextMenuTarget() {
+                    let mut flag = windows::core::BOOL::default();
+                    if target.IsEditable(&mut flag).is_ok() {
+                        editable = flag.as_bool();
+                    }
+                    page_url = pwstr_getter(|p| target.PageUri(p));
+                    let mut has = windows::core::BOOL::default();
+                    if target.HasLinkUri(&mut has).is_ok() && has.as_bool() {
+                        link_url = Some(pwstr_getter(|p| target.LinkUri(p)));
+                    }
+                    let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
+                    let _ = target.Kind(&mut kind);
+                    let mut has_src = windows::core::BOOL::default();
+                    if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE
+                        && target.HasSourceUri(&mut has_src).is_ok()
+                        && has_src.as_bool()
+                    {
+                        image_url = Some(pwstr_getter(|p| target.SourceUri(p)));
+                    }
+                    let mut has_sel = windows::core::BOOL::default();
+                    if target.HasSelection(&mut has_sel).is_ok() && has_sel.as_bool() {
+                        selection = pwstr_getter(|p| target.SelectionText(p));
+                    }
+                }
+            }
+            sink(HostEvent::PageContextMenu {
+                window,
+                tab,
+                x,
+                y,
+                page_url,
+                link_url,
+                image_url,
+                selection,
+                editable,
+            });
+            Ok(())
+        }));
+        let mut token = 0i64;
+        // SAFETY: COM event registration on the UI thread.
+        if let Err(e) = unsafe { core11.add_ContextMenuRequested(&handler, &mut token) } {
+            tracing::warn!(error = %e, "could not install custom context menu");
+        }
+    }
+
+    /// Thread mouse hook: dismisses an open page menu when the user clicks or
+    /// scrolls inside a tab webview (the page keeps focus semantics otherwise).
+    fn install_mouse_hook() {
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_MOUSE};
+        if MOUSE_HOOK.with(|h| h.get()) != 0 {
+            return;
+        }
+        // SAFETY: installing a thread-local hook (dwThreadId = current thread) needs no module.
+        let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        match unsafe { SetWindowsHookExW(WH_MOUSE, Some(mouse_hook_proc), None, thread) } {
+            Ok(h) => MOUSE_HOOK.with(|c| c.set(h.0 as isize)),
+            Err(e) => tracing::debug!(error = %e, "could not install mouse hook"),
+        }
+    }
+
+    unsafe extern "system" fn mouse_hook_proc(
+        code: i32,
+        wparam: windows::Win32::Foundation::WPARAM,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        use windows::Win32::UI::WindowsAndMessaging::CallNextHookEx;
+        // A panic must never unwind across the FFI boundary.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mouse_hook_dismiss(code, wparam, lparam);
+        }));
+        // SAFETY: chaining to the next hook.
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }
+
+    fn mouse_hook_dismiss(
+        code: i32,
+        wparam: windows::Win32::Foundation::WPARAM,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsChild, MOUSEHOOKSTRUCT, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+            WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+        };
+        if code >= 0 && lparam.0 != 0 {
+            let msg = wparam.0 as u32;
+            if matches!(
+                msg,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+            ) {
+                // SAFETY: for WH_MOUSE, lparam points to a MOUSEHOOKSTRUCT.
+                let info = unsafe { &*(lparam.0 as *const MOUSEHOOKSTRUCT) };
+                let target = info.hwnd;
+                let hit = TAB_HWNDS.with(|t| {
+                    t.borrow()
+                        .iter()
+                        .find(|e| {
+                            let parent = windows::Win32::Foundation::HWND(e.hwnd as *mut _);
+                            parent == target || unsafe { IsChild(parent, target) }.as_bool()
+                        })
+                        .map(|e| (e.window, e.sink.clone()))
+                });
+                if let Some((window, sink)) = hit {
+                    sink(HostEvent::PageContextDismiss { window });
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -1322,6 +1736,8 @@ mod platform {
         _hooks: RequestHooks,
     ) {
     }
+
+    pub fn attach_tab_context_menu(_view: &WebView, _window: WindowId, _tab: u64, _sink: Arc<EventSink>) {}
 }
 
 /// True when requests can be blocked before they load on this platform.
@@ -1339,6 +1755,34 @@ pub fn log_blocking_support() {
              on this OS only cosmetic (element-hiding) rules are applied by script injection"
         );
     }
+}
+
+/// Shows the engine's native "Save as" dialog for a tab, when available.
+/// Returns false when the platform has no such dialog (callers fall back to
+/// saving the page HTML themselves).
+#[cfg(target_os = "windows")]
+pub fn show_native_save_as(view: &WebView) -> bool {
+    use wry::WebViewExtWindows;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_25;
+    use webview2_com::ShowSaveAsUICompletedHandler;
+    use windows::core::Interface;
+    let Ok(wv) = view.webview().cast::<ICoreWebView2_25>() else {
+        return false;
+    };
+    let handler = ShowSaveAsUICompletedHandler::create(Box::new(|result, _status| {
+        if let Err(e) = result {
+            tracing::debug!(error = %e, "Save As UI failed");
+        }
+        Ok(())
+    }));
+    // SAFETY: COM call on the UI thread that owns the webview.
+    unsafe { wv.ShowSaveAsUI(&handler) }.is_ok()
+}
+
+/// See the Windows version.
+#[cfg(not(target_os = "windows"))]
+pub fn show_native_save_as(_view: &WebView) -> bool {
+    false
 }
 
 #[cfg(test)]

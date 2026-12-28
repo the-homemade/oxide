@@ -804,6 +804,9 @@
       case "ThemeDuplicated":
         if (ev.theme) openThemeEditor(ev.theme);
         break;
+      case "PageContextMenu":
+        showPageContextMenu(ev);
+        return;
       case "OverlayClosed":
         closeChromeOverlays(false);
         return;
@@ -1529,6 +1532,9 @@
         if (p.data_id) sel += '[data-id="' + cssEscape(p.data_id) + '"]';
         if (p.data_group) sel += '[data-group="' + cssEscape(p.data_group) + '"]';
         if (p.data_color) sel += '[data-color="' + cssEscape(p.data_color) + '"]';
+        // Page context menu items share data-ctx and the menu token in data-id;
+        // data-action tells them apart.
+        if (p.data_ctx === "page-action" && p.data_action) sel += '[data-action="' + cssEscape(p.data_action) + '"]';
         const ctx = root.querySelector(sel);
         if (ctx) return ctx;
       }
@@ -2628,8 +2634,95 @@
       togglePopover(pop, btn, align);
     });
   }
+  // Custom Oxide right-click menu for tab pages. Rust builds the item list and
+  // sends it here; the menu is painted by the floating popup over the live page.
+  let pageMenuToken = null;
+  let lastPageMenuKey = "";
+  let lastPageMenuAt = 0;
+  const PAGE_MENU_ICONS = {
+    "back": "i-back", "forward": "i-forward", "reload": "i-reload",
+    "open-link-new-tab": "i-external", "copy-link": "i-copy",
+    "open-image-new-tab": "i-external", "copy-image": "i-copy",
+    "cut": "i-edit", "copy": "i-copy", "paste": "i-copy", "select-all": "i-file",
+    "search-selection": "i-search", "save-page": "i-download", "print": "i-file",
+    "view-source": "i-globe", "inspect": "i-settings"
+  };
+  function showPageContextMenu(ev) {
+    const token = Number(ev && ev.token);
+    if (!Number.isFinite(token)) return;
+    // Rust delivers each chrome event twice (`__OXIDE_EVENT__` and the `oxide` CustomEvent).
+    const now = Date.now();
+    if (String(token) === lastPageMenuKey && now - lastPageMenuAt < 250) return;
+    lastPageMenuKey = String(token);
+    lastPageMenuAt = now;
+    closePopovers();
+    const m = $("#ctx-menu");
+    m.textContent = "";
+    m.classList.add("page-ctx");
+    m.setAttribute("aria-label", "Page menu");
+    const items = Array.isArray(ev.items) ? ev.items : [];
+    items.forEach((it) => {
+      if (!it || typeof it !== "object") return;
+      if (it.kind === "separator") {
+        const sep = document.createElement("div");
+        sep.className = "menu-sep";
+        sep.setAttribute("role", "separator");
+        m.appendChild(sep);
+        return;
+      }
+      if (it.kind !== "item" || typeof it.action !== "string") return;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "menu-item";
+      b.setAttribute("role", "menuitem");
+      b.dataset.ctx = "page-action";
+      b.dataset.action = it.action;
+      b.dataset.id = String(token);
+      const icon = PAGE_MENU_ICONS[it.action];
+      if (icon) {
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("class", "icon");
+        const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+        use.setAttribute("href", "#" + icon);
+        svg.appendChild(use);
+        b.appendChild(svg);
+      }
+      const label = document.createElement("span");
+      // Untrusted page text (e.g. the selection) is only ever set as text.
+      label.textContent = typeof it.label === "string" ? it.label : "";
+      b.appendChild(label);
+      if (typeof it.shortcut === "string" && it.shortcut) {
+        const kbd = document.createElement("kbd");
+        kbd.textContent = it.shortcut;
+        b.appendChild(kbd);
+      }
+      if (it.disabled) {
+        b.disabled = true;
+        b.setAttribute("aria-disabled", "true");
+      }
+      m.appendChild(b);
+    });
+    // Drop leading/trailing/doubled separators.
+    Array.from(m.children).forEach((el, i, all) => {
+      if (!el.classList.contains("menu-sep")) return;
+      const prev = el.previousElementSibling;
+      if (i === 0 || i === all.length - 1 || !prev || prev.classList.contains("menu-sep")) el.remove();
+    });
+    pageMenuToken = token;
+    m.hidden = false;
+    const pw = m.offsetWidth, ph = m.offsetHeight;
+    const x = Number(ev.x) || 0, y = Number(ev.y) || 0;
+    m.style.left = Math.max(8, Math.min(x, window.innerWidth - pw - 8)) + "px";
+    m.style.top = Math.max(8, Math.min(y, window.innerHeight - ph - 8)) + "px";
+    openPop = m;
+    syncOverlay();
+  }
+
   function showContextMenu(x, y, html) {
     closePopovers();
+    const cm = $("#ctx-menu");
+    if (cm) cm.classList.remove("page-ctx");
+    pageMenuToken = null;
     const m = $("#ctx-menu");
     m.innerHTML = html;
     m.hidden = false;
@@ -2990,6 +3083,13 @@
       const b = e.target.closest("[data-ctx]"); if (!b) return;
       const act = b.dataset.ctx, id = b.dataset.id, gid = b.dataset.group;
       const t = id != null ? tabById(id) : null;
+      if (act === "page-action") {
+        if (b.disabled || b.getAttribute("aria-disabled") === "true") return;
+        closePopovers();
+        pageMenuToken = null;
+        sendCmd("PageContextMenuAction", { token: Number(id), action: String(b.dataset.action || "") });
+        return;
+      }
       if (act === "tab-delete-multiple") {
         showDeleteMultipleSubmenu(b);
         b.setAttribute("aria-expanded", "true");

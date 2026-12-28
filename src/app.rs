@@ -74,6 +74,16 @@ pub enum UserEvent {
         unpacked: bool,
         path: Option<PathBuf>,
     },
+    /// Page HTML captured for "View page source" / "Save page as…".
+    PageSourceCaptured {
+        token: u64,
+        payload: String,
+    },
+    /// Save dialog for "Save page as…" closed on its background thread.
+    SavePageDialogDone {
+        token: u64,
+        path: Option<PathBuf>,
+    },
     /// Store extension download finished on its background thread.
     ExtensionStoreDownloadDone {
         window: WindowId,
@@ -128,6 +138,8 @@ struct BrowserWindow {
     /// In-flight reader extractions: tab -> (generation, url).
     reader_pending: HashMap<TabId, (u64, String)>,
     reader_generation: u64,
+    /// Open custom page right-click menu, if any.
+    page_menu: Option<PendingPageMenu>,
     /// Session-only badge overrides for a private window.
     private_badges: HashMap<String, (String, Option<String>)>,
 }
@@ -151,6 +163,9 @@ impl BrowserWindow {
         }
         self.ext_popup.take();
         self.host.prepare_close();
+        for view in self.views.values() {
+            webview::forget_tab_context_menu(view);
+        }
         self.views.clear();
     }
 }
@@ -295,6 +310,57 @@ pub struct App {
     /// it must not replace a review that is already open.
     store_download_sentinel: Option<&'static str>,
     adblock_persist: bool,
+    /// Monotonic token for custom page context menus.
+    page_menu_token: u64,
+    /// "View page source" requests waiting for the page HTML, keyed by token.
+    pending_view_source: HashMap<u64, PendingViewSource>,
+    /// "Save page as…" requests waiting for the page HTML / save dialog.
+    pending_save_page: HashMap<u64, PendingSavePage>,
+    /// View-source tabs: (window key, tab) -> in-memory document token.
+    view_source_tabs: HashMap<(u64, TabId), String>,
+}
+
+/// State of an open custom page right-click menu.
+#[derive(Debug, Clone)]
+struct PendingPageMenu {
+    token: u64,
+    tab: TabId,
+    context: crate::context_menu::PageContext,
+    items: Vec<crate::context_menu::MenuEntry>,
+    opened_at: Instant,
+    /// Navigation generation of `tab` when the menu opened. An action is only
+    /// run while the tab is still on that document.
+    nav_generation: u64,
+}
+
+/// True when a page menu opened at `opened` may still act on a tab whose
+/// navigation generation is now `current`.
+fn page_menu_document_unchanged(opened: u64, current: u64) -> bool {
+    opened == current
+}
+
+/// A "View page source" request waiting for the page HTML.
+#[derive(Debug, Clone)]
+struct PendingViewSource {
+    window: WindowId,
+    tab: TabId,
+    page_url: String,
+    nav_generation: u64,
+    requested_at: Instant,
+}
+
+/// How long a "View page source" capture may stay pending.
+const VIEW_SOURCE_PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a "Save page as…" request may stay pending (the dialog can be slow).
+const SAVE_PAGE_PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone)]
+struct PendingSavePage {
+    window: WindowId,
+    page_url: String,
+    html: Option<String>,
+    path: Option<Option<PathBuf>>,
+    requested_at: Instant,
 }
 
 /// `activeTab`-only extensions may only see the active tab.
@@ -548,6 +614,10 @@ pub fn run(start_private: bool) -> Result<(), String> {
         filter_updates_started,
         extension_picker_open: Arc::new(AtomicBool::new(false)),
         extension_store_downloading: Arc::new(AtomicBool::new(false)),
+        page_menu_token: 0,
+        pending_view_source: HashMap::new(),
+        pending_save_page: HashMap::new(),
+        view_source_tabs: HashMap::new(),
         store_download_sentinel: None,
         adblock_persist: !start_private,
     };
@@ -587,6 +657,12 @@ pub fn run(start_private: bool) -> Result<(), String> {
             }
             Event::UserEvent(UserEvent::ExtensionStoreDownloadDone { window, result }) => {
                 app.on_extension_store_download_done(window, result);
+            }
+            Event::UserEvent(UserEvent::PageSourceCaptured { token, payload }) => {
+                app.on_page_source_captured(token, &payload);
+            }
+            Event::UserEvent(UserEvent::SavePageDialogDone { token, path }) => {
+                app.on_save_page_dialog_done(token, path);
             }
             Event::UserEvent(UserEvent::ReaderImagesReady { window, tab, article }) => {
                 app.apply_reader_article(window, tab, article);
@@ -821,6 +897,7 @@ impl App {
             readers: HashMap::new(),
             reader_pending: HashMap::new(),
             reader_generation: 0,
+            page_menu: None,
             private_badges: HashMap::new(),
         };
         win.chrome_height = win.chrome_height_default(&win_cfg);
@@ -891,6 +968,9 @@ impl App {
     }
 
     fn close_window(&mut self, id: WindowId) {
+        let key = window_key(id);
+        self.view_source_tabs.retain(|(w, _), _| *w != key);
+        crate::context_menu::forget_view_source_window(key);
         if let Some(mut w) = self.windows.remove(&id) {
             if !w.private {
                 self.save_session_of(&w);
@@ -926,6 +1006,7 @@ impl App {
         for id in ids {
             self.close_window(id);
         }
+        webview::unhook_tab_context_menu_mouse();
         let _ = std::fs::remove_dir_all(&self.private_data_dir);
     }
 
@@ -1020,18 +1101,28 @@ impl App {
         // is inert on every other site). Runs in private tabs too; Rust refuses there.
         let mut init_scripts = init_scripts;
         init_scripts.push(crate::extensions::store::STORE_INSTALL_HOOK_SCRIPT.to_string());
-        match w.host.build_tab(
-            ctx,
-            tab,
-            url,
-            wid,
-            w.private,
-            sink,
-            hooks,
-            dl_dir,
-            background,
-            &init_scripts,
-        ) {
+        let built = if self.view_source_tabs.contains_key(&(window_key(wid), tab)) {
+            // View-source tabs are recreated with their in-memory scheme handler
+            // and without extension scripts.
+            let vs_url = crate::context_menu::view_source_url(
+                &self.view_source_tabs[&(window_key(wid), tab)],
+            );
+            w.host.build_view_source_tab(ctx, tab, &vs_url, wid, w.private, sink, background)
+        } else {
+            w.host.build_tab(
+                ctx,
+                tab,
+                url,
+                wid,
+                w.private,
+                sink,
+                hooks,
+                dl_dir,
+                background,
+                &init_scripts,
+            )
+        };
+        match built {
             Ok(view) => {
                 let zoom = w.tabs.get(tab).map(|t| t.zoom).unwrap_or(1.0);
                 if (zoom - 1.0).abs() > f64::EPSILON {
@@ -1046,10 +1137,41 @@ impl App {
 
     fn drop_view(&mut self, wid: WindowId, tab: TabId) {
         if let Some(w) = self.windows.get_mut(&wid) {
+            if let Some(view) = w.views.get(&tab) {
+                webview::forget_tab_context_menu(view);
+            }
             w.views.remove(&tab);
             if let Some(t) = w.tabs.get_mut(tab) {
                 t.clear_committed_page();
             }
+        }
+        self.forget_view_source(wid, tab);
+    }
+
+    /// Releases in-memory source documents of view-source tabs that no longer exist.
+    fn forget_closed_view_sources(&mut self, wid: WindowId) {
+        let key = window_key(wid);
+        let live: Vec<TabId> = self
+            .windows
+            .get(&wid)
+            .map(|w| w.tabs.tabs().iter().map(|t| t.id).collect())
+            .unwrap_or_default();
+        let gone: Vec<TabId> = self
+            .view_source_tabs
+            .keys()
+            .filter(|(k, tab)| *k == key && !live.contains(tab))
+            .map(|(_, tab)| *tab)
+            .collect();
+        for tab in gone {
+            self.forget_view_source(wid, tab);
+        }
+    }
+
+    /// Releases the in-memory source document of a closed view-source tab.
+    fn forget_view_source(&mut self, wid: WindowId, tab: TabId) {
+        let key = (window_key(wid), tab);
+        if self.view_source_tabs.remove(&key).is_some() {
+            crate::context_menu::forget_view_source_tab(key.0, tab);
         }
     }
 
@@ -1240,6 +1362,7 @@ impl App {
                 w.relayout(&cfg);
                 w.emit(ChromeEvent::OverlayClosed);
             }
+            w.page_menu = None;
         }
     }
 
@@ -1482,16 +1605,19 @@ impl App {
                     t.title = url.clone();
                 }
                 t.begin_navigation(NavTarget::Web(url.clone()));
+                t.bump_nav_generation();
                 t.note_browser_navigation();
             }
             w.readers.remove(&tab);
             w.reader_pending.remove(&tab);
         }
+        self.dismiss_page_menu_for_navigation(wid, tab);
         self.ensure_view(wid, tab, &url);
         self.sync_tabs(wid);
     }
 
     fn show_internal(&mut self, wid: WindowId, tab: TabId, page: InternalPage, record: bool) {
+        self.note_tab_navigation(wid, tab);
         if let Some(w) = self.windows.get_mut(&wid) {
             if let Some(t) = w.tabs.get_mut(tab) {
                 t.internal = Some(page);
@@ -1531,11 +1657,13 @@ impl App {
                         t.loading = true;
                         t.blocked_count = 0;
                         t.begin_restore();
+                        t.bump_nav_generation();
                         t.note_browser_navigation();
                     }
                     w.readers.remove(&tab);
                     w.reader_pending.remove(&tab);
                 }
+                self.dismiss_page_menu_for_navigation(wid, tab);
                 self.ensure_view(wid, tab, &url);
                 self.sync_tabs(wid);
             }
@@ -1578,6 +1706,9 @@ impl App {
             let Some(id) = tab.or(w.tabs.active_id()) else { return };
             let outcome = w.tabs.close(id);
             if outcome != CloseOutcome::NotFound {
+                if let Some(view) = w.views.get(&id) {
+                    webview::forget_tab_context_menu(view);
+                }
                 w.views.remove(&id);
                 w.readers.remove(&id);
                 w.reader_pending.remove(&id);
@@ -1586,6 +1717,7 @@ impl App {
         };
         match outcome {
             CloseOutcome::Closed { .. } => {
+                self.forget_closed_view_sources(wid);
                 self.ensure_active_view(wid);
                 // Closing a split tab exits split view; reset chrome height immediately
                 // so the native webview cannot cover the toolbar or tab strip.
@@ -1608,6 +1740,9 @@ impl App {
             let outcome = w.tabs.close_tabs_direction(tab, direction);
             if let CloseManyOutcome::Closed { closed, .. } = &outcome {
                 for id in closed {
+                    if let Some(view) = w.views.get(id) {
+                        webview::forget_tab_context_menu(view);
+                    }
                     w.views.remove(id);
                     w.readers.remove(id);
                     w.reader_pending.remove(id);
@@ -1617,6 +1752,7 @@ impl App {
         };
         match outcome {
             CloseManyOutcome::Closed { .. } => {
+                self.forget_closed_view_sources(wid);
                 self.ensure_active_view(wid);
                 // Closing a split partner exits split view; reset chrome height immediately
                 // so the native webview cannot cover the toolbar or tab strip.
@@ -1673,6 +1809,16 @@ impl App {
             HostEvent::PageLoad { window, tab, started, url } => {
                 let Some(w) = self.windows.get_mut(&window) else { return };
                 let Some(t) = w.tabs.get_mut(tab) else { return };
+                // Top-level navigation (including reloads and page-initiated
+                // loads): the document an open page menu was opened on is going
+                // away or has been replaced, so dismiss the menu.
+                t.bump_nav_generation();
+                let menu_on_tab = w.page_menu.as_ref().map(|m| m.tab == tab).unwrap_or(false);
+                if menu_on_tab {
+                    self.dismiss_page_menu_for_navigation(window, tab);
+                }
+                let Some(w) = self.windows.get_mut(&window) else { return };
+                let Some(t) = w.tabs.get_mut(tab) else { return };
                 t.loading = started;
                 // Page-load events are top-level only; record the document that
                 // is really committed (see `Tab::committed_url`).
@@ -1703,6 +1849,7 @@ impl App {
                 if !started
                     && !private
                     && crate::url::is_storable_user_url(&url)
+                    && !crate::context_menu::is_view_source_url(&url)
                     && url != "about:blank"
                 {
                     let title = w.tabs.get(tab).map(|t| t.title.clone()).unwrap_or_default();
@@ -1863,6 +2010,24 @@ impl App {
                     self.sync_tabs(window);
                     self.send_adblock_stats(window);
                 }
+            }
+            HostEvent::PageContextMenu {
+                window,
+                tab,
+                x,
+                y,
+                page_url,
+                link_url,
+                image_url,
+                selection,
+                editable,
+            } => {
+                self.on_page_context_menu(
+                    window, tab, x, y, page_url, link_url, image_url, selection, editable,
+                );
+            }
+            HostEvent::PageContextDismiss { window } => {
+                self.dismiss_page_menu_from_page(window);
             }
             HostEvent::ReaderExtracted { window, tab, payload, generation } => {
                 self.on_reader_extracted(window, tab, &payload, generation);
@@ -2080,8 +2245,11 @@ impl App {
                 if let Some((tab, internal, url)) = info {
                     if let Some(page) = internal {
                         self.show_internal(wid, tab, page, false);
-                    } else if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
-                        let _ = v.reload();
+                    } else if self.windows.get(&wid).and_then(|w| w.active_view()).is_some() {
+                        self.note_tab_navigation(wid, tab);
+                        if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
+                            let _ = v.reload();
+                        }
                     } else if !url.is_empty() {
                         self.ensure_view(wid, tab, &url);
                     }
@@ -2680,6 +2848,9 @@ impl App {
             IpcCommand::InstallExtensionFromStore { url } => {
                 self.install_extension_from_store(wid, &url, None);
             }
+            IpcCommand::PageContextMenuAction { token, action } => {
+                self.on_page_context_menu_action(wid, token, &action);
+            }
             IpcCommand::ExtensionSetEnabled { id, enabled } => {
                 if self.reject_private_extension_mutation(wid) {
                     return;
@@ -2961,6 +3132,9 @@ impl App {
     }
 
     fn reload_active(&mut self, wid: WindowId) {
+        if let Some(tab) = self.windows.get(&wid).and_then(|w| w.tabs.active_id()) {
+            self.note_tab_navigation(wid, tab);
+        }
         if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
             let _ = v.reload();
         }
@@ -3611,6 +3785,8 @@ fn session_of(w: &BrowserWindow) -> Vec<SessionTab> {
         .map(|t| {
             let url = match t.internal {
                 Some(p) => format!("{}://{}", crate::brand::SCHEME, p.as_str()),
+                // In-memory source documents do not survive a restart.
+                None if crate::context_menu::is_view_source_url(&t.url) => "about:blank".to_string(),
                 None => t.url.clone(),
             };
             let mut s = SessionTab::new(url, t.title.clone());
@@ -3722,6 +3898,428 @@ impl Drop for StoreDownloadFlagGuard {
 }
 
 impl App {
+
+    // -----------------------------------------------------------------------------------------
+    // Custom page right-click menu
+    // -----------------------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_page_context_menu(
+        &mut self,
+        wid: WindowId,
+        tab: TabId,
+        x: f64,
+        y: f64,
+        page_url: String,
+        link_url: Option<String>,
+        image_url: Option<String>,
+        selection: String,
+        editable: bool,
+    ) {
+        let Some(w) = self.windows.get(&wid) else { return };
+        let Some(t) = w.tabs.get(tab) else { return };
+        if !w.views.contains_key(&tab) {
+            return;
+        }
+        let context = crate::context_menu::PageContext {
+            page_url: if page_url.is_empty() { t.url.clone() } else { page_url },
+            link_url: link_url.filter(|u| !u.trim().is_empty()),
+            image_url: image_url.filter(|u| !u.trim().is_empty()),
+            selection,
+            editable,
+            can_go_back: t.can_go_back,
+            can_go_forward: t.can_go_forward,
+            devtools: cfg!(debug_assertions),
+        };
+        let items = crate::context_menu::build_menu(&context);
+        let nav_generation = t.nav_generation;
+        self.page_menu_token = self.page_menu_token.wrapping_add(1);
+        let token = self.page_menu_token;
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.page_menu = Some(PendingPageMenu {
+                token,
+                tab,
+                context,
+                items: items.clone(),
+                opened_at: Instant::now(),
+                nav_generation,
+            });
+            w.emit(ChromeEvent::PageContextMenu { token, x, y, items });
+        }
+    }
+
+    /// A click / scroll / key inside a page dismisses an open page menu. Events
+    /// right after opening are ignored: showing the floating popup can shuffle
+    /// focus between the popup and the page.
+    fn dismiss_page_menu_from_page(&mut self, wid: WindowId) {
+        let open = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.page_menu.as_ref())
+            .map(|m| m.opened_at.elapsed() >= std::time::Duration::from_millis(300))
+            .unwrap_or(false);
+        if open {
+            self.dismiss_chrome_overlays(wid);
+        }
+    }
+
+    /// Marks a browser-initiated navigation of `tab` and dismisses a page menu
+    /// opened on that tab.
+    fn note_tab_navigation(&mut self, wid: WindowId, tab: TabId) {
+        if let Some(t) = self.windows.get_mut(&wid).and_then(|w| w.tabs.get_mut(tab)) {
+            t.bump_nav_generation();
+        }
+        self.dismiss_page_menu_for_navigation(wid, tab);
+    }
+
+    /// Dismisses the open page menu if it belongs to `tab`.
+    fn dismiss_page_menu_for_navigation(&mut self, wid: WindowId, tab: TabId) {
+        let hit = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.page_menu.as_ref())
+            .map(|m| m.tab == tab)
+            .unwrap_or(false);
+        if hit {
+            self.dismiss_chrome_overlays(wid);
+        }
+    }
+
+    fn on_page_context_menu_action(&mut self, wid: WindowId, token: u64, action: &str) {
+        let Some(menu) = self.windows.get(&wid).and_then(|w| w.page_menu.clone()) else {
+            return;
+        };
+        if menu.token != token {
+            return;
+        }
+        let Some(action) = crate::context_menu::MenuAction::from_id(action) else {
+            return;
+        };
+        if !crate::context_menu::menu_allows(&menu.items, action) {
+            return;
+        }
+        // The page navigated or reloaded since the menu opened: never run the
+        // action (Paste, Cut, Select all, View source, ...) on the new document.
+        let current = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.tabs.get(menu.tab))
+            .map(|t| t.nav_generation);
+        if !current.is_some_and(|g| page_menu_document_unchanged(menu.nav_generation, g)) {
+            self.dismiss_page_menu_for_navigation(wid, menu.tab);
+            return;
+        }
+        self.dismiss_chrome_overlays(wid);
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.page_menu = None;
+        }
+        self.run_page_menu_action(wid, menu.tab, &menu.context, action);
+    }
+
+    fn run_page_menu_action(
+        &mut self,
+        wid: WindowId,
+        tab: TabId,
+        ctx: &crate::context_menu::PageContext,
+        action: crate::context_menu::MenuAction,
+    ) {
+        use crate::context_menu::{self, MenuAction};
+        if !self
+            .windows
+            .get(&wid)
+            .map(|w| w.views.contains_key(&tab))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        match action {
+            MenuAction::Back | MenuAction::Forward => {
+                let forward = action == MenuAction::Forward;
+                let next = self.windows.get_mut(&wid).and_then(|w| {
+                    let t = w.tabs.get_mut(tab)?;
+                    if forward { t.history_forward() } else { t.history_back() }
+                });
+                if let Some(nav) = next {
+                    self.restore_nav(wid, tab, nav);
+                }
+            }
+            MenuAction::Reload => {
+                if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
+                    let _ = v.reload();
+                }
+            }
+            MenuAction::OpenLinkNewTab => {
+                if let Some(url) = ctx.link_url.as_deref().filter(|u| context_menu::is_web_url(u)) {
+                    self.open_page_menu_tab(wid, url.trim());
+                }
+            }
+            MenuAction::OpenImageNewTab => {
+                if let Some(url) = ctx.image_url.as_deref().filter(|u| context_menu::is_web_url(u)) {
+                    self.open_page_menu_tab(wid, url.trim());
+                }
+            }
+            MenuAction::CopyLink => {
+                if let Some(url) = ctx.link_url.as_deref().filter(|u| context_menu::is_copyable_url(u)) {
+                    self.copy_from_page_menu(wid, url.trim(), "Link address");
+                }
+            }
+            MenuAction::CopyImage => {
+                if let Some(url) = ctx.image_url.as_deref().filter(|u| context_menu::is_copyable_url(u)) {
+                    self.copy_from_page_menu(wid, url.trim(), "Image address");
+                }
+            }
+            MenuAction::Copy => {
+                let text = ctx.selection.clone();
+                if !text.is_empty() {
+                    self.copy_from_page_menu(wid, &text, "Selection");
+                }
+            }
+            MenuAction::Cut => {
+                let text = ctx.selection.clone();
+                if !text.is_empty() && context_menu::clipboard_write(&text) {
+                    self.eval_in_tab(wid, tab, &context_menu::edit_command_script("delete"));
+                }
+            }
+            MenuAction::Paste => {
+                let text = context_menu::clipboard_read().unwrap_or_default();
+                if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
+                    let _ = v.focus();
+                }
+                if !text.is_empty() {
+                    self.eval_in_tab(wid, tab, &context_menu::insert_text_script(&text));
+                }
+            }
+            MenuAction::SelectAll => {
+                if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
+                    let _ = v.focus();
+                }
+                self.eval_in_tab(wid, tab, &context_menu::edit_command_script("selectAll"));
+            }
+            MenuAction::SearchSelection => {
+                let query = context_menu::normalize_selection(&ctx.selection);
+                if query.is_empty() {
+                    return;
+                }
+                let url = self.config_for(wid).search_engine.search_url(&query);
+                self.open_page_menu_tab(wid, &url);
+            }
+            MenuAction::Print => {
+                if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
+                    let _ = v.focus();
+                    if let Err(e) = v.print() {
+                        tracing::debug!(error = %e, "print failed");
+                        self.toast(wid, "Could not open the print dialog");
+                    }
+                }
+            }
+            MenuAction::Inspect => {
+                // `open_devtools` only exists in debug builds (or with wry's `devtools` feature).
+                #[cfg(debug_assertions)]
+                if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
+                    v.open_devtools();
+                }
+            }
+            MenuAction::ViewSource => {
+                self.expire_pending_page_captures();
+                let nav_generation = self
+                    .windows
+                    .get(&wid)
+                    .and_then(|w| w.tabs.get(tab))
+                    .map(|t| t.nav_generation)
+                    .unwrap_or(0);
+                self.page_menu_token = self.page_menu_token.wrapping_add(1);
+                let token = self.page_menu_token;
+                self.pending_view_source.insert(
+                    token,
+                    PendingViewSource {
+                        window: wid,
+                        tab,
+                        page_url: ctx.page_url.clone(),
+                        nav_generation,
+                        requested_at: Instant::now(),
+                    },
+                );
+                self.capture_page_source(wid, tab, token);
+            }
+            MenuAction::SavePage => {
+                if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
+                    if webview::show_native_save_as(v) {
+                        return;
+                    }
+                }
+                self.expire_pending_page_captures();
+                self.page_menu_token = self.page_menu_token.wrapping_add(1);
+                let token = self.page_menu_token;
+                self.pending_save_page.insert(
+                    token,
+                    PendingSavePage {
+                        window: wid,
+                        page_url: ctx.page_url.clone(),
+                        html: None,
+                        path: None,
+                        requested_at: Instant::now(),
+                    },
+                );
+                self.capture_page_source(wid, tab, token);
+                let proxy = self.proxy.clone();
+                let suggested = suggested_page_filename(&ctx.page_url);
+                std::thread::spawn(move || {
+                    let path = rfd::FileDialog::new()
+                        .set_title("Save page as")
+                        .set_file_name(&suggested)
+                        .add_filter("Web page", &["html", "htm"])
+                        .save_file();
+                    let _ = proxy.send_event(UserEvent::SavePageDialogDone { token, path });
+                });
+            }
+        }
+    }
+
+    fn open_page_menu_tab(&mut self, wid: WindowId, url: &str) {
+        let Some(tab) = self.windows.get_mut(&wid).map(|w| w.tabs.open_url(url, true)) else {
+            return;
+        };
+        self.ensure_view(wid, tab, url);
+        self.sync_tabs(wid);
+    }
+
+    fn copy_from_page_menu(&mut self, wid: WindowId, text: &str, label: &str) {
+        if crate::context_menu::clipboard_write(text) {
+            self.toast(wid, &format!("{label} copied"));
+        } else {
+            self.toast(wid, "Could not copy");
+        }
+    }
+
+    fn eval_in_tab(&self, wid: WindowId, tab: TabId, script: &str) {
+        if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
+            if let Err(e) = v.evaluate_script(script) {
+                tracing::debug!(error = %e, "page menu script failed");
+            }
+        }
+    }
+
+    fn capture_page_source(&self, wid: WindowId, tab: TabId, token: u64) {
+        let proxy = self.proxy.clone();
+        if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
+            let _ = v.evaluate_script_with_callback(crate::context_menu::PAGE_SOURCE_JS, move |result| {
+                let _ = proxy.send_event(UserEvent::PageSourceCaptured { token, payload: result });
+            });
+        }
+    }
+
+    /// Drops view-source / save-page requests whose callbacks never arrived.
+    fn expire_pending_page_captures(&mut self) {
+        let now = Instant::now();
+        self.pending_view_source
+            .retain(|_, p| now.duration_since(p.requested_at) < VIEW_SOURCE_PENDING_TTL);
+        self.pending_save_page
+            .retain(|_, p| now.duration_since(p.requested_at) < SAVE_PAGE_PENDING_TTL);
+    }
+
+    /// Opens the escaped source document in a new tab served from memory by the
+    /// `oxide-src` scheme. Nothing is written to disk (private windows included).
+    fn open_view_source_tab(&mut self, wid: WindowId, page_url: &str, doc: String) {
+        let Some(tab) = self
+            .windows
+            .get_mut(&wid)
+            .map(|w| w.tabs.open_url("about:blank", true))
+        else {
+            return;
+        };
+        let key = window_key(wid);
+        let Some(vs_token) = crate::context_menu::store_view_source(key, tab, doc) else {
+            self.toast(wid, "Could not show page source");
+            return;
+        };
+        self.view_source_tabs.insert((key, tab), vs_token.clone());
+        let url = crate::context_menu::view_source_url(&vs_token);
+        if let Some(w) = self.windows.get_mut(&wid) {
+            if let Some(t) = w.tabs.get_mut(tab) {
+                t.url = url.clone();
+                t.title = format!("view-source:{page_url}");
+            }
+        }
+        self.ensure_view(wid, tab, &url);
+        if let Some(w) = self.windows.get_mut(&wid) {
+            if let Some(t) = w.tabs.get_mut(tab) {
+                t.title = format!("view-source:{page_url}");
+            }
+        }
+        self.sync_tabs(wid);
+    }
+
+    fn on_page_source_captured(&mut self, token: u64, payload: &str) {
+        // wry returns the script result as JSON: a string result is a quoted,
+        // escaped JSON string.
+        let source = match serde_json::from_str::<Value>(payload) {
+            Ok(Value::String(s)) => s,
+            Ok(other) => other.as_str().unwrap_or("").to_string(),
+            Err(_) => payload.to_string(),
+        };
+        self.expire_pending_page_captures();
+        if let Some(pending) = self.pending_view_source.remove(&token) {
+            let wid = pending.window;
+            let page_url = pending.page_url;
+            if !self.windows.contains_key(&wid) {
+                return;
+            }
+            // The source tab navigated before its HTML came back: the captured
+            // DOM would not be the page the user asked about.
+            let unchanged = self
+                .windows
+                .get(&wid)
+                .and_then(|w| w.tabs.get(pending.tab))
+                .is_some_and(|t| page_menu_document_unchanged(pending.nav_generation, t.nav_generation));
+            if !unchanged {
+                return;
+            }
+            let doc = crate::context_menu::view_source_document(&page_url, &source);
+            self.open_view_source_tab(wid, &page_url, doc);
+            return;
+        }
+        if let Some(p) = self.pending_save_page.get_mut(&token) {
+            p.html = Some(source);
+        }
+        self.finish_save_page(token);
+    }
+
+    fn on_save_page_dialog_done(&mut self, token: u64, path: Option<PathBuf>) {
+        if let Some(p) = self.pending_save_page.get_mut(&token) {
+            p.path = Some(path);
+        }
+        self.finish_save_page(token);
+    }
+
+    fn finish_save_page(&mut self, token: u64) {
+        let ready = self
+            .pending_save_page
+            .get(&token)
+            .map(|p| p.html.is_some() && p.path.is_some())
+            .unwrap_or(false);
+        if !ready {
+            return;
+        }
+        let Some(p) = self.pending_save_page.remove(&token) else { return };
+        let Some(Some(path)) = p.path else { return };
+        let html = p.html.unwrap_or_default();
+        let wid = p.window;
+        match std::fs::write(&path, html.as_bytes()) {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.toast(wid, &format!("Saved {name}"));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "save page failed");
+                self.toast(wid, "Could not save the page");
+            }
+        }
+        let _ = p.page_url;
+    }
+
     fn toast(&mut self, wid: WindowId, message: &str) {
         if let Some(w) = self.windows.get_mut(&wid) {
             w.emit(ChromeEvent::Toast {
@@ -3780,6 +4378,9 @@ impl App {
                 })
                 .unwrap_or_default();
             if let Some(w) = self.windows.get_mut(&wid) {
+                for view in w.views.values() {
+                    webview::forget_tab_context_menu(view);
+                }
                 w.views.clear();
             }
             for (tab, url) in tabs {
@@ -4716,9 +5317,24 @@ pub fn tab_security_state(internal: bool, url: &str) -> crate::url::SecurityStat
     }
 }
 
+fn suggested_page_filename(page_url: &str) -> String {
+    let host = url::Url::parse(page_url)
+        .ok()
+        .and_then(|u| u.host_str().filter(|h| !h.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| "page".into());
+    crate::downloads::sanitize_filename(&format!("{host}.html"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_menu_actions_require_same_navigation_generation() {
+        assert!(page_menu_document_unchanged(3, 3));
+        // Any navigation start/commit or browser-initiated load bumps it.
+        assert!(!page_menu_document_unchanged(3, 4));
+    }
 
     #[test]
     fn overlay_grace_and_focus_only_on_closed_to_open() {

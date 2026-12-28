@@ -133,6 +133,11 @@ pub struct Tab {
     /// True while Back/Forward is restoring an existing history entry.
     #[serde(skip)]
     pub restoring_history: bool,
+    /// Bumped whenever this tab starts or commits a top-level navigation
+    /// (including reloads). Used to tie an open page context menu to the
+    /// document it was opened on.
+    #[serde(skip)]
+    pub nav_generation: u64,
     /// URL of the top-level document that is actually committed in this tab.
     /// Unlike [`Tab::url`] (which the address bar and Back/Forward set to the
     /// destination before it commits) this is written only from page-load
@@ -172,10 +177,16 @@ impl Tab {
             history_index: 0,
             pending_commit: false,
             restoring_history: false,
+            nav_generation: 0,
             committed_url: String::new(),
             browser_nav_pending: false,
             last_sentinel_install: None,
         }
+    }
+
+    /// Records that a top-level navigation started or committed in this tab.
+    pub fn bump_nav_generation(&mut self) {
+        self.nav_generation = self.nav_generation.wrapping_add(1);
     }
 
     /// Records that the browser (address bar or Back/Forward) started a

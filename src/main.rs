@@ -5,6 +5,7 @@ mod adblock_engine;
 mod app;
 mod brand;
 mod config;
+mod context_menu;
 mod downloads;
 mod ext_popup;
 mod extensions;
