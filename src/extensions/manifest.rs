@@ -296,6 +296,14 @@ fn classify_permission(
     }
 }
 
+/// True for match patterns using the `file:` scheme (case-insensitive).
+fn is_file_scheme_pattern(pattern: &str) -> bool {
+    pattern
+        .trim()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+}
+
 fn parse_content_scripts(value: Option<&Value>) -> Result<Vec<ContentScriptDecl>, String> {
     let Some(arr) = value.and_then(|v| v.as_array()) else {
         return Ok(Vec::new());
@@ -306,6 +314,17 @@ fn parse_content_scripts(value: Option<&Value>) -> Result<Vec<ContentScriptDecl>
         if matches.is_empty() {
             return Err("content_scripts.matches is required".into());
         }
+        // Oxide never injects into `file://` pages, so drop `file://` match
+        // patterns (e.g. uBlock Origin lists `file://*/*`) instead of
+        // rejecting the whole extension. Other unsupported or malformed
+        // patterns are still rejected below.
+        let matches: Vec<String> = matches
+            .into_iter()
+            .filter(|m| !is_file_scheme_pattern(m))
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
         let run_at = match item.get("run_at").and_then(|v| v.as_str()) {
             Some("document_start") => RunAt::DocumentStart,
             Some("document_idle") => RunAt::DocumentIdle,
@@ -313,7 +332,10 @@ fn parse_content_scripts(value: Option<&Value>) -> Result<Vec<ContentScriptDecl>
         };
         out.push(ContentScriptDecl {
             matches,
-            exclude_matches: string_list(item.get("exclude_matches")),
+            exclude_matches: string_list(item.get("exclude_matches"))
+                .into_iter()
+                .filter(|m| !is_file_scheme_pattern(m))
+                .collect(),
             include_globs: string_list(item.get("include_globs")),
             exclude_globs: string_list(item.get("exclude_globs")),
             js: string_list(item.get("js")),
@@ -484,6 +506,38 @@ mod tests {
         bytes.extend_from_slice(br#""}"#);
         fs::write(dir.join("manifest.json"), bytes).unwrap();
         assert!(load_manifest(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_scheme_content_script_matches_are_skipped() {
+        let dir = temp_dir("file-cs");
+        let m = parse_manifest_str(
+            r#"{"manifest_version":2,"name":"uBO-like","version":"1","content_scripts":[
+                {"matches":["http://*/*","https://*/*","file://*/*"],"exclude_matches":["FILE://*/secret*","https://example.com/*"],"js":["cs.js"]},
+                {"matches":["file://*/*"],"js":["only-file.js"]}
+            ]}"#,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(m.content_scripts.len(), 1, "file-only entry is skipped");
+        assert_eq!(m.content_scripts[0].matches, vec!["http://*/*", "https://*/*"]);
+        assert_eq!(m.content_scripts[0].exclude_matches, vec!["https://example.com/*"]);
+        assert!(super::super::match_pattern::parse_match_pattern("file://*/*").is_none());
+        assert!(!super::super::match_pattern::content_script_matches(
+            "file:///tmp/x.html",
+            &m.content_scripts[0].matches,
+            &m.content_scripts[0].exclude_matches,
+            &[],
+            &[],
+        ));
+        // Genuinely malformed or unsupported patterns are still rejected.
+        for bad in ["not-a-pattern", "javascript:*", "ftp://*/*"] {
+            let json = format!(
+                r#"{{"manifest_version":2,"name":"Bad","version":"1","content_scripts":[{{"matches":["https://*/*","{bad}"],"js":["cs.js"]}}]}}"#
+            );
+            assert!(parse_manifest_str(&json, &dir).is_err(), "{bad} should be rejected");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
