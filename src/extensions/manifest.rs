@@ -338,8 +338,14 @@ fn parse_content_scripts(value: Option<&Value>) -> Result<Vec<ContentScriptDecl>
                 .collect(),
             include_globs: string_list(item.get("include_globs")),
             exclude_globs: string_list(item.get("exclude_globs")),
-            js: string_list(item.get("js")),
-            css: string_list(item.get("css")),
+            js: string_list(item.get("js"))
+                .into_iter()
+                .map(normalize_manifest_path)
+                .collect(),
+            css: string_list(item.get("css"))
+                .into_iter()
+                .map(normalize_manifest_path)
+                .collect(),
             run_at,
             all_frames: item.get("all_frames").and_then(|v| v.as_bool()).unwrap_or(false),
         });
@@ -365,7 +371,7 @@ fn parse_icons(value: Option<&Value>) -> Vec<(u32, String)> {
     let mut icons = Vec::new();
     for (k, v) in obj {
         if let (Ok(size), Some(path)) = (k.parse::<u32>(), v.as_str()) {
-            icons.push((size, path.to_string()));
+            icons.push((size, normalize_manifest_path(path.to_string())));
         }
     }
     icons.sort_by_key(|(s, _)| *s);
@@ -383,21 +389,42 @@ fn parse_action(obj: &serde_json::Map<String, Value>) -> (Option<String>, Option
     let popup = action
         .get("default_popup")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+        .map(|s| normalize_manifest_path(s.to_string()));
     let title = action
         .get("default_title")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     let icon = match action.get("default_icon") {
-        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::String(s)) => Some(normalize_manifest_path(s.clone())),
         Some(Value::Object(map)) => map
             .iter()
             .filter_map(|(k, v)| Some((k.parse::<u32>().ok()?, v.as_str()?.to_string())))
             .max_by_key(|(s, _)| *s)
-            .map(|(_, p)| p),
+            .map(|(_, p)| normalize_manifest_path(p)),
         _ => None,
     };
     (popup, icon, title)
+}
+
+/// Normalizes a manifest-declared file path. WebExtension manifests may write
+/// extension-root-relative paths with a single leading `/` (e.g. uBlock
+/// Origin's `/js/vapi.js`); strip at most one leading `/`. Paths that are
+/// still unsafe afterwards (`//etc/passwd` -> `/etc/passwd`, `/../x`, `/`)
+/// are returned unchanged so validation rejects them as before.
+pub fn normalize_extension_relpath(raw: &str) -> Option<String> {
+    let rest = match raw.strip_prefix('/') {
+        Some(rest) if !rest.starts_with('/') => rest,
+        _ => raw,
+    };
+    if is_safe_extension_relpath(rest) {
+        Some(rest.to_string())
+    } else {
+        None
+    }
+}
+
+fn normalize_manifest_path(raw: String) -> String {
+    normalize_extension_relpath(&raw).unwrap_or(raw)
 }
 
 /// True when a relative extension path stays inside the extension root.
@@ -548,5 +575,50 @@ mod tests {
         assert!(!is_safe_extension_relpath("../secret"));
         assert!(!is_safe_extension_relpath("/etc/passwd"));
         assert!(!is_safe_extension_relpath("foo\\bar"));
+    }
+
+    #[test]
+    fn leading_slash_manifest_paths_are_root_relative() {
+        assert_eq!(normalize_extension_relpath("/js/vapi.js").as_deref(), Some("js/vapi.js"));
+        assert_eq!(normalize_extension_relpath("js/vapi.js").as_deref(), Some("js/vapi.js"));
+        for bad in ["//etc/passwd", "/../etc/passwd", "/", "", "\\js\\vapi.js", "C:/foo.js", "/C:/foo.js"] {
+            assert!(normalize_extension_relpath(bad).is_none(), "{bad:?} should be rejected");
+        }
+
+        let dir = temp_dir("lead-slash");
+        fs::create_dir_all(dir.join("js")).unwrap();
+        fs::create_dir_all(dir.join("img")).unwrap();
+        for f in ["js/vapi.js", "js/contentscript.css", "img/icon.png", "popup.html"] {
+            fs::write(dir.join(f), "").unwrap();
+        }
+        let m = parse_manifest_str(
+            r#"{"manifest_version":2,"name":"uBO-like","version":"1",
+                "icons":{"16":"/img/icon.png"},
+                "browser_action":{"default_popup":"/popup.html","default_icon":"/img/icon.png"},
+                "content_scripts":[{"matches":["http://*/*","https://*/*","file://*/*"],
+                    "js":["/js/vapi.js"],"css":["/js/contentscript.css"]}]}"#,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(m.content_scripts[0].js, vec!["js/vapi.js"]);
+        assert_eq!(m.content_scripts[0].css, vec!["js/contentscript.css"]);
+        assert_eq!(m.action_popup.as_deref(), Some("popup.html"));
+        assert_eq!(m.action_default_icon.as_deref(), Some("img/icon.png"));
+        assert_eq!(m.icons[0].1, "img/icon.png");
+        super::super::package::validate_referenced_files(&dir, &m).unwrap();
+
+        for bad in ["//etc/passwd", "/../etc/passwd", "/", "\\js\\vapi.js", "C:/foo.js"] {
+            let json = serde_json::json!({
+                "manifest_version": 2, "name": "Bad", "version": "1",
+                "content_scripts": [{"matches": ["https://*/*"], "js": [bad]}]
+            })
+            .to_string();
+            let m = parse_manifest_str(&json, &dir).unwrap();
+            assert!(
+                super::super::package::validate_referenced_files(&dir, &m).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
