@@ -152,6 +152,7 @@ impl ExtensionManager {
         if persist {
             let _ = mkdir_private(&data_dir.join("extensions"));
             let _ = mkdir_private(&installed_dir);
+            sweep_stale_staging(&installed_dir);
         }
         let store = if persist {
             ExtensionStore::open(&data_dir, true).unwrap_or_else(|e| {
@@ -305,7 +306,7 @@ impl ExtensionManager {
     }
 
     /// Drops any pending review and deletes its staged files.
-    fn discard_pending(&mut self) {
+    pub fn discard_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
             let _ = fs::remove_dir_all(&pending.staged);
         }
@@ -676,6 +677,35 @@ fn review_token(path: &Path, name: &str) -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     id_from_bytes(format!("{}:{name}:{nanos}", path.display()).as_bytes())
+}
+
+impl Drop for ExtensionManager {
+    fn drop(&mut self) {
+        self.discard_pending();
+    }
+}
+
+/// Removes stale staging directories left under installed/ by a crash or
+/// forced shutdown while an install review was pending.
+fn sweep_stale_staging(installed_dir: &Path) {
+    let Ok(entries) = fs::read_dir(installed_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".staging-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 fn parse_source(s: &str) -> ExtensionSource {
@@ -1070,6 +1100,61 @@ mod tests {
         write_basic_manifest(&src, "");
         assert!(mgr.prepare_install(&src, true, true).is_err());
         assert!(mgr.records().is_empty());
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn many_empty_dirs_with_elf_payload_never_installs() {
+        let data = scan_temp("dircap");
+        let mut mgr = ExtensionManager::open(Some(data.clone()), true);
+        let src = data.join("evil");
+        write_basic_manifest(&src, "");
+        for i in 0..5200 {
+            fs::create_dir(src.join(format!("a{i:05}"))).unwrap();
+        }
+        fs::write(src.join("zz_payload.png"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        match mgr.prepare_install(&src, true, false) {
+            Ok(InstallOutcome::Blocked { .. }) | Err(_) => {}
+            other => panic!("expected block or staging failure, got {other:?}"),
+        }
+        assert!(mgr.records().is_empty());
+        assert!(installed_entries(&data).is_empty(), "{:?}", installed_entries(&data));
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn stale_staging_dirs_are_swept_on_open_and_drop_cleans_pending() {
+        let data = scan_temp("sweep");
+        let installed = data.join("extensions").join("installed");
+        fs::create_dir_all(installed.join(".staging-123-456")).unwrap();
+        fs::write(installed.join(".staging-123-456").join("x.js"), "").unwrap();
+        fs::create_dir_all(installed.join("keepme")).unwrap();
+        let mut mgr = ExtensionManager::open(Some(data.clone()), true);
+        assert!(!installed.join(".staging-123-456").exists());
+        assert!(installed.join("keepme").exists());
+
+        let src = data.join("warn");
+        write_basic_manifest(&src, "");
+        fs::write(src.join("bg.js"), "eval('1');").unwrap();
+        match mgr.prepare_install(&src, true, false).unwrap() {
+            InstallOutcome::NeedsConfirm { .. } => {}
+            other => panic!("expected review, got {other:?}"),
+        }
+        assert!(installed_entries(&data).iter().any(|n| n.starts_with(".staging-")));
+        mgr.discard_pending();
+        assert!(!installed_entries(&data).iter().any(|n| n.starts_with(".staging-")));
+
+        match mgr.prepare_install(&src, true, false).unwrap() {
+            InstallOutcome::NeedsConfirm { .. } => {}
+            other => panic!("expected review, got {other:?}"),
+        }
+        assert!(installed_entries(&data).iter().any(|n| n.starts_with(".staging-")));
+        drop(mgr);
+        assert!(
+            !installed_entries(&data).iter().any(|n| n.starts_with(".staging-")),
+            "{:?}",
+            installed_entries(&data)
+        );
         let _ = fs::remove_dir_all(&data);
     }
 }

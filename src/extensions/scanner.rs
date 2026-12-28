@@ -29,6 +29,7 @@ pub const MAX_JS_SCAN_BYTES: u64 = 5 * 1024 * 1024;
 pub const OBFUSCATION_ESCAPE_THRESHOLD: usize = 40;
 /// Safety cap on how many entries the walker visits.
 const MAX_WALK_ENTRIES: usize = 5000;
+const MAX_SCAN_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -166,6 +167,8 @@ pub fn is_unsafe_staging_error(err: &str) -> bool {
 
 const DANGEROUS_EXTENSIONS: &[&str] = &[
     "exe", "dll", "so", "dylib", "bat", "cmd", "ps1", "msi", "scr", "com", "vbs", "appimage",
+    "hta", "pif", "jar", "node", "pyc", "o", "a", "psm1", "wsf", "vbe", "jse", "cpl", "ocx",
+    "sys", "scf", "lnk", "reg", "ps1xml", "msh", "gadget", "wsfh", "wsh", "psc1", "msh1",
 ];
 const SHELL_EXTENSIONS: &[&str] = &["sh", "bash", "zsh"];
 const JS_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "html", "htm"];
@@ -177,7 +180,7 @@ const SENSITIVE_PERMISSIONS: &[&str] = &[
     "webrequestblocking",
     "clipboardread",
 ];
-const BROAD_HOSTS: &[&str] = &["<all_urls>", "*://*/*", "http://*/*", "https://*/*"];
+const BROAD_HOSTS: &[&str] = &["<all_urls>", "*://*/*", "*://*", "http://*/*", "https://*/*"];
 
 /// Scans a staged (or unpacked) extension directory.
 ///
@@ -249,16 +252,64 @@ fn walk(
     seen: &mut HashSet<PathBuf>,
     depth: usize,
 ) {
-    if depth > 64 || seen.len() > MAX_WALK_ENTRIES {
+    let dir_rel = dir
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let dir_label = if dir_rel.is_empty() { "(package)".to_string() } else { dir_rel };
+    if depth > MAX_SCAN_DEPTH {
+        report.add(
+            ScanSeverity::Blocked,
+            &dir_label,
+            "scan incomplete",
+            "folder nesting is deeper than 64 levels",
+        );
         return;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
+    if seen.len() > MAX_WALK_ENTRIES {
+        report.add(
+            ScanSeverity::Blocked,
+            &dir_label,
+            "scan incomplete",
+            "extension contains more than 5000 entries",
+        );
         return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            report.add(
+                ScanSeverity::Blocked,
+                &dir_label,
+                "scan incomplete",
+                &format!("could not read folder: {e}"),
+            );
+            return;
+        }
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => paths.push(entry.path()),
+            Err(e) => {
+                report.add(
+                    ScanSeverity::Blocked,
+                    &dir_label,
+                    "scan incomplete",
+                    &format!("could not read folder entry: {e}"),
+                );
+            }
+        }
+    }
     paths.sort();
     for path in paths {
-        if seen.len() > MAX_WALK_ENTRIES {
+        if seen.len() >= MAX_WALK_ENTRIES {
+            report.add(
+                ScanSeverity::Blocked,
+                &dir_label,
+                "scan incomplete",
+                "extension contains more than 5000 entries",
+            );
             return;
         }
         seen.insert(path.clone());
@@ -279,8 +330,17 @@ fn walk(
             );
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                report.add(
+                    ScanSeverity::Blocked,
+                    &rel,
+                    "scan incomplete",
+                    &format!("could not inspect entry: {e}"),
+                );
+                continue;
+            }
         };
         if meta.file_type().is_symlink() {
             let escapes = match path.canonicalize() {
@@ -405,12 +465,49 @@ pub fn native_binary_kind(path: &Path, head: &[u8], size: u64) -> Option<&'stati
     None
 }
 
-fn extension_of(rel: &str) -> String {
-    let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => ext.to_string(),
-        _ => String::new(),
+/// Normalized lowercase file name: trailing dots and spaces removed, because
+/// Windows strips them when opening a file (`x.exe.` / `x.exe ` -> `x.exe`).
+fn normalized_name(rel: &str) -> String {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name.trim_end_matches(['.', ' ']).to_ascii_lowercase()
+}
+
+/// Every extension-like suffix of a file name, e.g. `libx.dylib.1` ->
+/// ["dylib", "1"], `.exe` -> ["exe"], `a.tar.gz` -> ["tar", "gz"].
+fn name_suffixes(name: &str) -> Vec<&str> {
+    // A leading-dot name with no other dot (`.exe`) is itself an extension.
+    if let Some(rest) = name.strip_prefix('.') {
+        if !rest.is_empty() && !rest.contains('.') {
+            return vec![rest];
+        }
     }
+    let trimmed = name.strip_prefix('.').unwrap_or(name);
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() <= 1 {
+        return Vec::new();
+    }
+    parts[1..].to_vec()
+}
+
+fn extension_of(rel: &str) -> String {
+    let name = normalized_name(rel);
+    name_suffixes(&name)
+        .last()
+        .map(|e| e.to_string())
+        .unwrap_or_default()
+}
+
+/// True when any suffix of the (normalized) name is a dangerous extension, so
+/// `libx.dylib.1`, `.exe`, `x.exe.` and `x.exe ` are all caught.
+fn has_dangerous_suffix(rel: &str) -> Option<String> {
+    let name = normalized_name(rel);
+    let suffixes = name_suffixes(&name);
+    for s in &suffixes {
+        if DANGEROUS_EXTENSIONS.contains(s) {
+            return Some(s.to_string());
+        }
+    }
+    None
 }
 
 fn looks_binary(head: &[u8]) -> bool {
@@ -431,27 +528,26 @@ fn scan_file(path: &Path, rel: &str, size: u64, unpacked: bool, report: &mut Sca
         return;
     }
 
-    if DANGEROUS_EXTENSIONS.contains(&ext.as_str()) {
+    if head.starts_with(b"!<arch>\n") {
+        report.add(
+            ScanSeverity::Blocked,
+            rel,
+            "native binary",
+            "contains a static library archive (detected by file header)",
+        );
+        return;
+    }
+    if let Some(bad) = has_dangerous_suffix(rel) {
         report.add(
             ScanSeverity::Blocked,
             rel,
             "executable file type",
-            &format!(".{ext} files are not allowed in extensions"),
+            &format!(".{bad} files are not allowed in extensions"),
         );
         return;
     }
-    // Versioned shared objects such as libfoo.so.1
-    let lower_name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
-    if lower_name.contains(".so.") {
-        report.add(
-            ScanSeverity::Blocked,
-            rel,
-            "executable file type",
-            ".so libraries are not allowed in extensions",
-        );
-        return;
-    }
-    if ext == "bin" && (looks_binary(&head) || head.starts_with(b"#!")) {
+    let bin_head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&head);
+    if ext == "bin" && (looks_binary(&head) || bin_head.starts_with(b"#!")) {
         report.add(
             ScanSeverity::Blocked,
             rel,
@@ -462,7 +558,8 @@ fn scan_file(path: &Path, rel: &str, size: u64, unpacked: bool, report: &mut Sca
     }
 
     let is_shell_ext = SHELL_EXTENSIONS.contains(&ext.as_str());
-    let is_shebang = head.starts_with(b"#!") && ext != "wasm";
+    let shebang_head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&head);
+    let is_shebang = shebang_head.starts_with(b"#!") && ext != "wasm";
     if is_shell_ext || is_shebang {
         let what = if is_shell_ext {
             format!("shell script (.{ext})")
@@ -620,6 +717,10 @@ fn scan_js(rel: &str, text: &str, ext: &str, report: &mut ScanReport) {
     let lower = text.to_ascii_lowercase();
     let has_eval = contains_call(text, "eval");
     let has_new_function = contains_new_function(text);
+    let has_function_call = contains_call(text, "Function");
+    let has_bracket_eval = ["['eval']", "[\"eval\"]", "[`eval`]"]
+        .iter()
+        .any(|k| lower.contains(k));
     if has_eval {
         report.add(
             ScanSeverity::Warning,
@@ -628,12 +729,20 @@ fn scan_js(rel: &str, text: &str, ext: &str, report: &mut ScanReport) {
             "runs dynamically built code",
         );
     }
-    if has_new_function {
+    if has_new_function || has_function_call {
         report.add(
             ScanSeverity::Warning,
             rel,
             "new Function()",
             "runs dynamically built code",
+        );
+    }
+    if has_bracket_eval {
+        report.add(
+            ScanSeverity::Warning,
+            rel,
+            "eval()",
+            "calls eval through a bracket property lookup",
         );
     }
 
@@ -968,5 +1077,132 @@ mod tests {
                 assert_eq!(r.verdict, ScanVerdict::Clean, "{name}: {:?}", r.findings);
             }
         }
+    }
+
+    #[test]
+    fn walk_entry_cap_fails_closed_with_many_empty_dirs() {
+        // zip's repro: >5000 empty dirs sort before the payload.
+        let dir = temp_root("cap");
+        write_manifest(&dir, "");
+        for i in 0..5200 {
+            fs::create_dir(dir.join(format!("a{i:05}"))).unwrap();
+        }
+        fs::write(dir.join("zz_payload.png"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        let r = scan(&dir, true);
+        assert_eq!(r.verdict, ScanVerdict::Blocked, "{:?}", r.findings);
+        assert!(r.findings.iter().any(|f| f.rule == "scan incomplete"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn depth_cap_fails_closed() {
+        let dir = temp_root("depth");
+        write_manifest(&dir, "");
+        let mut deep = dir.clone();
+        for i in 0..70 {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("payload.png"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        let r = scan(&dir, true);
+        assert_eq!(r.verdict, ScanVerdict::Blocked, "{:?}", r.findings);
+        assert!(r.findings.iter().any(|f| f.rule == "scan incomplete"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_root("unreadable");
+        write_manifest(&dir, "");
+        let locked = dir.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("payload.png"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&locked).is_ok() {
+            // Running as root: permissions are not enforced.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let r = scan(&dir, true);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(r.verdict, ScanVerdict::Blocked, "{:?}", r.findings);
+        assert!(r.findings.iter().any(|f| f.rule == "scan incomplete"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn dangerous_extensions_and_windows_filename_tricks_are_blocked() {
+        let names = [
+            "app.hta", "x.pif", "lib.jar", "addon.node", "m.pyc", "obj.o", "libfoo.a",
+            "mod.psm1", "run.wsf", "a.vbe", "b.jse", "c.cpl", "d.ocx", "e.sys", "f.scf",
+            "g.lnk", "h.reg", "i.ps1xml", "j.msh", "k.gadget",
+            ".exe", ".bat", "x.exe.", "x.exe ", "libx.dylib.1", "libx.so.2",
+        ];
+        for name in names {
+            let dir = temp_root("m1");
+            write_manifest(&dir, "");
+            fs::write(dir.join(name), "plain text").unwrap();
+            let r = scan(&dir, true);
+            assert_eq!(r.verdict, ScanVerdict::Blocked, "{name:?}: {:?}", r.findings);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Normal dotted names stay clean.
+        let dir = temp_root("m1ok");
+        write_manifest(&dir, "");
+        fs::write(dir.join("jquery.min.js"), "var a=1;").unwrap();
+        fs::write(dir.join(".hidden"), "text").unwrap();
+        fs::write(dir.join("archive.tar.gz"), "text").unwrap();
+        let r = scan(&dir, true);
+        assert_eq!(r.verdict, ScanVerdict::Clean, "{:?}", r.findings);
+        // Static library magic even when renamed.
+        fs::write(dir.join("blob.dat"), b"!<arch>\nrest").unwrap();
+        assert_eq!(scan(&dir, true).verdict, ScanVerdict::Blocked);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bom_shebang_and_bracket_eval_and_bare_function_are_flagged() {
+        let dir = temp_root("l1");
+        write_manifest(&dir, "");
+        fs::write(dir.join("tool"), b"\xef\xbb\xbf#!/bin/sh\necho hi\n").unwrap();
+        assert_eq!(scan(&dir, false).verdict, ScanVerdict::Blocked);
+        assert_eq!(scan(&dir, true).verdict, ScanVerdict::Warning);
+        fs::remove_file(dir.join("tool")).unwrap();
+
+        fs::write(dir.join("a.js"), "window['eval']('x');").unwrap();
+        let r = scan(&dir, true);
+        assert_eq!(r.verdict, ScanVerdict::Warning);
+        assert!(rules(&r).contains(&("a.js".into(), "eval()".into())));
+        fs::write(dir.join("a.js"), "window[\"eval\"]('x');").unwrap();
+        assert_eq!(scan(&dir, true).verdict, ScanVerdict::Warning);
+        fs::write(dir.join("a.js"), "Function('return 1')();").unwrap();
+        let r = scan(&dir, true);
+        assert_eq!(r.verdict, ScanVerdict::Warning);
+        assert!(rules(&r).contains(&("a.js".into(), "new Function()".into())));
+        // Benign identifiers containing Function stay clean.
+        fs::write(dir.join("a.js"), "myFunction(1); callFunction (2);").unwrap();
+        let r = scan(&dir, true);
+        assert_eq!(r.verdict, ScanVerdict::Clean, "{:?}", r.findings);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn star_scheme_broad_host_is_listed() {
+        let dir = temp_root("l3");
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Star","version":"1","content_scripts":[{"matches":["*://*"],"js":["cs.js"]}]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("cs.js"), "").unwrap();
+        let r = scan(&dir, true);
+        assert_ne!(r.verdict, ScanVerdict::Clean);
+        assert!(!r.findings.is_empty(), "warning must list a finding");
+        assert!(r.findings.iter().any(|f| f.rule == "broad host access *://*"), "{:?}", r.findings);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

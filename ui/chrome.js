@@ -2692,7 +2692,7 @@
         } },
       ];
     }
-    openModal({ title: blocked ? "Extension blocked" : "Review extension install", body: body, actions: actions, onClose: cancelExtensionInstallReview });
+    openModal({ title: blocked ? "Extension blocked" : "Review extension install", body: body, actions: actions, onClose: cancelExtensionInstallReview, enterSafe: true });
     const cancelBtn = $('#modal-actions [data-modal-action="0"]');
     if (cancelBtn) cancelBtn.focus();
   }
@@ -3284,7 +3284,13 @@
     }, true);
     $("#modal-backdrop").addEventListener("pointerdown", (e) => { if (e.target === $("#modal-backdrop")) closeModal(); });
     $("#modal-body").addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && modalOnClose) { e.preventDefault(); const btns = $$("[data-modal-action]", $("#modal-actions")); const last = btns[btns.length - 1]; if (last) last.click(); }
+      if (e.key === "Enter" && modalOnClose) {
+        e.preventDefault();
+        const btns = $$("[data-modal-action]", $("#modal-actions"));
+        // Extension install review: Enter activates the safe first button (Cancel / Close), never "Install anyway".
+        const target = modalOnClose.enterSafe ? btns[0] : btns[btns.length - 1];
+        if (target) target.click();
+      }
     });
     window.addEventListener("resize", () => { closePopovers(); renderSplitChrome(); });
     window.addEventListener("blur", () => {});
@@ -3923,8 +3929,9 @@
     const pwBtn = $("#password-btn"); if (pwBtn) pwBtn.classList.remove("open");
     openPop = null;
     if (modalOpen()) {
-      $("#modal-backdrop").hidden = true;
-      modalOnClose = null;
+      // Run the modal's close hook (e.g. cancel a pending extension install
+      // review so its staged files are discarded) instead of just hiding it.
+      closeModal();
     }
     if (ui.paletteOpen) {
       ui.paletteOpen = false;

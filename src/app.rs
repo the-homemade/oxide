@@ -899,6 +899,8 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        // Drop any extension install waiting for review, including its staged copy.
+        self.shared.extensions.discard_pending();
         self.shared.vault.lock();
         self.filter_stop.store(true, Ordering::Relaxed);
         self.save_session();
