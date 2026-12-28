@@ -306,6 +306,11 @@ impl ExtensionManager {
         })
     }
 
+    /// True while an install review is waiting for the user to confirm or cancel.
+    pub fn has_pending_install(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Drops any pending review and deletes its staged files.
     pub fn discard_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
@@ -383,6 +388,29 @@ impl ExtensionManager {
         unpacked: bool,
         private_window: bool,
     ) -> Result<InstallOutcome, String> {
+        self.prepare_install_inner(path, unpacked, private_window, false)
+    }
+
+    /// Like [`Self::prepare_install`], but a Clean scan is also held for
+    /// review: it returns `NeedsConfirm` and installs only after
+    /// [`Self::confirm_install`]. Used for installs started by the store-page
+    /// sentinel, which a page can trigger without a real user click.
+    pub fn prepare_install_requiring_confirm(
+        &mut self,
+        path: &Path,
+        unpacked: bool,
+        private_window: bool,
+    ) -> Result<InstallOutcome, String> {
+        self.prepare_install_inner(path, unpacked, private_window, true)
+    }
+
+    fn prepare_install_inner(
+        &mut self,
+        path: &Path,
+        unpacked: bool,
+        private_window: bool,
+        always_confirm: bool,
+    ) -> Result<InstallOutcome, String> {
         if private_window {
             return Err("extensions cannot be installed from a private window".into());
         }
@@ -442,6 +470,23 @@ impl ExtensionManager {
                     id,
                     name: manifest.name.clone(),
                     hosts: hosts.clone(),
+                });
+                Ok(InstallOutcome::NeedsConfirm {
+                    token,
+                    name: manifest.name,
+                    report,
+                })
+            }
+            scanner::ScanVerdict::Clean if always_confirm => {
+                let token = review_token(path, &manifest.name);
+                let hosts = manifest.broad_host_patterns();
+                self.pending = Some(PendingInstall {
+                    token: token.clone(),
+                    source,
+                    staged: staging,
+                    id,
+                    name: manifest.name.clone(),
+                    hosts,
                 });
                 Ok(InstallOutcome::NeedsConfirm {
                     token,
@@ -1156,6 +1201,55 @@ mod tests {
             "{:?}",
             installed_entries(&data)
         );
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn sentinel_installs_hold_clean_packages_for_confirmation() {
+        let data = std::env::temp_dir().join(format!("oxide-ext-sentinel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        let unpacked = data.join("src");
+        fs::create_dir_all(&unpacked).unwrap();
+        fs::write(
+            unpacked.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Clean Sentinel","version":"1","permissions":["storage"]}"#,
+        )
+        .unwrap();
+        let zip = zip_directory(&unpacked).unwrap();
+        let xpi = data.join("clean.xpi");
+        fs::write(&xpi, &zip).unwrap();
+
+        let mut mgr = ExtensionManager::open(Some(data.join("profile")), true);
+        assert!(!mgr.has_pending_install());
+        let token = match mgr.prepare_install_requiring_confirm(&xpi, false, false).unwrap() {
+            InstallOutcome::NeedsConfirm { token, name, report } => {
+                assert_eq!(name, "Clean Sentinel");
+                assert_eq!(report.verdict, scanner::ScanVerdict::Clean);
+                token
+            }
+            other => panic!("clean sentinel install must wait for confirmation, got {other:?}"),
+        };
+        assert!(mgr.has_pending_install());
+        assert!(mgr.records().is_empty(), "nothing installed before confirmation");
+        // Cancelling installs nothing.
+        assert_eq!(mgr.confirm_install(&token, false).unwrap(), None);
+        assert!(!mgr.has_pending_install());
+        assert!(mgr.records().is_empty());
+
+        // Confirming installs exactly the reviewed package.
+        let token = match mgr.prepare_install_requiring_confirm(&xpi, false, false).unwrap() {
+            InstallOutcome::NeedsConfirm { token, .. } => token,
+            other => panic!("expected review, got {other:?}"),
+        };
+        assert!(mgr.confirm_install(&token, true).unwrap().is_some());
+        assert_eq!(mgr.records().len(), 1);
+
+        // Normal installs keep installing Clean packages immediately.
+        let mut mgr2 = ExtensionManager::open(Some(data.join("profile2")), true);
+        assert!(matches!(
+            mgr2.prepare_install(&xpi, false, false).unwrap(),
+            InstallOutcome::Installed { .. }
+        ));
         let _ = fs::remove_dir_all(&data);
     }
 }

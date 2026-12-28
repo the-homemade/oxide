@@ -2728,7 +2728,9 @@
   }
   function modalOpen() { return !$("#modal-backdrop").hidden; }
 
-  // Pre-install security review (Clean installs skip this modal entirely).
+  // Pre-install security review (Clean installs from Settings or the toolbar
+  // pill skip this modal; installs started by a store page's own install
+  // button always show it, Clean included).
   let installReviewToken = null;
   function cancelExtensionInstallReview() {
     if (installReviewToken) {
@@ -2751,15 +2753,20 @@
     if (pendingInstallReviewId && pendingInstallReviewId !== reviewId) cancelExtensionInstallReview();
     pendingInstallReviewId = reviewId;
     const blocked = ev.verdict === "blocked";
+    const clean = ev.verdict === "clean";
+    const store = typeof ev.store === "string" ? ev.store : "";
     const token = typeof ev.token === "string" ? ev.token : "";
     const name = ev.name || "extension";
     const findings = Array.isArray(ev.findings) ? ev.findings : [];
     let body = '<div class="ext-scan">';
-    body += '<div class="ext-scan-head"><span class="ext-scan-badge ' + (blocked ? "blocked" : "warning") + '">' +
-      (blocked ? "Blocked" : "Warning") + '</span><span class="ext-scan-name">' + esc(name) + "</span></div>";
+    body += '<div class="ext-scan-head"><span class="ext-scan-badge ' + (blocked ? "blocked" : clean ? "clean" : "warning") + '">' +
+      (blocked ? "Blocked" : clean ? "Clean" : "Warning") + '</span><span class="ext-scan-name">' + esc(name) + "</span></div>";
+    if (store) body += '<p class="ext-scan-store">From ' + esc(store) + "</p>";
     body += '<p class="ext-scan-summary">' + (blocked
       ? "Security scan: Blocked. This extension cannot be installed."
-      : "Security scan: Warning. Review these findings before installing. Only install extensions you trust.") + "</p>";
+      : clean
+        ? "Security scan: Clean. Install “" + esc(name) + "”" + (store ? " from " + esc(store) : "") + "? Only install extensions you trust."
+        : "Security scan: Warning. Review these findings before installing. Only install extensions you trust.") + "</p>";
     if (findings.length) {
       body += '<ul class="ext-scan-findings">' + findings.map((f) =>
         '<li><span class="ext-scan-file">' + esc(f.file || "") + "</span> \u2014 " + esc(f.rule || "") +
@@ -2775,13 +2782,13 @@
       installReviewToken = token;
       actions = [
         { label: "Cancel", kind: "primary", onClick: () => { cancelExtensionInstallReview(); } },
-        { label: "Install anyway", kind: "quiet", onClick: () => {
+        { label: clean ? "Install" : "Install anyway", kind: "quiet", onClick: () => {
           installReviewToken = null;
           sendCmd("ExtensionInstallConfirm", { token: token, accept: true });
         } },
       ];
     }
-    openModal({ title: blocked ? "Extension blocked" : "Review extension install", body: body, actions: actions, onClose: () => { pendingInstallReviewId = null; cancelExtensionInstallReview(); }, enterSafe: true });
+    openModal({ title: blocked ? "Extension blocked" : clean ? "Install extension?" : "Review extension install", body: body, actions: actions, onClose: () => { pendingInstallReviewId = null; cancelExtensionInstallReview(); }, enterSafe: true });
     const cancelBtn = $('#modal-actions [data-modal-action="0"]');
     if (cancelBtn) cancelBtn.focus();
   }
