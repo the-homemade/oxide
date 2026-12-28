@@ -1,0 +1,675 @@
+//! Direct installs from the Chrome Web Store and Firefox Add-ons.
+//!
+//! The chrome UI sends a store page URL (or a bare Chrome extension id). This
+//! module validates it strictly, downloads the `.crx` / `.xpi` on a background
+//! thread with HTTPS-only, host-allowlisted requests and a hard size cap, and
+//! hands the saved temp file to the normal `prepare_install` flow (which runs
+//! the pre-install security scanner).
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Hard cap for a downloaded extension package (50 MB).
+pub const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
+/// Cap for the Firefox Add-ons metadata JSON (2 MB).
+pub const MAX_AMO_JSON_BYTES: u64 = 2 * 1024 * 1024;
+/// Total wall-clock budget for one store install download. Shared across the
+/// Firefox Add-ons metadata request and the package request, so a slow-drip
+/// server cannot keep a download (and the in-progress flag) alive forever.
+pub const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(30);
+/// Per-operation timeout (connect, each read). Shorter than the overall
+/// deadline; in reqwest's blocking client this resets on every read, so the
+/// wall-clock deadline above is what actually bounds the whole download.
+pub const PER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT_MSG: &str = "The extension download timed out";
+/// Subdirectory (under the app cache dir) holding store downloads.
+const DOWNLOAD_DIR_NAME: &str = "store-downloads";
+/// Leftover downloads older than this are swept before saving a new one.
+const STALE_DOWNLOAD_AGE: Duration = Duration::from_secs(60 * 60);
+const MAX_REDIRECTS: usize = 5;
+const MAX_STORE_URL_LEN: usize = 2048;
+const MAX_AMO_SLUG_LEN: usize = 128;
+const USER_AGENT: &str = "Mozilla/5.0 (compatible; OxideBrowser)";
+
+const BAD_URL_MSG: &str =
+    "Paste a Chrome Web Store or Firefox Add-ons extension URL (https), or a 32-letter Chrome extension ID";
+
+/// A validated store target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreTarget {
+    ChromeWebStore { id: String },
+    FirefoxAmo { slug: String },
+}
+
+impl StoreTarget {
+    /// Short human label for toasts.
+    pub fn store_name(&self) -> &'static str {
+        match self {
+            StoreTarget::ChromeWebStore { .. } => "Chrome Web Store",
+            StoreTarget::FirefoxAmo { .. } => "Firefox Add-ons",
+        }
+    }
+}
+
+/// A downloaded package saved to a private temp file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedPackage {
+    pub path: PathBuf,
+}
+
+fn is_chrome_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+fn is_valid_amo_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= MAX_AMO_SLUG_LEN
+        && !slug.contains("..")
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// Splits an `https://` URL into (host, path) without pulling in a URL crate.
+/// Rejects credentials, ports other than 443, backslashes, whitespace and
+/// control characters. Query and fragment are dropped.
+fn split_https_url(input: &str) -> Option<(String, String)> {
+    if input.len() > MAX_STORE_URL_LEN
+        || input
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        return None;
+    }
+    if !input.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        return None;
+    }
+    let rest = &input[8..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return None,
+        None => authority,
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    let tail = &rest[end..];
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+    Some((host.to_ascii_lowercase(), path.to_string()))
+}
+
+fn path_segments(path: &str) -> Vec<&str> {
+    path.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+/// Parses and strictly validates a store URL (or bare Chrome extension id).
+pub fn parse_store_url(input: &str) -> Result<StoreTarget, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(BAD_URL_MSG.into());
+    }
+    if is_chrome_id(input) {
+        return Ok(StoreTarget::ChromeWebStore {
+            id: input.to_string(),
+        });
+    }
+    let Some((host, path)) = split_https_url(input) else {
+        return Err(BAD_URL_MSG.into());
+    };
+    let segs = path_segments(&path);
+    match host.as_str() {
+        "chromewebstore.google.com" => {
+            if segs.first() != Some(&"detail") || segs.len() < 2 {
+                return Err("That Chrome Web Store link is not an extension page".into());
+            }
+            chrome_target_from_segments(&segs[1..])
+        }
+        "chrome.google.com" => {
+            if segs.len() < 3 || segs[0] != "webstore" || segs[1] != "detail" {
+                return Err("That Chrome Web Store link is not an extension page".into());
+            }
+            chrome_target_from_segments(&segs[2..])
+        }
+        "addons.mozilla.org" => {
+            let Some(pos) = segs.iter().position(|s| *s == "addon") else {
+                return Err("That Firefox Add-ons link is not an add-on page".into());
+            };
+            let Some(slug) = segs.get(pos + 1) else {
+                return Err("That Firefox Add-ons link is not an add-on page".into());
+            };
+            if !is_valid_amo_slug(slug) {
+                return Err("Invalid Firefox add-on name in that link".into());
+            }
+            Ok(StoreTarget::FirefoxAmo {
+                slug: slug.to_string(),
+            })
+        }
+        _ => Err(BAD_URL_MSG.into()),
+    }
+}
+
+/// Legacy store URLs may append a tab segment (`/related`, `/reviews`,
+/// `/support`) after the id, so use the last segment that is a valid id.
+fn chrome_target_from_segments(segs: &[&str]) -> Result<StoreTarget, String> {
+    match segs.iter().rev().find(|s| is_chrome_id(s)) {
+        Some(id) => chrome_target(id),
+        None => Err("Invalid Chrome extension ID in that link".into()),
+    }
+}
+
+fn chrome_target(id: &str) -> Result<StoreTarget, String> {
+    if !is_chrome_id(id) {
+        return Err("Invalid Chrome extension ID in that link".into());
+    }
+    Ok(StoreTarget::ChromeWebStore { id: id.to_string() })
+}
+
+/// True when `url` is HTTPS and its host is a Google download host.
+pub fn chrome_download_host_allowed(url: &str) -> bool {
+    let Some((host, _)) = split_https_url(url) else {
+        return false;
+    };
+    host == "google.com"
+        || host.ends_with(".google.com")
+        || host == "googleusercontent.com"
+        || host.ends_with(".googleusercontent.com")
+        || host == "gvt1.com"
+        || host.ends_with(".gvt1.com")
+}
+
+/// True when `url` is HTTPS and its host is exactly a Mozilla add-on host.
+pub fn amo_download_host_allowed(url: &str) -> bool {
+    let Some((host, _)) = split_https_url(url) else {
+        return false;
+    };
+    host == "addons.mozilla.org" || host == "addons.cdn.mozilla.net"
+}
+
+fn https_redirect_policy(
+    allowed: fn(&str) -> bool,
+) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        if allowed(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect to a disallowed host")
+        }
+    })
+}
+
+/// Returns an error once the shared wall-clock `deadline` has passed.
+fn check_deadline(deadline: Instant) -> Result<(), String> {
+    if Instant::now() >= deadline {
+        Err(TIMEOUT_MSG.into())
+    } else {
+        Ok(())
+    }
+}
+
+fn client(allowed: fn(&str) -> bool) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(PER_READ_TIMEOUT)
+        .connect_timeout(PER_READ_TIMEOUT)
+        .redirect(https_redirect_policy(allowed))
+        .user_agent(USER_AGENT)
+        .https_only(true)
+        .build()
+        .map_err(|e| format!("could not start download: {e}"))
+}
+
+/// Reads a response body in chunks, refusing anything over `cap` bytes
+/// (checked while streaming, so an unbounded or lying response can never fill
+/// memory) and aborting once the shared wall-clock `deadline` has passed.
+fn read_capped(
+    mut resp: reqwest::blocking::Response,
+    cap: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > cap {
+            return Err("The extension download is too large".into());
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        check_deadline(deadline)?;
+        let n = match resp.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(if check_deadline(deadline).is_err() {
+                    TIMEOUT_MSG.into()
+                } else {
+                    format!("download failed: {e}")
+                });
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if buf.len() as u64 + n as u64 > cap {
+            return Err("The extension download is too large".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    check_deadline(deadline)?;
+    Ok(buf)
+}
+
+fn fetch(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    cap: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    check_deadline(deadline)?;
+    let resp = client.get(url).send().map_err(|e| {
+        if e.is_timeout() || check_deadline(deadline).is_err() {
+            TIMEOUT_MSG.to_string()
+        } else {
+            format!("download failed: {e}")
+        }
+    })?;
+    check_deadline(deadline)?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "The store returned an error (HTTP {})",
+            resp.status().as_u16()
+        ));
+    }
+    read_capped(resp, cap, deadline)
+}
+
+/// Private directory for store downloads: `<app cache dir>/store-downloads`.
+/// Falls back to the temp dir only when no home/cache dir is known.
+fn download_dir() -> PathBuf {
+    let base = crate::config::project_dirs()
+        .map(|d| d.cache_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join(crate::brand::APP_DIR_NAME));
+    base.join(DOWNLOAD_DIR_NAME)
+}
+
+/// Creates `dir` if needed and makes sure it is a real directory (not a
+/// symlink) with `0700` permissions on Unix.
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    let fail = |e: &dyn std::fmt::Display| format!("could not save download: {e}");
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent).map_err(|e| fail(&e))?;
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(fail(&e)),
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| fail(&e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("could not save download: download folder is not a private directory".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| fail(&e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort removal of downloads left behind by a crash or forced quit.
+/// Only regular files older than [`STALE_DOWNLOAD_AGE`] are removed, so a
+/// download another running instance is still installing is left alone.
+fn sweep_stale_downloads(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > STALE_DOWNLOAD_AGE);
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Writes `bytes` to a fresh file with an unpredictable name inside the
+/// private (`0700`) store download directory, with the given extension.
+fn save_temp(bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
+    let dir = download_dir();
+    ensure_private_dir(&dir)?;
+    sweep_stale_downloads(&dir);
+    let mut random = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut random);
+    let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let path = dir.join(format!("{name}.{ext}"));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&path)
+        .map_err(|e| format!("could not save download: {e}"))?;
+    if let Err(e) = f.write_all(bytes) {
+        let _ = fs::remove_file(&path);
+        return Err(format!("could not save download: {e}"));
+    }
+    Ok(path)
+}
+
+fn is_zip(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
+}
+
+fn is_crx(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"Cr24")
+}
+
+/// Chrome Web Store CRX download URL for a validated id.
+pub fn chrome_download_url(id: &str) -> String {
+    format!(
+        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.0.0&acceptformat=crx2,crx3&x=id%3D{id}%26uc"
+    )
+}
+
+fn download_chrome(id: &str, deadline: Instant) -> Result<DownloadedPackage, String> {
+    if !is_chrome_id(id) {
+        return Err("Invalid Chrome extension ID".into());
+    }
+    let client = client(chrome_download_host_allowed)?;
+    let bytes = fetch(&client, &chrome_download_url(id), MAX_PACKAGE_BYTES, deadline)?;
+    if bytes.is_empty() {
+        return Err(
+            "The Chrome Web Store has no download for this extension (it may be unlisted or unavailable)"
+                .into(),
+        );
+    }
+    if !(is_crx(&bytes) || is_zip(&bytes)) {
+        return Err("The Chrome Web Store did not return an extension package".into());
+    }
+    Ok(DownloadedPackage {
+        path: save_temp(&bytes, "crx")?,
+    })
+}
+
+/// Extracts and validates `current_version.file.url` from AMO metadata JSON.
+pub fn amo_file_url_from_json(json: &[u8]) -> Result<String, String> {
+    let v: serde_json::Value = serde_json::from_slice(json)
+        .map_err(|_| "Could not read the Firefox Add-ons response".to_string())?;
+    let url = v
+        .get("current_version")
+        .and_then(|c| c.get("file"))
+        .and_then(|f| f.get("url"))
+        .and_then(|u| u.as_str())
+        .ok_or_else(|| "This Firefox add-on has no downloadable file".to_string())?;
+    if !amo_download_host_allowed(url) {
+        return Err("Firefox Add-ons returned an unexpected download location".into());
+    }
+    Ok(url.to_string())
+}
+
+fn download_firefox(slug: &str, deadline: Instant) -> Result<DownloadedPackage, String> {
+    if !is_valid_amo_slug(slug) {
+        return Err("Invalid Firefox add-on name".into());
+    }
+    let client = client(amo_download_host_allowed)?;
+    let meta_url = format!("https://addons.mozilla.org/api/v5/addons/addon/{slug}/");
+    let meta = fetch(&client, &meta_url, MAX_AMO_JSON_BYTES, deadline)
+        .map_err(|e| format!("Could not look up this add-on on Firefox Add-ons: {e}"))?;
+    let file_url = amo_file_url_from_json(&meta)?;
+    let bytes = fetch(&client, &file_url, MAX_PACKAGE_BYTES, deadline)?;
+    if !is_zip(&bytes) {
+        return Err("Firefox Add-ons did not return an extension package".into());
+    }
+    Ok(DownloadedPackage {
+        path: save_temp(&bytes, "xpi")?,
+    })
+}
+
+/// Downloads the package for `target`. Call from a background thread only.
+pub fn download_store_package(target: &StoreTarget) -> Result<DownloadedPackage, String> {
+    let deadline = Instant::now() + DOWNLOAD_DEADLINE;
+    match target {
+        StoreTarget::ChromeWebStore { id } => download_chrome(id, deadline),
+        StoreTarget::FirefoxAmo { slug } => download_firefox(slug, deadline),
+    }
+}
+
+/// Removes a downloaded temp file (best effort).
+pub fn remove_download(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "cjpalhdlnbpafiamejdnhcphjbkeiagm";
+
+    fn chrome(input: &str) -> String {
+        match parse_store_url(input) {
+            Ok(StoreTarget::ChromeWebStore { id }) => id,
+            other => panic!("{input}: expected chrome target, got {other:?}"),
+        }
+    }
+
+    fn amo(input: &str) -> String {
+        match parse_store_url(input) {
+            Ok(StoreTarget::FirefoxAmo { slug }) => slug,
+            other => panic!("{input}: expected amo target, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_chrome_web_store_urls() {
+        assert_eq!(chrome(&format!("https://chromewebstore.google.com/detail/{ID}")), ID);
+        assert_eq!(
+            chrome(&format!("https://chromewebstore.google.com/detail/ublock-origin/{ID}")),
+            ID
+        );
+        assert_eq!(
+            chrome(&format!(
+                "https://chromewebstore.google.com/detail/ublock-origin/{ID}/?hl=en"
+            )),
+            ID
+        );
+        assert_eq!(
+            chrome(&format!(
+                "  https://chromewebstore.google.com/detail/ublock-origin/{ID}?pli=1#reviews "
+            )),
+            ID
+        );
+        assert_eq!(
+            chrome(&format!("https://chrome.google.com/webstore/detail/{ID}")),
+            ID
+        );
+        assert_eq!(
+            chrome(&format!(
+                "https://chrome.google.com/webstore/detail/ublock-origin/{ID}/related?hl=en-US"
+            )),
+            ID
+        );
+        assert_eq!(chrome(ID), ID);
+        assert_eq!(chrome(&format!("HTTPS://CHROMEWEBSTORE.GOOGLE.COM/detail/x/{ID}")), ID);
+    }
+
+    #[test]
+    fn parses_firefox_amo_urls() {
+        assert_eq!(amo("https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/"), "ublock-origin");
+        assert_eq!(amo("https://addons.mozilla.org/firefox/addon/ublock-origin"), "ublock-origin");
+        assert_eq!(amo("https://addons.mozilla.org/de/firefox/addon/ublock-origin/?utm_source=x"), "ublock-origin");
+        assert_eq!(amo("https://addons.mozilla.org/addon/ublock-origin"), "ublock-origin");
+        assert_eq!(
+            amo("https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/versions/"),
+            "ublock-origin"
+        );
+        assert_eq!(amo("https://addons.mozilla.org/fr/android/addon/Adblock_Plus.v2/"), "Adblock_Plus.v2");
+    }
+
+    #[test]
+    fn rejects_invalid_or_malicious_inputs() {
+        let bad = [
+            format!("http://chromewebstore.google.com/detail/{ID}"),
+            "http://addons.mozilla.org/en-US/firefox/addon/ublock-origin/".to_string(),
+            "https://evil.com/addon/foo".to_string(),
+            format!("https://evil.com/detail/{ID}"),
+            format!("https://chromewebstore.google.com.evil.com/detail/{ID}"),
+            "https://addons.mozilla.org.evil.com/en-US/firefox/addon/foo".to_string(),
+            format!("https://user@chromewebstore.google.com/detail/{ID}"),
+            format!("https://chromewebstore.google.com:8443/detail/{ID}"),
+            // bad id chars (q-z)
+            "https://chromewebstore.google.com/detail/qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".to_string(),
+            "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".to_string(),
+            // wrong length
+            "cjpalhdlnbpafiamejdnhcphjbkeiag".to_string(),
+            format!("{ID}a"),
+            "https://chromewebstore.google.com/detail/short".to_string(),
+            // legacy host without /webstore/detail
+            format!("https://chrome.google.com/detail/{ID}"),
+            // AMO slug path traversal / injection
+            "https://addons.mozilla.org/en-US/firefox/addon/../admin".to_string(),
+            "https://addons.mozilla.org/en-US/firefox/addon/..%2fadmin".to_string(),
+            "https://addons.mozilla.org/en-US/firefox/addon/foo%2Fbar".to_string(),
+            "https://addons.mozilla.org/en-US/firefox/addon/".to_string(),
+            "https://addons.mozilla.org/en-US/firefox/addon/a..b".to_string(),
+            format!("https://addons.mozilla.org/en-US/firefox/addon/{}", "a".repeat(129)),
+            "https://addons.mozilla.org/en-US/firefox/addon/foo bar".to_string(),
+            "javascript:alert(1)".to_string(),
+            "file:///etc/passwd".to_string(),
+            String::new(),
+        ];
+        for b in &bad {
+            assert!(parse_store_url(b).is_err(), "should reject {b:?}");
+        }
+    }
+
+    #[test]
+    fn amo_file_host_allowlist() {
+        assert!(amo_download_host_allowed("https://addons.mozilla.org/firefox/downloads/file/1/x.xpi"));
+        assert!(amo_download_host_allowed("https://addons.cdn.mozilla.net/user-media/addons/1/x.xpi"));
+        assert!(!amo_download_host_allowed("https://evil.com/x.xpi"));
+        assert!(!amo_download_host_allowed("https://addons.mozilla.org.evil.com/x.xpi"));
+        assert!(!amo_download_host_allowed("https://addons.cdn.mozilla.net.evil.com/x.xpi"));
+        assert!(!amo_download_host_allowed("https://sub.addons.cdn.mozilla.net/x.xpi"));
+        assert!(!amo_download_host_allowed("http://addons.mozilla.org/x.xpi"));
+        assert!(!amo_download_host_allowed("https://127.0.0.1/x.xpi"));
+        assert!(!amo_download_host_allowed("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn chrome_redirect_host_allowlist() {
+        assert!(chrome_download_host_allowed(&chrome_download_url(ID)));
+        assert!(chrome_download_host_allowed("https://clients2.googleusercontent.com/crx/blobs/x"));
+        assert!(chrome_download_host_allowed("https://r3---sn-abc.gvt1.com/x"));
+        assert!(!chrome_download_host_allowed("https://evil.com/x"));
+        assert!(!chrome_download_host_allowed("https://google.com.evil.com/x"));
+        assert!(!chrome_download_host_allowed("https://notgoogle.com/x"));
+        assert!(!chrome_download_host_allowed("http://clients2.google.com/x"));
+    }
+
+    #[test]
+    fn amo_json_file_url() {
+        let ok = br#"{"current_version":{"file":{"url":"https://addons.mozilla.org/firefox/downloads/file/1/u.xpi"}}}"#;
+        assert_eq!(
+            amo_file_url_from_json(ok).unwrap(),
+            "https://addons.mozilla.org/firefox/downloads/file/1/u.xpi"
+        );
+        let bad = br#"{"current_version":{"file":{"url":"https://evil.com/u.xpi"}}}"#;
+        assert!(amo_file_url_from_json(bad).is_err());
+        assert!(amo_file_url_from_json(br#"{}"#).is_err());
+        assert!(amo_file_url_from_json(b"not json").is_err());
+    }
+
+    #[test]
+    fn magic_checks_and_temp_file() {
+        assert!(is_crx(b"Cr24\x03\x00"));
+        assert!(is_zip(b"PK\x03\x04rest"));
+        assert!(!is_zip(b"<html>"));
+        let p = save_temp(b"PK\x03\x04", "xpi").unwrap();
+        assert_eq!(p.extension().and_then(|e| e.to_str()), Some("xpi"));
+        assert_eq!(fs::read(&p).unwrap(), b"PK\x03\x04");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        remove_download(&p);
+        assert!(!p.exists());
+        let dir = p.parent().unwrap();
+        assert_eq!(dir, download_dir());
+        assert_ne!(dir, std::env::temp_dir(), "not saved directly in shared temp");
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap();
+        assert_eq!(stem.len(), 32, "random file name: {stem}");
+        assert!(stem.bytes().all(|b| b.is_ascii_hexdigit()));
+        let p2 = save_temp(b"PK\x03\x04", "xpi").unwrap();
+        assert_ne!(p, p2);
+        remove_download(&p2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn stale_downloads_are_swept_but_fresh_ones_kept() {
+        let dir = download_dir();
+        ensure_private_dir(&dir).unwrap();
+        let fresh = save_temp(b"PK\x03\x04", "xpi").unwrap();
+        let old = dir.join("0123456789abcdef0123456789abcdef.crx");
+        fs::write(&old, b"Cr24").unwrap();
+        let past = std::time::SystemTime::now() - STALE_DOWNLOAD_AGE - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        sweep_stale_downloads(&dir);
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        remove_download(&fresh);
+    }
+
+    #[test]
+    fn wall_clock_deadline_times_out_when_passed() {
+        let future = Instant::now() + DOWNLOAD_DEADLINE;
+        assert!(check_deadline(future).is_ok());
+        let passed = Instant::now() - Duration::from_millis(1);
+        assert_eq!(check_deadline(passed).unwrap_err(), TIMEOUT_MSG);
+    }
+}

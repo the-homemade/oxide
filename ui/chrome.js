@@ -816,11 +816,17 @@
         renderExtensionsUi();
         break;
       case "ExtensionInstallReview":
+        ui.storeInstallBusy = false;
+        renderStoreInstallPill();
         showExtensionInstallReview(ev);
         return;
-      case "Toast": toast(ev.message || ""); return;
+      case "Toast":
+        if (ui.storeInstallBusy && !/^Downloading from /.test(ev.message || "")) { ui.storeInstallBusy = false; renderStoreInstallPill(); }
+        toast(ev.message || "");
+        return;
       case "Error":
         ui.themeSavePending = false;
+        if (ui.storeInstallBusy) { ui.storeInstallBusy = false; renderStoreInstallPill(); }
         toast(ev.message || "Something went wrong");
         return;
       default: console.warn("[oxide] unknown event", name); return;
@@ -1027,6 +1033,67 @@
     return state.bookmarks.some((b) => norm(b.url) === norm(url));
   }
 
+  // ======================================================================
+  // Direct store installs (Chrome Web Store / Firefox Add-ons)
+  // ======================================================================
+  // Mirrors the Rust-side validation in src/extensions/store.rs closely enough
+  // to decide when to show the pill; Rust re-validates every request.
+  function storeExtensionUrl(url) {
+    let u;
+    try { u = new URL(String(url || "")); } catch (e) { return null; }
+    if (u.protocol !== "https:" || u.username || u.password || (u.port && u.port !== "443")) return null;
+    const host = u.hostname.toLowerCase();
+    const segs = u.pathname.split("/").filter(Boolean);
+    const isId = (x) => /^[a-p]{32}$/.test(x || "");
+    if (host === "chromewebstore.google.com") {
+      return segs[0] === "detail" && segs.slice(1).some(isId) ? u.href : null;
+    }
+    if (host === "chrome.google.com") {
+      return segs[0] === "webstore" && segs[1] === "detail" && segs.slice(2).some(isId) ? u.href : null;
+    }
+    if (host === "addons.mozilla.org") {
+      const i = segs.indexOf("addon");
+      if (i < 0 || i + 1 >= segs.length) return null;
+      let slug = segs[i + 1];
+      try { slug = decodeURIComponent(slug); } catch (e) { return null; }
+      return slug.length <= 128 && !slug.includes("..") && /^[A-Za-z0-9._-]+$/.test(slug) ? u.href : null;
+    }
+    return null;
+  }
+
+  function renderStoreInstallPill() {
+    const btn = $("#store-install-btn");
+    if (!btn) return;
+    const t = activeTab();
+    const target = !state.private && t && !isInternal(t.url) ? storeExtensionUrl(t.url) : null;
+    btn.hidden = !target;
+    btn.dataset.url = target || "";
+    const busy = !!ui.storeInstallBusy;
+    btn.disabled = busy;
+    const label = $("#store-install-label");
+    if (label) label.textContent = busy ? "Downloading…" : "Install in Oxide";
+  }
+
+  function requestStoreInstall(url) {
+    url = String(url || "").trim();
+    if (!url) { toast("Paste a Chrome Web Store or Firefox Add-ons URL"); return; }
+    if (state.private || !state.extensionsCanInstall) { toast("Extensions cannot be installed from a private window"); return; }
+    if (ui.storeInstallBusy) { toast("An extension download is already in progress"); return; }
+    ui.storeInstallBusy = true;
+    renderStoreInstallPill();
+    sendCmd("InstallExtensionFromStore", { url: url });
+  }
+
+  function submitStoreUrlInput() {
+    const input = $("#ext-store-url");
+    if (!input || input.disabled) return;
+    const url = input.value.trim();
+    if (!url) { toast("Paste a Chrome Web Store or Firefox Add-ons URL"); return; }
+    ui.storeUrlDraft = "";
+    input.value = "";
+    requestStoreInstall(url);
+  }
+
   function renderToolbar() {
     const t = activeTab();
     $("#back-btn").disabled = !(t && t.canGoBack);
@@ -1075,6 +1142,7 @@
       const show = !state.private && t && /^https?:/i.test(t.url || "") && !isInternal(t.url);
       pwBtn.hidden = !show;
     }
+    renderStoreInstallPill();
     const splitBtn = $("#split-btn");
     if (splitBtn) splitBtn.classList.toggle("open", !!state.split);
     const layoutBtn = $("#layout-btn");
@@ -1935,6 +2003,10 @@
     html += '<button class="btn primary" data-ext-install="file"' + (canInstall ? "" : " disabled") + ">Install .crx / .xpi</button>";
     html += '<button class="btn" data-ext-install="unpacked"' + (canInstall ? "" : " disabled") + ">Load unpacked</button>";
     html += "</div>";
+    html += '<div class="ext-store-url">';
+    html += '<input type="text" id="ext-store-url" placeholder="Paste Chrome Web Store or Firefox Add-ons URL..." aria-label="Chrome Web Store or Firefox Add-ons URL" spellcheck="false" autocomplete="off" value="' + esc(ui.storeUrlDraft || "") + '"' + (canInstall ? "" : " disabled") + ">";
+    html += '<button class="btn" type="button" id="ext-store-install"' + (canInstall ? "" : " disabled") + ">Install from URL</button>";
+    html += "</div>";
     if (!canInstall) html += '<p class="ext-warn">Private windows cannot install or remove extensions.</p>';
     html += "</div>";
     const list = state.extensions || [];
@@ -1978,6 +2050,11 @@
     sendCmd("ExtensionOpenPopup", { id: id, x: r.left, y: r.bottom + 6 });
   }
   function handleExtensionSettingsClick(e) {
+    const storeBtn = e.target.closest("#ext-store-install");
+    if (storeBtn) {
+      if (!storeBtn.disabled) submitStoreUrlInput();
+      return true;
+    }
     const install = e.target.closest("[data-ext-install]");
     if (install) {
       if (install.disabled) return true;
@@ -2986,6 +3063,8 @@
   }
 
   function wireToolbar() {
+    const storeBtn = $("#store-install-btn");
+    if (storeBtn) storeBtn.addEventListener("click", () => { if (storeBtn.dataset.url) requestStoreInstall(storeBtn.dataset.url); });
     $("#new-tab-btn").addEventListener("click", () => newTab());
     const vnew = $("#vtab-new-btn");
     if (vnew) vnew.addEventListener("click", () => newTab());
@@ -3157,6 +3236,12 @@
       ui.settingsSection = b.dataset.section; renderSettings();
     });
     const c = $("#settings-content");
+    c.addEventListener("input", (e) => {
+      if (e.target && e.target.id === "ext-store-url") ui.storeUrlDraft = e.target.value;
+    });
+    c.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target && e.target.id === "ext-store-url") { e.preventDefault(); submitStoreUrlInput(); }
+    });
     c.addEventListener("click", (e) => {
       const sw = e.target.closest("[data-setting-switch]");
       if (sw) { const k = sw.dataset.settingSwitch; setSetting(k, !state.settings[k]); return; }

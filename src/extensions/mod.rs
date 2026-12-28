@@ -10,6 +10,7 @@ pub mod match_pattern;
 pub mod package;
 pub mod scanner;
 pub mod storage;
+pub mod store;
 
 use std::fs;
 use std::path::{Path, PathBuf};

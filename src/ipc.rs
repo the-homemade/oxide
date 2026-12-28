@@ -26,6 +26,8 @@ use crate::themes::{ThemeCatalog, ThemeDraft, MAX_ID_LEN, MAX_TOB_BYTES};
 pub const MAX_IPC_BYTES: usize = 256 * 1024;
 /// Longest address-bar / search input accepted.
 pub const MAX_INPUT_LEN: usize = 8 * 1024;
+/// Maximum length of a store URL accepted by InstallExtensionFromStore.
+pub const MAX_STORE_URL_INPUT_LEN: usize = 2048;
 /// Longest find-in-page query accepted.
 pub const MAX_FIND_LEN: usize = 1024;
 /// Longest master password / login password accepted over IPC.
@@ -408,6 +410,11 @@ pub enum IpcCommand {
         y: f64,
     },
     ExtensionClosePopup,
+    /// Download an extension from a Chrome Web Store / Firefox Add-ons URL (or
+    /// a bare Chrome extension id) and run it through the normal install flow.
+    InstallExtensionFromStore {
+        url: String,
+    },
 }
 
 fn default_gen_length() -> u8 {
@@ -776,6 +783,14 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
             }
         }
         IpcCommand::ExtensionInstallConfirm { token, .. } => check_extension_token(token),
+        IpcCommand::InstallExtensionFromStore { url } => {
+            check_len("store url", url, MAX_STORE_URL_INPUT_LEN)?;
+            if url.contains('\0') {
+                Err(IpcError::Validation("store url contains NUL".into()))
+            } else {
+                Ok(())
+            }
+        }
         IpcCommand::ExtensionSetEnabled { id, .. }
         | IpcCommand::ExtensionSetPinned { id, .. }
         | IpcCommand::ExtensionSetAllowPrivate { id, .. }
