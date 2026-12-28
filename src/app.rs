@@ -163,6 +163,9 @@ impl BrowserWindow {
         }
         self.ext_popup.take();
         self.host.prepare_close();
+        for view in self.views.values() {
+            webview::forget_tab_context_menu(view);
+        }
         self.views.clear();
     }
 }
@@ -306,9 +309,11 @@ pub struct App {
     /// Monotonic token for custom page context menus.
     page_menu_token: u64,
     /// "View page source" requests waiting for the page HTML, keyed by token.
-    pending_view_source: HashMap<u64, (WindowId, String)>,
+    pending_view_source: HashMap<u64, PendingViewSource>,
     /// "Save page as…" requests waiting for the page HTML / save dialog.
     pending_save_page: HashMap<u64, PendingSavePage>,
+    /// View-source tabs: (window key, tab) -> in-memory document token.
+    view_source_tabs: HashMap<(u64, TabId), String>,
 }
 
 /// State of an open custom page right-click menu.
@@ -319,7 +324,31 @@ struct PendingPageMenu {
     context: crate::context_menu::PageContext,
     items: Vec<crate::context_menu::MenuEntry>,
     opened_at: Instant,
+    /// Navigation generation of `tab` when the menu opened. An action is only
+    /// run while the tab is still on that document.
+    nav_generation: u64,
 }
+
+/// True when a page menu opened at `opened` may still act on a tab whose
+/// navigation generation is now `current`.
+fn page_menu_document_unchanged(opened: u64, current: u64) -> bool {
+    opened == current
+}
+
+/// A "View page source" request waiting for the page HTML.
+#[derive(Debug, Clone)]
+struct PendingViewSource {
+    window: WindowId,
+    tab: TabId,
+    page_url: String,
+    nav_generation: u64,
+    requested_at: Instant,
+}
+
+/// How long a "View page source" capture may stay pending.
+const VIEW_SOURCE_PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a "Save page as…" request may stay pending (the dialog can be slow).
+const SAVE_PAGE_PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone)]
 struct PendingSavePage {
@@ -327,6 +356,7 @@ struct PendingSavePage {
     page_url: String,
     html: Option<String>,
     path: Option<Option<PathBuf>>,
+    requested_at: Instant,
 }
 
 /// `activeTab`-only extensions may only see the active tab.
@@ -583,6 +613,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
         page_menu_token: 0,
         pending_view_source: HashMap::new(),
         pending_save_page: HashMap::new(),
+        view_source_tabs: HashMap::new(),
         adblock_persist: !start_private,
     };
 
@@ -932,6 +963,9 @@ impl App {
     }
 
     fn close_window(&mut self, id: WindowId) {
+        let key = window_key(id);
+        self.view_source_tabs.retain(|(w, _), _| *w != key);
+        crate::context_menu::forget_view_source_window(key);
         if let Some(mut w) = self.windows.remove(&id) {
             if !w.private {
                 self.save_session_of(&w);
@@ -967,6 +1001,7 @@ impl App {
         for id in ids {
             self.close_window(id);
         }
+        webview::unhook_tab_context_menu_mouse();
         let _ = std::fs::remove_dir_all(&self.private_data_dir);
     }
 
@@ -1057,18 +1092,28 @@ impl App {
             &self.shared.extensions.records_for_context(w.private),
             w.private,
         );
-        match w.host.build_tab(
-            ctx,
-            tab,
-            url,
-            wid,
-            w.private,
-            sink,
-            hooks,
-            dl_dir,
-            background,
-            &init_scripts,
-        ) {
+        let built = if self.view_source_tabs.contains_key(&(window_key(wid), tab)) {
+            // View-source tabs are recreated with their in-memory scheme handler
+            // and without extension scripts.
+            let vs_url = crate::context_menu::view_source_url(
+                &self.view_source_tabs[&(window_key(wid), tab)],
+            );
+            w.host.build_view_source_tab(ctx, tab, &vs_url, wid, w.private, sink, background)
+        } else {
+            w.host.build_tab(
+                ctx,
+                tab,
+                url,
+                wid,
+                w.private,
+                sink,
+                hooks,
+                dl_dir,
+                background,
+                &init_scripts,
+            )
+        };
+        match built {
             Ok(view) => {
                 let zoom = w.tabs.get(tab).map(|t| t.zoom).unwrap_or(1.0);
                 if (zoom - 1.0).abs() > f64::EPSILON {
@@ -1083,7 +1128,38 @@ impl App {
 
     fn drop_view(&mut self, wid: WindowId, tab: TabId) {
         if let Some(w) = self.windows.get_mut(&wid) {
+            if let Some(view) = w.views.get(&tab) {
+                webview::forget_tab_context_menu(view);
+            }
             w.views.remove(&tab);
+        }
+        self.forget_view_source(wid, tab);
+    }
+
+    /// Releases in-memory source documents of view-source tabs that no longer exist.
+    fn forget_closed_view_sources(&mut self, wid: WindowId) {
+        let key = window_key(wid);
+        let live: Vec<TabId> = self
+            .windows
+            .get(&wid)
+            .map(|w| w.tabs.tabs().iter().map(|t| t.id).collect())
+            .unwrap_or_default();
+        let gone: Vec<TabId> = self
+            .view_source_tabs
+            .keys()
+            .filter(|(k, tab)| *k == key && !live.contains(tab))
+            .map(|(_, tab)| *tab)
+            .collect();
+        for tab in gone {
+            self.forget_view_source(wid, tab);
+        }
+    }
+
+    /// Releases the in-memory source document of a closed view-source tab.
+    fn forget_view_source(&mut self, wid: WindowId, tab: TabId) {
+        let key = (window_key(wid), tab);
+        if self.view_source_tabs.remove(&key).is_some() {
+            crate::context_menu::forget_view_source_tab(key.0, tab);
         }
     }
 
@@ -1517,15 +1593,18 @@ impl App {
                     t.title = url.clone();
                 }
                 t.begin_navigation(NavTarget::Web(url.clone()));
+                t.bump_nav_generation();
             }
             w.readers.remove(&tab);
             w.reader_pending.remove(&tab);
         }
+        self.dismiss_page_menu_for_navigation(wid, tab);
         self.ensure_view(wid, tab, &url);
         self.sync_tabs(wid);
     }
 
     fn show_internal(&mut self, wid: WindowId, tab: TabId, page: InternalPage, record: bool) {
+        self.note_tab_navigation(wid, tab);
         if let Some(w) = self.windows.get_mut(&wid) {
             if let Some(t) = w.tabs.get_mut(tab) {
                 t.internal = Some(page);
@@ -1564,10 +1643,12 @@ impl App {
                         t.loading = true;
                         t.blocked_count = 0;
                         t.begin_restore();
+                        t.bump_nav_generation();
                     }
                     w.readers.remove(&tab);
                     w.reader_pending.remove(&tab);
                 }
+                self.dismiss_page_menu_for_navigation(wid, tab);
                 self.ensure_view(wid, tab, &url);
                 self.sync_tabs(wid);
             }
@@ -1610,6 +1691,9 @@ impl App {
             let Some(id) = tab.or(w.tabs.active_id()) else { return };
             let outcome = w.tabs.close(id);
             if outcome != CloseOutcome::NotFound {
+                if let Some(view) = w.views.get(&id) {
+                    webview::forget_tab_context_menu(view);
+                }
                 w.views.remove(&id);
                 w.readers.remove(&id);
                 w.reader_pending.remove(&id);
@@ -1618,6 +1702,7 @@ impl App {
         };
         match outcome {
             CloseOutcome::Closed { .. } => {
+                self.forget_closed_view_sources(wid);
                 self.ensure_active_view(wid);
                 // Closing a split tab exits split view; reset chrome height immediately
                 // so the native webview cannot cover the toolbar or tab strip.
@@ -1640,6 +1725,9 @@ impl App {
             let outcome = w.tabs.close_tabs_direction(tab, direction);
             if let CloseManyOutcome::Closed { closed, .. } = &outcome {
                 for id in closed {
+                    if let Some(view) = w.views.get(id) {
+                        webview::forget_tab_context_menu(view);
+                    }
                     w.views.remove(id);
                     w.readers.remove(id);
                     w.reader_pending.remove(id);
@@ -1649,6 +1737,7 @@ impl App {
         };
         match outcome {
             CloseManyOutcome::Closed { .. } => {
+                self.forget_closed_view_sources(wid);
                 self.ensure_active_view(wid);
                 // Closing a split partner exits split view; reset chrome height immediately
                 // so the native webview cannot cover the toolbar or tab strip.
@@ -1705,6 +1794,16 @@ impl App {
             HostEvent::PageLoad { window, tab, started, url } => {
                 let Some(w) = self.windows.get_mut(&window) else { return };
                 let Some(t) = w.tabs.get_mut(tab) else { return };
+                // Top-level navigation (including reloads and page-initiated
+                // loads): the document an open page menu was opened on is going
+                // away or has been replaced, so dismiss the menu.
+                t.bump_nav_generation();
+                let menu_on_tab = w.page_menu.as_ref().map(|m| m.tab == tab).unwrap_or(false);
+                if menu_on_tab {
+                    self.dismiss_page_menu_for_navigation(window, tab);
+                }
+                let Some(w) = self.windows.get_mut(&window) else { return };
+                let Some(t) = w.tabs.get_mut(tab) else { return };
                 t.loading = started;
                 if !url.is_empty() && url != "about:blank" {
                     t.url = url.clone();
@@ -1732,6 +1831,7 @@ impl App {
                 if !started
                     && !private
                     && crate::url::is_storable_user_url(&url)
+                    && !crate::context_menu::is_view_source_url(&url)
                     && url != "about:blank"
                 {
                     let title = w.tabs.get(tab).map(|t| t.title.clone()).unwrap_or_default();
@@ -2124,8 +2224,11 @@ impl App {
                 if let Some((tab, internal, url)) = info {
                     if let Some(page) = internal {
                         self.show_internal(wid, tab, page, false);
-                    } else if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
-                        let _ = v.reload();
+                    } else if self.windows.get(&wid).and_then(|w| w.active_view()).is_some() {
+                        self.note_tab_navigation(wid, tab);
+                        if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
+                            let _ = v.reload();
+                        }
                     } else if !url.is_empty() {
                         self.ensure_view(wid, tab, &url);
                     }
@@ -3008,6 +3111,9 @@ impl App {
     }
 
     fn reload_active(&mut self, wid: WindowId) {
+        if let Some(tab) = self.windows.get(&wid).and_then(|w| w.tabs.active_id()) {
+            self.note_tab_navigation(wid, tab);
+        }
         if let Some(v) = self.windows.get(&wid).and_then(|w| w.active_view()) {
             let _ = v.reload();
         }
@@ -3658,6 +3764,8 @@ fn session_of(w: &BrowserWindow) -> Vec<SessionTab> {
         .map(|t| {
             let url = match t.internal {
                 Some(p) => format!("{}://{}", crate::brand::SCHEME, p.as_str()),
+                // In-memory source documents do not survive a restart.
+                None if crate::context_menu::is_view_source_url(&t.url) => "about:blank".to_string(),
                 None => t.url.clone(),
             };
             let mut s = SessionTab::new(url, t.title.clone());
@@ -3803,6 +3911,7 @@ impl App {
             devtools: cfg!(debug_assertions),
         };
         let items = crate::context_menu::build_menu(&context);
+        let nav_generation = t.nav_generation;
         self.page_menu_token = self.page_menu_token.wrapping_add(1);
         let token = self.page_menu_token;
         if let Some(w) = self.windows.get_mut(&wid) {
@@ -3812,6 +3921,7 @@ impl App {
                 context,
                 items: items.clone(),
                 opened_at: Instant::now(),
+                nav_generation,
             });
             w.emit(ChromeEvent::PageContextMenu { token, x, y, items });
         }
@@ -3832,6 +3942,28 @@ impl App {
         }
     }
 
+    /// Marks a browser-initiated navigation of `tab` and dismisses a page menu
+    /// opened on that tab.
+    fn note_tab_navigation(&mut self, wid: WindowId, tab: TabId) {
+        if let Some(t) = self.windows.get_mut(&wid).and_then(|w| w.tabs.get_mut(tab)) {
+            t.bump_nav_generation();
+        }
+        self.dismiss_page_menu_for_navigation(wid, tab);
+    }
+
+    /// Dismisses the open page menu if it belongs to `tab`.
+    fn dismiss_page_menu_for_navigation(&mut self, wid: WindowId, tab: TabId) {
+        let hit = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.page_menu.as_ref())
+            .map(|m| m.tab == tab)
+            .unwrap_or(false);
+        if hit {
+            self.dismiss_chrome_overlays(wid);
+        }
+    }
+
     fn on_page_context_menu_action(&mut self, wid: WindowId, token: u64, action: &str) {
         let Some(menu) = self.windows.get(&wid).and_then(|w| w.page_menu.clone()) else {
             return;
@@ -3843,6 +3975,17 @@ impl App {
             return;
         };
         if !crate::context_menu::menu_allows(&menu.items, action) {
+            return;
+        }
+        // The page navigated or reloaded since the menu opened: never run the
+        // action (Paste, Cut, Select all, View source, ...) on the new document.
+        let current = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.tabs.get(menu.tab))
+            .map(|t| t.nav_generation);
+        if !current.is_some_and(|g| page_menu_document_unchanged(menu.nav_generation, g)) {
+            self.dismiss_page_menu_for_navigation(wid, menu.tab);
             return;
         }
         self.dismiss_chrome_overlays(wid);
@@ -3956,10 +4099,25 @@ impl App {
                 }
             }
             MenuAction::ViewSource => {
+                self.expire_pending_page_captures();
+                let nav_generation = self
+                    .windows
+                    .get(&wid)
+                    .and_then(|w| w.tabs.get(tab))
+                    .map(|t| t.nav_generation)
+                    .unwrap_or(0);
                 self.page_menu_token = self.page_menu_token.wrapping_add(1);
                 let token = self.page_menu_token;
-                self.pending_view_source
-                    .insert(token, (wid, ctx.page_url.clone()));
+                self.pending_view_source.insert(
+                    token,
+                    PendingViewSource {
+                        window: wid,
+                        tab,
+                        page_url: ctx.page_url.clone(),
+                        nav_generation,
+                        requested_at: Instant::now(),
+                    },
+                );
                 self.capture_page_source(wid, tab, token);
             }
             MenuAction::SavePage => {
@@ -3968,6 +4126,7 @@ impl App {
                         return;
                     }
                 }
+                self.expire_pending_page_captures();
                 self.page_menu_token = self.page_menu_token.wrapping_add(1);
                 let token = self.page_menu_token;
                 self.pending_save_page.insert(
@@ -3977,6 +4136,7 @@ impl App {
                         page_url: ctx.page_url.clone(),
                         html: None,
                         path: None,
+                        requested_at: Instant::now(),
                     },
                 );
                 self.capture_page_source(wid, tab, token);
@@ -4027,6 +4187,47 @@ impl App {
         }
     }
 
+    /// Drops view-source / save-page requests whose callbacks never arrived.
+    fn expire_pending_page_captures(&mut self) {
+        let now = Instant::now();
+        self.pending_view_source
+            .retain(|_, p| now.duration_since(p.requested_at) < VIEW_SOURCE_PENDING_TTL);
+        self.pending_save_page
+            .retain(|_, p| now.duration_since(p.requested_at) < SAVE_PAGE_PENDING_TTL);
+    }
+
+    /// Opens the escaped source document in a new tab served from memory by the
+    /// `oxide-src` scheme. Nothing is written to disk (private windows included).
+    fn open_view_source_tab(&mut self, wid: WindowId, page_url: &str, doc: String) {
+        let Some(tab) = self
+            .windows
+            .get_mut(&wid)
+            .map(|w| w.tabs.open_url("about:blank", true))
+        else {
+            return;
+        };
+        let key = window_key(wid);
+        let Some(vs_token) = crate::context_menu::store_view_source(key, tab, doc) else {
+            self.toast(wid, "Could not show page source");
+            return;
+        };
+        self.view_source_tabs.insert((key, tab), vs_token.clone());
+        let url = crate::context_menu::view_source_url(&vs_token);
+        if let Some(w) = self.windows.get_mut(&wid) {
+            if let Some(t) = w.tabs.get_mut(tab) {
+                t.url = url.clone();
+                t.title = format!("view-source:{page_url}");
+            }
+        }
+        self.ensure_view(wid, tab, &url);
+        if let Some(w) = self.windows.get_mut(&wid) {
+            if let Some(t) = w.tabs.get_mut(tab) {
+                t.title = format!("view-source:{page_url}");
+            }
+        }
+        self.sync_tabs(wid);
+    }
+
     fn on_page_source_captured(&mut self, token: u64, payload: &str) {
         // wry returns the script result as JSON: a string result is a quoted,
         // escaped JSON string.
@@ -4035,28 +4236,25 @@ impl App {
             Ok(other) => other.as_str().unwrap_or("").to_string(),
             Err(_) => payload.to_string(),
         };
-        if let Some((wid, page_url)) = self.pending_view_source.remove(&token) {
+        self.expire_pending_page_captures();
+        if let Some(pending) = self.pending_view_source.remove(&token) {
+            let wid = pending.window;
+            let page_url = pending.page_url;
             if !self.windows.contains_key(&wid) {
                 return;
             }
-            let doc = crate::context_menu::view_source_document(&page_url, &source);
-            // Load the source document from a private temp file: loading
-            // about:blank first and then calling load_html races with the
-            // initial navigation, which can wipe the rendered source.
-            let Some(url) = write_view_source_file(token, &doc) else {
-                self.toast(wid, "Could not show page source");
+            // The source tab navigated before its HTML came back: the captured
+            // DOM would not be the page the user asked about.
+            let unchanged = self
+                .windows
+                .get(&wid)
+                .and_then(|w| w.tabs.get(pending.tab))
+                .is_some_and(|t| page_menu_document_unchanged(pending.nav_generation, t.nav_generation));
+            if !unchanged {
                 return;
-            };
-            let Some(tab) = self.windows.get_mut(&wid).map(|w| w.tabs.open_url(&url, true)) else {
-                return;
-            };
-            self.ensure_view(wid, tab, &url);
-            if let Some(w) = self.windows.get_mut(&wid) {
-                if let Some(t) = w.tabs.get_mut(tab) {
-                    t.title = format!("view-source:{page_url}");
-                }
             }
-            self.sync_tabs(wid);
+            let doc = crate::context_menu::view_source_document(&page_url, &source);
+            self.open_view_source_tab(wid, &page_url, doc);
             return;
         }
         if let Some(p) = self.pending_save_page.get_mut(&token) {
@@ -4159,6 +4357,9 @@ impl App {
                 })
                 .unwrap_or_default();
             if let Some(w) = self.windows.get_mut(&wid) {
+                for view in w.views.values() {
+                    webview::forget_tab_context_menu(view);
+                }
                 w.views.clear();
             }
             for (tab, url) in tabs {
@@ -5000,20 +5201,6 @@ pub fn tab_security_state(internal: bool, url: &str) -> crate::url::SecurityStat
     }
 }
 
-/// Writes a view-source document to a private temp file and returns its file URL.
-fn write_view_source_file(token: u64, doc: &str) -> Option<String> {
-    let dir = std::env::temp_dir().join(format!("oxide-view-source-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let path = dir.join(format!("source-{token}.html"));
-    std::fs::write(&path, doc.as_bytes()).ok()?;
-    url::Url::from_file_path(&path).ok().map(|u| u.to_string())
-}
-
 fn suggested_page_filename(page_url: &str) -> String {
     let host = url::Url::parse(page_url)
         .ok()
@@ -5025,6 +5212,13 @@ fn suggested_page_filename(page_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_menu_actions_require_same_navigation_generation() {
+        assert!(page_menu_document_unchanged(3, 3));
+        // Any navigation start/commit or browser-initiated load bumps it.
+        assert!(!page_menu_document_unchanged(3, 4));
+    }
 
     #[test]
     fn overlay_grace_and_focus_only_on_closed_to_open() {

@@ -644,6 +644,64 @@ impl WindowHost {
         background: (u8, u8, u8, u8),
         initialization_scripts: &[String],
     ) -> wry::Result<WebView> {
+        self.build_tab_inner(
+            context,
+            tab,
+            url,
+            window_id,
+            private,
+            sink,
+            hooks,
+            download_dir,
+            background,
+            initialization_scripts,
+            false,
+        )
+    }
+
+    /// Creates a "View page source" tab webview that serves its document from
+    /// memory through the oxide-src custom scheme. **No IPC handler is attached.**
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_view_source_tab(
+        &self,
+        context: &mut WebContext,
+        tab: u64,
+        url: &str,
+        window_id: WindowId,
+        private: bool,
+        sink: Arc<EventSink>,
+        background: (u8, u8, u8, u8),
+    ) -> wry::Result<WebView> {
+        self.build_tab_inner(
+            context,
+            tab,
+            url,
+            window_id,
+            private,
+            sink,
+            RequestHooks::default(),
+            PathBuf::new(),
+            background,
+            &[],
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_tab_inner(
+        &self,
+        context: &mut WebContext,
+        tab: u64,
+        url: &str,
+        window_id: WindowId,
+        private: bool,
+        sink: Arc<EventSink>,
+        hooks: RequestHooks,
+        download_dir: PathBuf,
+        background: (u8, u8, u8, u8),
+        initialization_scripts: &[String],
+        view_source: bool,
+    ) -> wry::Result<WebView> {
         let s1 = sink.clone();
         let s2 = sink.clone();
         let s3 = sink.clone();
@@ -657,9 +715,19 @@ impl WindowHost {
             .with_clipboard(true)
             .with_devtools(cfg!(debug_assertions))
             .with_navigation_handler(move |target| {
+                if view_source {
+                    // A view-source tab only ever shows its own in-memory document.
+                    let allowed = crate::context_menu::is_view_source_url(&target)
+                        || target.trim().eq_ignore_ascii_case("about:blank");
+                    if !allowed {
+                        tracing::debug!(url = %target, "blocked navigation in a view-source tab");
+                    }
+                    return allowed;
+                }
                 // Pages must not navigate themselves into the internal UI origin
                 // or an extension origin.
-                let blocked = tab_navigation_blocked(&target);
+                let blocked = tab_navigation_blocked(&target)
+                    || crate::context_menu::is_view_source_url(&target);
                 if blocked {
                     tracing::warn!(url = %target, "blocked page navigation to internal or extension scheme");
                 }
@@ -667,6 +735,13 @@ impl WindowHost {
             });
         for script in initialization_scripts {
             builder = builder.with_initialization_script(script);
+        }
+        let mut builder = builder;
+        if view_source {
+            builder = builder.with_custom_protocol(
+                crate::context_menu::VIEW_SOURCE_SCHEME.to_string(),
+                move |_id, request| crate::context_menu::handle_view_source_request(&request),
+            );
         }
         let builder = builder
             .with_on_page_load_handler(move |ev, url| {
@@ -1015,6 +1090,21 @@ fn deliver_shortcut(window: WindowId, s: Shortcut) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
+/// Stops tracking a tab webview's native window for page-menu dismissal.
+/// Call before dropping the view.
+pub fn forget_tab_context_menu(view: &WebView) {
+    #[cfg(target_os = "windows")]
+    platform::forget_tab_hwnd(view);
+    #[cfg(not(target_os = "windows"))]
+    let _ = view;
+}
+
+/// Removes the native mouse hook used to dismiss page menus (Windows only).
+pub fn unhook_tab_context_menu_mouse() {
+    #[cfg(target_os = "windows")]
+    platform::unhook_mouse_hook();
+}
+
 // Platform hooks
 // ---------------------------------------------------------------------------------------------
 
@@ -1152,7 +1242,14 @@ mod platform {
                     emit(selection, probe_editable);
                 },
             );
-            let _ = fallback;
+            // If the selection probe never calls back (hung or crashed web
+            // process), still show the menu without a selection.
+            let fallback_timer = fallback.clone();
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(750), move || {
+                if let Some(emit) = fallback_timer.borrow_mut().take() {
+                    emit(String::new(), false);
+                }
+            });
             // Suppress the default WebKitGTK menu.
             true
         });
@@ -1370,6 +1467,25 @@ mod platform {
         static MOUSE_HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     }
 
+    /// Forgets a tab's container window so the mouse hook never matches a
+    /// closed (or later reused) HWND.
+    pub fn forget_tab_hwnd(view: &WebView) {
+        if let Some(hwnd) = controller_hwnd(view) {
+            let key = hwnd.0 as isize;
+            TAB_HWNDS.with(|t| t.borrow_mut().retain(|e| e.hwnd != key));
+        }
+    }
+
+    /// Removes the thread mouse hook installed for page-menu dismissal.
+    pub fn unhook_mouse_hook() {
+        use windows::Win32::UI::WindowsAndMessaging::{HHOOK, UnhookWindowsHookEx};
+        let h = MOUSE_HOOK.with(|c| c.replace(0));
+        if h != 0 {
+            // SAFETY: `h` is the hook handle returned by SetWindowsHookExW on this thread.
+            let _ = unsafe { UnhookWindowsHookEx(HHOOK(h as *mut _)) };
+        }
+    }
+
     fn controller_hwnd(view: &WebView) -> Option<windows::Win32::Foundation::HWND> {
         let mut hwnd = windows::Win32::Foundation::HWND::default();
         // SAFETY: COM getter with a valid out-pointer.
@@ -1506,8 +1622,22 @@ mod platform {
         wparam: windows::Win32::Foundation::WPARAM,
         lparam: windows::Win32::Foundation::LPARAM,
     ) -> windows::Win32::Foundation::LRESULT {
+        use windows::Win32::UI::WindowsAndMessaging::CallNextHookEx;
+        // A panic must never unwind across the FFI boundary.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mouse_hook_dismiss(code, wparam, lparam);
+        }));
+        // SAFETY: chaining to the next hook.
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }
+
+    fn mouse_hook_dismiss(
+        code: i32,
+        wparam: windows::Win32::Foundation::WPARAM,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) {
         use windows::Win32::UI::WindowsAndMessaging::{
-            CallNextHookEx, IsChild, MOUSEHOOKSTRUCT, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+            IsChild, MOUSEHOOKSTRUCT, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
             WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
         };
         if code >= 0 && lparam.0 != 0 {
@@ -1533,8 +1663,6 @@ mod platform {
                 }
             }
         }
-        // SAFETY: chaining to the next hook.
-        unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
 }
 

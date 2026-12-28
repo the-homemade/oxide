@@ -130,16 +130,33 @@ fn separator() -> MenuEntry {
     }
 }
 
-/// True for absolute \`http:\` / \`https:\` URLs without control characters.
+/// True for absolute \`http:\` / \`https:\` URLs without control characters that a
+/// tab may be opened on. Internal UI origins (\`oxide.localhost\`), extension
+/// origins (\`oxide-ext.*\`) and view-source documents are refused, matching
+/// the URLs the browser accepts for new tabs.
 pub fn is_web_url(url: &str) -> bool {
     let url = url.trim();
     if url.is_empty() || url.len() > MAX_URL_LEN || url.chars().any(|c| c.is_control()) {
         return false;
     }
-    match url::Url::parse(url) {
-        Ok(u) => matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()),
-        Err(_) => false,
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
     }
+    let Some(host) = u.host_str().filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if host == "oxide.localhost"
+        || host == "oxide-ext"
+        || host.starts_with("oxide-ext.")
+        || is_view_source_host(&host)
+    {
+        return false;
+    }
+    crate::app::tabs_create_url_allowed(url)
 }
 
 /// True when a URL may be copied to the clipboard: absolute, no control
@@ -279,13 +296,14 @@ pub fn view_source_document(page_url: &str, source: &str) -> String {
     )
 }
 
-/// Script that returns the page source as a JSON string.
+/// Script that returns the page source as a JSON string. The result is capped
+/// in the page (at \`MAX_SOURCE_CHARS\` UTF-16 units) before it crosses into Rust.
 pub const PAGE_SOURCE_JS: &str =
-    "(function(){try{var d=document.doctype;var dt='';if(d){dt='<!DOCTYPE '+d.name+(d.publicId?' PUBLIC \"'+d.publicId+'\"':'')+(!d.publicId&&d.systemId?' SYSTEM':'')+(d.systemId?' \"'+d.systemId+'\"':'')+'>\\n';}return dt+document.documentElement.outerHTML;}catch(e){return '';}})()";
+    "(function(){try{var d=document.doctype;var dt='';if(d){dt='<!DOCTYPE '+d.name+(d.publicId?' PUBLIC \"'+d.publicId+'\"':'')+(!d.publicId&&d.systemId?' SYSTEM':'')+(d.systemId?' \"'+d.systemId+'\"':'')+'>\\n';}var s=dt+document.documentElement.outerHTML;var m=5242880;if(s.length>m){s=s.slice(0,m);var c=s.charCodeAt(s.length-1);if(c>=0xD800&&c<=0xDBFF){s=s.slice(0,-1);}}return s;}catch(e){return '';}})()";
 
 /// Script that returns \`{selection, editable}\` for the current focus/selection.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub const SELECTION_PROBE_JS: &str = "(function(){try{var s=window.getSelection?String(window.getSelection()):'';var ae=document.activeElement;var ed=false;if(ae){var tag=(ae.tagName||'').toLowerCase();if(ae.isContentEditable){ed=true;}else if(tag==='textarea'){ed=!ae.readOnly&&!ae.disabled;if(!s&&ae.selectionStart!=null&&ae.selectionEnd>ae.selectionStart){s=ae.value.substring(ae.selectionStart,ae.selectionEnd);}}else if(tag==='input'){var t=(ae.type||'text').toLowerCase();ed=!ae.readOnly&&!ae.disabled&&['text','search','url','tel','email','password','number'].indexOf(t)>=0;try{if(!s&&ae.selectionStart!=null&&ae.selectionEnd>ae.selectionStart){s=ae.value.substring(ae.selectionStart,ae.selectionEnd);}}catch(e){}}}return JSON.stringify({selection:s,editable:ed});}catch(e){return JSON.stringify({selection:'',editable:false});}})()";
+pub const SELECTION_PROBE_JS: &str = "(function(){try{var s=window.getSelection?String(window.getSelection()):'';if(s.length>10000){s=s.slice(0,10000);}var ae=document.activeElement;var ed=false;if(ae){var tag=(ae.tagName||'').toLowerCase();if(ae.isContentEditable){ed=true;}else if(tag==='textarea'){ed=!ae.readOnly&&!ae.disabled;if(!s&&ae.selectionStart!=null&&ae.selectionEnd>ae.selectionStart){s=ae.value.substring(ae.selectionStart,Math.min(ae.selectionEnd,ae.selectionStart+10000));}}else if(tag==='input'){var t=(ae.type||'text').toLowerCase();ed=!ae.readOnly&&!ae.disabled&&['text','search','url','tel','email','password','number'].indexOf(t)>=0;try{if(!s&&ae.selectionStart!=null&&ae.selectionEnd>ae.selectionStart){s=ae.value.substring(ae.selectionStart,Math.min(ae.selectionEnd,ae.selectionStart+10000));}}catch(e){}}}return JSON.stringify({selection:s,editable:ed});}catch(e){return JSON.stringify({selection:'',editable:false});}})()";
 
 /// Script inserting \`text\` at the caret of the focused editable element.
 pub fn insert_text_script(text: &str) -> String {
@@ -304,6 +322,142 @@ pub fn insert_text_script(text: &str) -> String {
 pub fn edit_command_script(command: &str) -> String {
     let json = serde_json::to_string(command).unwrap_or_else(|_| "\"\"".into());
     format!("(function(){{try{{document.execCommand({json});}}catch(e){{}}}})();")
+}
+
+// ---------------------------------------------------------------------------------------------
+// View source (served from memory, never written to disk)
+// ---------------------------------------------------------------------------------------------
+
+/// Custom scheme that serves "View page source" documents from memory. Only
+/// view-source tab webviews register it, and they stay zero-IPC.
+pub const VIEW_SOURCE_SCHEME: &str = "oxide-src";
+
+/// Host of the Windows/Android rewrite of the view-source scheme
+/// (`http://oxide-src.localhost/...`).
+pub const VIEW_SOURCE_MAPPED_HOST: &str = "oxide-src.localhost";
+
+fn is_view_source_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case(VIEW_SOURCE_MAPPED_HOST)
+}
+
+struct ViewSourceDoc {
+    window: u64,
+    tab: u64,
+    html: String,
+}
+
+static VIEW_SOURCE_DOCS: std::sync::Mutex<Option<std::collections::HashMap<String, ViewSourceDoc>>> =
+    std::sync::Mutex::new(None);
+
+fn view_source_token_valid(token: &str) -> bool {
+    token.len() == 32 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Stores `html` in memory under a fresh 128-bit random token and returns the
+/// token. The document stays available (so the tab can reload) until
+/// `forget_view_source_tab` drops it.
+pub fn store_view_source(window: u64, tab: u64, html: String) -> Option<String> {
+    let mut bytes = [0u8; 16];
+    rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut bytes).ok()?;
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let mut guard = VIEW_SOURCE_DOCS.lock().ok()?;
+    let map = guard.get_or_insert_with(Default::default);
+    // A tab shows at most one source document.
+    map.retain(|_, d| !(d.window == window && d.tab == tab));
+    map.insert(token.clone(), ViewSourceDoc { window, tab, html });
+    Some(token)
+}
+
+/// URL a view-source tab loads for `token`.
+pub fn view_source_url(token: &str) -> String {
+    format!("{VIEW_SOURCE_SCHEME}://localhost/{token}")
+}
+
+/// Extracts the token from a view-source URL or protocol request URI, on every
+/// platform form (`oxide-src://localhost/<t>`, `oxide-src://<t>`,
+/// `http(s)://oxide-src.localhost/<t>`).
+pub fn view_source_token_from_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if parsed.query().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let scheme = parsed.scheme();
+    let ok = (scheme == VIEW_SOURCE_SCHEME && (host == "localhost" || host.is_empty()))
+        || (matches!(scheme, "http" | "https")
+            && crate::webview::maps_custom_scheme_to_localhost()
+            && is_view_source_host(&host));
+    if !ok {
+        return None;
+    }
+    let token = parsed.path().strip_prefix('/')?.to_ascii_lowercase();
+    view_source_token_valid(&token).then_some(token)
+}
+
+/// True for any URL that belongs to the view-source scheme (with or without a token).
+pub fn is_view_source_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with(&format!("{VIEW_SOURCE_SCHEME}://")) {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(&lower) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(is_view_source_host)
+}
+
+/// Drops the in-memory source document(s) shown by a tab.
+pub fn forget_view_source_tab(window: u64, tab: u64) {
+    if let Ok(mut guard) = VIEW_SOURCE_DOCS.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.retain(|_, d| !(d.window == window && d.tab == tab));
+        }
+    }
+}
+
+/// Drops every in-memory source document of a window.
+pub fn forget_view_source_window(window: u64) {
+    if let Ok(mut guard) = VIEW_SOURCE_DOCS.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.retain(|_, d| d.window != window);
+        }
+    }
+}
+
+fn lookup_view_source(token: &str) -> Option<String> {
+    let guard = VIEW_SOURCE_DOCS.lock().ok()?;
+    guard.as_ref()?.get(token).map(|d| d.html.clone())
+}
+
+/// Protocol handler for the view-source scheme: serves the stored document for
+/// the token in the request path, or 404.
+pub fn handle_view_source_request(
+    request: &wry::http::Request<Vec<u8>>,
+) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+    use std::borrow::Cow;
+    use wry::http::{Response, StatusCode};
+    let build = |status: StatusCode, mime: &'static str, body: Vec<u8>| {
+        Response::builder()
+            .status(status)
+            .header("Content-Type", mime)
+            .header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+            )
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Cache-Control", "no-store")
+            .header("Referrer-Policy", "no-referrer")
+            .body(Cow::Owned(body))
+            .unwrap_or_else(|_| Response::new(Cow::Owned(Vec::new())))
+    };
+    if request.method() != wry::http::Method::GET {
+        return build(StatusCode::METHOD_NOT_ALLOWED, "text/plain; charset=utf-8", b"method not allowed".to_vec());
+    }
+    match view_source_token_from_url(&request.uri().to_string()).and_then(|t| lookup_view_source(&t)) {
+        Some(html) => build(StatusCode::OK, "text/html; charset=utf-8", html.into_bytes()),
+        None => build(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", b"not found".to_vec()),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -521,6 +675,44 @@ mod tests {
         assert!(!is_web_url("https://"));
         assert!(!is_web_url("https://exa\nmple.com/"));
         assert!(!is_web_url(""));
+        // Internal UI, extension and view-source origins are never opened from the menu.
+        assert!(!is_web_url("https://oxide.localhost/ui/index.html"));
+        assert!(!is_web_url("http://oxide.localhost/settings"));
+        assert!(!is_web_url("https://OXIDE.LOCALHOST/"));
+        assert!(!is_web_url("http://oxide-ext.abcdef/popup.html"));
+        assert!(!is_web_url("https://oxide-src.localhost/0123456789abcdef0123456789abcdef"));
+        assert!(is_web_url("https://oxide.localhost.example.com/"));
+    }
+
+    #[test]
+    fn view_source_tokens_round_trip_and_reject_garbage() {
+        let token = store_view_source(1, 7, "<p>hi</p>".into()).unwrap();
+        assert!(view_source_token_valid(&token));
+        let url = view_source_url(&token);
+        assert_eq!(view_source_token_from_url(&url), Some(token.clone()));
+        assert_eq!(lookup_view_source(&token).as_deref(), Some("<p>hi</p>"));
+        assert_eq!(view_source_token_from_url("oxide-src://localhost/xyz"), None);
+        assert_eq!(view_source_token_from_url(&format!("{url}?x=1")), None);
+        assert_eq!(view_source_token_from_url("https://example.com/0123456789abcdef0123456789abcdef"), None);
+        assert_eq!(
+            view_source_token_from_url(&format!("https://oxide-src.localhost/{token}")).is_some(),
+            crate::webview::maps_custom_scheme_to_localhost()
+        );
+        assert!(is_view_source_url(&url));
+        assert!(is_view_source_url(&format!("http://oxide-src.localhost/{token}")));
+        assert!(!is_view_source_url("https://example.com/"));
+        // Replacing a tab's document drops the previous token.
+        let second = store_view_source(1, 7, "second".into()).unwrap();
+        assert_eq!(lookup_view_source(&token), None);
+        forget_view_source_tab(1, 7);
+        assert_eq!(lookup_view_source(&second), None);
+    }
+
+    #[test]
+    fn source_and_selection_scripts_cap_before_returning() {
+        assert!(PAGE_SOURCE_JS.contains("s.slice(0,m)"));
+        assert!(PAGE_SOURCE_JS.contains("m=5242880"));
+        assert!(SELECTION_PROBE_JS.contains("s.slice(0,10000)"));
     }
 
     #[test]
