@@ -1011,6 +1011,10 @@ impl App {
             &self.shared.extensions.records_for_context(w.private),
             w.private,
         );
+        // Store pages: route the store's own install button to Oxide (the script
+        // is inert on every other site). Runs in private tabs too; Rust refuses there.
+        let mut init_scripts = init_scripts;
+        init_scripts.push(crate::extensions::store::STORE_INSTALL_HOOK_SCRIPT.to_string());
         match w.host.build_tab(
             ctx,
             tab,
@@ -1801,6 +1805,9 @@ impl App {
                 if let Some(v) = self.windows.get(&window).and_then(|w| w.views.get(&tab)) {
                     webview::inject_cosmetic_css(v, &css);
                 }
+            }
+            HostEvent::StoreInstallRequested { window, tab, url } => {
+                self.on_store_install_sentinel(window, tab, &url);
             }
             HostEvent::TabFocused { window, tab } => {
                 let popover_open = self
@@ -3919,6 +3926,33 @@ impl App {
                 }
             }
             Err(e) => self.toast(wid, &e),
+        }
+    }
+
+    /// A tab navigated to the store-install sentinel (the store page's own
+    /// install button was clicked). The navigation was already cancelled.
+    /// Starts the normal store install flow only if the window is not private
+    /// and the tab is on an exact Chrome Web Store / Firefox Add-ons HTTPS host.
+    fn on_store_install_sentinel(&mut self, wid: WindowId, tab: u64, target: &str) {
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(true);
+        let committed = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.tabs.get(tab))
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        match crate::extensions::store::store_install_request(target, &committed, private) {
+            crate::extensions::store::StoreInstallRequest::NotSentinel => {}
+            crate::extensions::store::StoreInstallRequest::Rejected => {
+                if private && self.windows.contains_key(&wid) {
+                    self.toast(wid, "Extensions cannot be installed from a private window");
+                } else {
+                    tracing::warn!("ignored store install sentinel from a non-store page");
+                }
+            }
+            crate::extensions::store::StoreInstallRequest::Install(url) => {
+                self.install_extension_from_store(wid, &url);
+            }
         }
     }
 
