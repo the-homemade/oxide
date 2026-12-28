@@ -3687,6 +3687,19 @@ pub fn extension_picker_target_ok(window_exists: bool, private: bool) -> bool {
     window_exists && !private
 }
 
+/// Clears `extension_store_downloading` on drop while armed. The download
+/// worker disarms it after the completion event is sent, so the flag is
+/// normally cleared only by `on_extension_store_download_done`.
+struct StoreDownloadFlagGuard(Option<Arc<AtomicBool>>);
+
+impl Drop for StoreDownloadFlagGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(false, Ordering::Release);
+        }
+    }
+}
+
 impl App {
     fn toast(&mut self, wid: WindowId, message: &str) {
         if let Some(w) = self.windows.get_mut(&wid) {
@@ -3934,25 +3947,31 @@ impl App {
         }
         self.toast(wid, &format!("Downloading from {}…", target.store_name()));
         let proxy = self.proxy.clone();
-        let guard = Arc::clone(&self.extension_store_downloading);
+        let guard = StoreDownloadFlagGuard(Some(Arc::clone(&self.extension_store_downloading)));
         let spawned = std::thread::Builder::new()
             .name("extension-store-download".into())
             .spawn(move || {
+                // Only `on_extension_store_download_done` clears the flag once
+                // the event is delivered. The guard clears it only if the
+                // worker panics or `send_event` fails (event loop gone).
+                let mut guard = guard;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     crate::extensions::store::download_store_package(&target)
                 }));
                 let result = match result {
                     Ok(Ok(pkg)) => Ok(pkg.path),
                     Ok(Err(e)) => Err(e),
-                    Err(_) => {
-                        guard.store(false, Ordering::Release);
-                        Err("Extension download failed".to_string())
-                    }
+                    Err(_) => Err("Extension download failed".to_string()),
                 };
-                let _ = proxy.send_event(UserEvent::ExtensionStoreDownloadDone {
-                    window: wid,
-                    result,
-                });
+                if proxy
+                    .send_event(UserEvent::ExtensionStoreDownloadDone {
+                        window: wid,
+                        result,
+                    })
+                    .is_ok()
+                {
+                    guard.0 = None;
+                }
             });
         if let Err(e) = spawned {
             self.extension_store_downloading

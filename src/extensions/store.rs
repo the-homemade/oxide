@@ -9,15 +9,25 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Hard cap for a downloaded extension package (50 MB).
 pub const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
 /// Cap for the Firefox Add-ons metadata JSON (2 MB).
 pub const MAX_AMO_JSON_BYTES: u64 = 2 * 1024 * 1024;
-/// Per-request timeout.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total wall-clock budget for one store install download. Shared across the
+/// Firefox Add-ons metadata request and the package request, so a slow-drip
+/// server cannot keep a download (and the in-progress flag) alive forever.
+pub const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(30);
+/// Per-operation timeout (connect, each read). Shorter than the overall
+/// deadline; in reqwest's blocking client this resets on every read, so the
+/// wall-clock deadline above is what actually bounds the whole download.
+pub const PER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT_MSG: &str = "The extension download timed out";
+/// Subdirectory (under the app cache dir) holding store downloads.
+const DOWNLOAD_DIR_NAME: &str = "store-downloads";
+/// Leftover downloads older than this are swept before saving a new one.
+const STALE_DOWNLOAD_AGE: Duration = Duration::from_secs(60 * 60);
 const MAX_REDIRECTS: usize = 5;
 const MAX_STORE_URL_LEN: usize = 2048;
 const MAX_AMO_SLUG_LEN: usize = 128;
@@ -202,10 +212,19 @@ fn https_redirect_policy(
     })
 }
 
+/// Returns an error once the shared wall-clock `deadline` has passed.
+fn check_deadline(deadline: Instant) -> Result<(), String> {
+    if Instant::now() >= deadline {
+        Err(TIMEOUT_MSG.into())
+    } else {
+        Ok(())
+    }
+}
+
 fn client(allowed: fn(&str) -> bool) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .connect_timeout(Duration::from_secs(15))
+        .timeout(PER_READ_TIMEOUT)
+        .connect_timeout(PER_READ_TIMEOUT)
         .redirect(https_redirect_policy(allowed))
         .user_agent(USER_AGENT)
         .https_only(true)
@@ -213,51 +232,148 @@ fn client(allowed: fn(&str) -> bool) -> Result<reqwest::blocking::Client, String
         .map_err(|e| format!("could not start download: {e}"))
 }
 
-/// Reads a response body, refusing anything over `cap` bytes (checked while
-/// streaming, so an unbounded or lying response can never fill memory).
-fn read_capped(resp: reqwest::blocking::Response, cap: u64) -> Result<Vec<u8>, String> {
+/// Reads a response body in chunks, refusing anything over `cap` bytes
+/// (checked while streaming, so an unbounded or lying response can never fill
+/// memory) and aborting once the shared wall-clock `deadline` has passed.
+fn read_capped(
+    mut resp: reqwest::blocking::Response,
+    cap: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length() {
         if len > cap {
             return Err("The extension download is too large".into());
         }
     }
-    let mut buf = Vec::new();
-    resp.take(cap + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("download failed: {e}"))?;
-    if buf.len() as u64 > cap {
-        return Err("The extension download is too large".into());
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        check_deadline(deadline)?;
+        let n = match resp.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(if check_deadline(deadline).is_err() {
+                    TIMEOUT_MSG.into()
+                } else {
+                    format!("download failed: {e}")
+                });
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if buf.len() as u64 + n as u64 > cap {
+            return Err("The extension download is too large".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
     }
+    check_deadline(deadline)?;
     Ok(buf)
 }
 
-fn fetch(client: &reqwest::blocking::Client, url: &str, cap: u64) -> Result<Vec<u8>, String> {
-    let resp = client
-        .get(url)
-        .send()
-        .map_err(|e| format!("download failed: {e}"))?;
+fn fetch(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    cap: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    check_deadline(deadline)?;
+    let resp = client.get(url).send().map_err(|e| {
+        if e.is_timeout() || check_deadline(deadline).is_err() {
+            TIMEOUT_MSG.to_string()
+        } else {
+            format!("download failed: {e}")
+        }
+    })?;
+    check_deadline(deadline)?;
     if !resp.status().is_success() {
         return Err(format!(
             "The store returned an error (HTTP {})",
             resp.status().as_u16()
         ));
     }
-    read_capped(resp, cap)
+    read_capped(resp, cap, deadline)
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Private directory for store downloads: `<app cache dir>/store-downloads`.
+/// Falls back to the temp dir only when no home/cache dir is known.
+fn download_dir() -> PathBuf {
+    let base = crate::config::project_dirs()
+        .map(|d| d.cache_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join(crate::brand::APP_DIR_NAME));
+    base.join(DOWNLOAD_DIR_NAME)
+}
 
-/// Writes `bytes` to a fresh private temp file with the given extension.
+/// Creates `dir` if needed and makes sure it is a real directory (not a
+/// symlink) with `0700` permissions on Unix.
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    let fail = |e: &dyn std::fmt::Display| format!("could not save download: {e}");
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent).map_err(|e| fail(&e))?;
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(fail(&e)),
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| fail(&e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("could not save download: download folder is not a private directory".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| fail(&e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort removal of downloads left behind by a crash or forced quit.
+/// Only regular files older than [`STALE_DOWNLOAD_AGE`] are removed, so a
+/// download another running instance is still installing is left alone.
+fn sweep_stale_downloads(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > STALE_DOWNLOAD_AGE);
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Writes `bytes` to a fresh file with an unpredictable name inside the
+/// private (`0700`) store download directory, with the given extension.
 fn save_temp(bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "oxide-store-{}-{nanos}-{n}.{ext}",
-        std::process::id()
-    ));
+    let dir = download_dir();
+    ensure_private_dir(&dir)?;
+    sweep_stale_downloads(&dir);
+    let mut random = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut random);
+    let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let path = dir.join(format!("{name}.{ext}"));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -290,12 +406,12 @@ pub fn chrome_download_url(id: &str) -> String {
     )
 }
 
-fn download_chrome(id: &str) -> Result<DownloadedPackage, String> {
+fn download_chrome(id: &str, deadline: Instant) -> Result<DownloadedPackage, String> {
     if !is_chrome_id(id) {
         return Err("Invalid Chrome extension ID".into());
     }
     let client = client(chrome_download_host_allowed)?;
-    let bytes = fetch(&client, &chrome_download_url(id), MAX_PACKAGE_BYTES)?;
+    let bytes = fetch(&client, &chrome_download_url(id), MAX_PACKAGE_BYTES, deadline)?;
     if bytes.is_empty() {
         return Err(
             "The Chrome Web Store has no download for this extension (it may be unlisted or unavailable)"
@@ -326,16 +442,16 @@ pub fn amo_file_url_from_json(json: &[u8]) -> Result<String, String> {
     Ok(url.to_string())
 }
 
-fn download_firefox(slug: &str) -> Result<DownloadedPackage, String> {
+fn download_firefox(slug: &str, deadline: Instant) -> Result<DownloadedPackage, String> {
     if !is_valid_amo_slug(slug) {
         return Err("Invalid Firefox add-on name".into());
     }
     let client = client(amo_download_host_allowed)?;
     let meta_url = format!("https://addons.mozilla.org/api/v5/addons/addon/{slug}/");
-    let meta = fetch(&client, &meta_url, MAX_AMO_JSON_BYTES)
+    let meta = fetch(&client, &meta_url, MAX_AMO_JSON_BYTES, deadline)
         .map_err(|e| format!("Could not look up this add-on on Firefox Add-ons: {e}"))?;
     let file_url = amo_file_url_from_json(&meta)?;
-    let bytes = fetch(&client, &file_url, MAX_PACKAGE_BYTES)?;
+    let bytes = fetch(&client, &file_url, MAX_PACKAGE_BYTES, deadline)?;
     if !is_zip(&bytes) {
         return Err("Firefox Add-ons did not return an extension package".into());
     }
@@ -346,9 +462,10 @@ fn download_firefox(slug: &str) -> Result<DownloadedPackage, String> {
 
 /// Downloads the package for `target`. Call from a background thread only.
 pub fn download_store_package(target: &StoreTarget) -> Result<DownloadedPackage, String> {
+    let deadline = Instant::now() + DOWNLOAD_DEADLINE;
     match target {
-        StoreTarget::ChromeWebStore { id } => download_chrome(id),
-        StoreTarget::FirefoxAmo { slug } => download_firefox(slug),
+        StoreTarget::ChromeWebStore { id } => download_chrome(id, deadline),
+        StoreTarget::FirefoxAmo { slug } => download_firefox(slug, deadline),
     }
 }
 
@@ -512,5 +629,47 @@ mod tests {
         }
         remove_download(&p);
         assert!(!p.exists());
+        let dir = p.parent().unwrap();
+        assert_eq!(dir, download_dir());
+        assert_ne!(dir, std::env::temp_dir(), "not saved directly in shared temp");
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap();
+        assert_eq!(stem.len(), 32, "random file name: {stem}");
+        assert!(stem.bytes().all(|b| b.is_ascii_hexdigit()));
+        let p2 = save_temp(b"PK\x03\x04", "xpi").unwrap();
+        assert_ne!(p, p2);
+        remove_download(&p2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn stale_downloads_are_swept_but_fresh_ones_kept() {
+        let dir = download_dir();
+        ensure_private_dir(&dir).unwrap();
+        let fresh = save_temp(b"PK\x03\x04", "xpi").unwrap();
+        let old = dir.join("0123456789abcdef0123456789abcdef.crx");
+        fs::write(&old, b"Cr24").unwrap();
+        let past = std::time::SystemTime::now() - STALE_DOWNLOAD_AGE - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        sweep_stale_downloads(&dir);
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        remove_download(&fresh);
+    }
+
+    #[test]
+    fn wall_clock_deadline_times_out_when_passed() {
+        let future = Instant::now() + DOWNLOAD_DEADLINE;
+        assert!(check_deadline(future).is_ok());
+        let passed = Instant::now() - Duration::from_millis(1);
+        assert_eq!(check_deadline(passed).unwrap_err(), TIMEOUT_MSG);
     }
 }
