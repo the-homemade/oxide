@@ -138,6 +138,19 @@ pub struct Tab {
     /// document it was opened on.
     #[serde(skip)]
     pub nav_generation: u64,
+    /// URL of the top-level document that is actually committed in this tab.
+    /// Unlike [`Tab::url`] (which the address bar and Back/Forward set to the
+    /// destination before it commits) this is written only from page-load
+    /// events, so it always names the page that is really loaded.
+    #[serde(skip)]
+    pub committed_url: String,
+    /// True from a browser-initiated navigation (address bar, Back/Forward)
+    /// until the next top-level page-load event.
+    #[serde(skip)]
+    pub browser_nav_pending: bool,
+    /// When this tab last started a store install from the store-page sentinel.
+    #[serde(skip)]
+    pub last_sentinel_install: Option<std::time::Instant>,
 }
 
 impl Tab {
@@ -165,12 +178,65 @@ impl Tab {
             pending_commit: false,
             restoring_history: false,
             nav_generation: 0,
+            committed_url: String::new(),
+            browser_nav_pending: false,
+            last_sentinel_install: None,
         }
     }
 
     /// Records that a top-level navigation started or committed in this tab.
     pub fn bump_nav_generation(&mut self) {
         self.nav_generation = self.nav_generation.wrapping_add(1);
+    }
+
+    /// Records that the browser (address bar or Back/Forward) started a
+    /// navigation in this tab. Until it commits, the previously committed
+    /// document is still loaded and may still run script.
+    pub fn note_browser_navigation(&mut self) {
+        self.browser_nav_pending = true;
+    }
+
+    /// Records a top-level page-load event (`Started` is the commit on every
+    /// platform wry supports; `Finished` refreshes the final URL).
+    pub fn note_page_load(&mut self, url: &str) {
+        self.browser_nav_pending = false;
+        if url.is_empty() {
+            return;
+        }
+        if url == "about:blank" {
+            self.committed_url.clear();
+        } else {
+            self.committed_url = url.to_string();
+        }
+    }
+
+    /// The tab stopped showing a web document (built-in page, view dropped).
+    pub fn clear_committed_page(&mut self) {
+        self.committed_url.clear();
+        self.browser_nav_pending = false;
+    }
+
+    /// The committed top-level URL a store-install sentinel must be judged
+    /// against, or `None` while a browser-initiated navigation is pending.
+    pub fn sentinel_committed_url(&self) -> Option<&str> {
+        if self.browser_nav_pending {
+            None
+        } else {
+            Some(&self.committed_url)
+        }
+    }
+
+    /// Per-tab cooldown for sentinel-triggered store installs. Returns true
+    /// (and records `now`) when no sentinel install started in this tab within
+    /// `cooldown`; returns false otherwise.
+    pub fn sentinel_cooling_down(&self, now: std::time::Instant, cooldown: std::time::Duration) -> bool {
+        self.last_sentinel_install
+            .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
+    }
+
+    /// Records that a sentinel-triggered store install started in this tab.
+    pub fn note_sentinel_install(&mut self, now: std::time::Instant) {
+        self.last_sentinel_install = Some(now);
     }
 
     fn sync_nav_flags(&mut self) {
@@ -1501,5 +1567,72 @@ mod tests {
         assert_eq!(m.active_id(), Some(ids[3]));
         assert!(m.get(ids[2]).is_some());
         assert!(m.get(ids[3]).is_some());
+    }
+
+    #[test]
+    fn committed_url_ignores_destination_until_page_load() {
+        let (mut m, ids) = mgr_with(1);
+        let id = ids[0];
+        let t = m.get_mut(id).unwrap();
+        // Nothing committed yet.
+        assert_eq!(t.sentinel_committed_url(), Some(""));
+        t.note_page_load("https://evil.test/attack");
+        assert_eq!(t.sentinel_committed_url(), Some("https://evil.test/attack"));
+
+        // Address bar: `url` becomes the destination, committed stays the loaded page.
+        t.url = "https://chromewebstore.google.com/detail/x/jghecgabfgfdldnmbfkhmffcabddioke".into();
+        t.begin_navigation(NavTarget::Web(t.url.clone()));
+        t.note_browser_navigation();
+        assert_eq!(t.sentinel_committed_url(), None);
+
+        // Commit of the store page.
+        t.note_page_load("https://chromewebstore.google.com/detail/x/jghecgabfgfdldnmbfkhmffcabddioke");
+        assert_eq!(
+            t.sentinel_committed_url(),
+            Some("https://chromewebstore.google.com/detail/x/jghecgabfgfdldnmbfkhmffcabddioke")
+        );
+
+        // Back/Forward restore to an attacker page: pending until it commits.
+        t.url = "https://evil.test/attack".into();
+        t.begin_restore();
+        t.note_browser_navigation();
+        assert_eq!(t.sentinel_committed_url(), None);
+        t.note_page_load("https://evil.test/attack");
+        assert_eq!(t.sentinel_committed_url(), Some("https://evil.test/attack"));
+
+        // Page-initiated navigation (link click) updates on commit.
+        t.note_page_load("https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/");
+        assert_eq!(
+            t.sentinel_committed_url(),
+            Some("https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/")
+        );
+
+        // Empty event URLs keep the last committed document; about:blank clears it.
+        t.note_page_load("");
+        assert!(t.sentinel_committed_url().is_some_and(|u| u.starts_with("https://addons.mozilla.org/")));
+        t.note_page_load("about:blank");
+        assert_eq!(t.sentinel_committed_url(), Some(""));
+
+        // Built-in pages / dropped views clear it and any pending flag.
+        t.note_page_load("https://evil.test/");
+        t.note_browser_navigation();
+        t.clear_committed_page();
+        assert_eq!(t.sentinel_committed_url(), Some(""));
+    }
+
+    #[test]
+    fn sentinel_cooldown_is_per_tab_and_three_seconds() {
+        use std::time::{Duration, Instant};
+        let (mut m, ids) = mgr_with(2);
+        let cooldown = Duration::from_secs(3);
+        let t0 = Instant::now();
+        let a = m.get_mut(ids[0]).unwrap();
+        assert!(!a.sentinel_cooling_down(t0, cooldown));
+        a.note_sentinel_install(t0);
+        assert!(a.sentinel_cooling_down(t0 + Duration::from_millis(50), cooldown));
+        assert!(a.sentinel_cooling_down(t0 + Duration::from_millis(2999), cooldown));
+        assert!(!a.sentinel_cooling_down(t0 + Duration::from_secs(3), cooldown));
+        let b = m.get_mut(ids[1]).unwrap();
+        assert!(!b.sentinel_cooling_down(t0 + Duration::from_millis(50), cooldown));
     }
 }

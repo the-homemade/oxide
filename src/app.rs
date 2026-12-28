@@ -305,6 +305,10 @@ pub struct App {
     /// thread. Cleared when the result is handled on the event loop, or by the
     /// download thread if it panics or cannot be spawned.
     extension_store_downloading: Arc<AtomicBool>,
+    /// Set while a store download started by the store-page sentinel is in
+    /// flight: its result must always be confirmed in the review modal, and
+    /// it must not replace a review that is already open.
+    store_download_sentinel: Option<&'static str>,
     adblock_persist: bool,
     /// Monotonic token for custom page context menus.
     page_menu_token: u64,
@@ -614,6 +618,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
         pending_view_source: HashMap::new(),
         pending_save_page: HashMap::new(),
         view_source_tabs: HashMap::new(),
+        store_download_sentinel: None,
         adblock_persist: !start_private,
     };
 
@@ -1092,6 +1097,10 @@ impl App {
             &self.shared.extensions.records_for_context(w.private),
             w.private,
         );
+        // Store pages: route the store's own install button to Oxide (the script
+        // is inert on every other site). Runs in private tabs too; Rust refuses there.
+        let mut init_scripts = init_scripts;
+        init_scripts.push(crate::extensions::store::STORE_INSTALL_HOOK_SCRIPT.to_string());
         let built = if self.view_source_tabs.contains_key(&(window_key(wid), tab)) {
             // View-source tabs are recreated with their in-memory scheme handler
             // and without extension scripts.
@@ -1132,6 +1141,9 @@ impl App {
                 webview::forget_tab_context_menu(view);
             }
             w.views.remove(&tab);
+            if let Some(t) = w.tabs.get_mut(tab) {
+                t.clear_committed_page();
+            }
         }
         self.forget_view_source(wid, tab);
     }
@@ -1594,6 +1606,7 @@ impl App {
                 }
                 t.begin_navigation(NavTarget::Web(url.clone()));
                 t.bump_nav_generation();
+                t.note_browser_navigation();
             }
             w.readers.remove(&tab);
             w.reader_pending.remove(&tab);
@@ -1609,6 +1622,7 @@ impl App {
             if let Some(t) = w.tabs.get_mut(tab) {
                 t.internal = Some(page);
                 t.url = String::new();
+                t.clear_committed_page();
                 t.title = page.title().to_string();
                 t.loading = false;
                 t.favicon = None;
@@ -1644,6 +1658,7 @@ impl App {
                         t.blocked_count = 0;
                         t.begin_restore();
                         t.bump_nav_generation();
+                        t.note_browser_navigation();
                     }
                     w.readers.remove(&tab);
                     w.reader_pending.remove(&tab);
@@ -1805,6 +1820,9 @@ impl App {
                 let Some(w) = self.windows.get_mut(&window) else { return };
                 let Some(t) = w.tabs.get_mut(tab) else { return };
                 t.loading = started;
+                // Page-load events are top-level only; record the document that
+                // is really committed (see `Tab::committed_url`).
+                t.note_page_load(&url);
                 if !url.is_empty() && url != "about:blank" {
                     t.url = url.clone();
                 }
@@ -1948,6 +1966,9 @@ impl App {
                 if let Some(v) = self.windows.get(&window).and_then(|w| w.views.get(&tab)) {
                     webview::inject_cosmetic_css(v, &css);
                 }
+            }
+            HostEvent::StoreInstallRequested { window, tab, url } => {
+                self.on_store_install_sentinel(window, tab, &url);
             }
             HostEvent::TabFocused { window, tab } => {
                 let popover_open = self
@@ -2825,7 +2846,7 @@ impl App {
                 self.confirm_extension_install(wid, &token, accept);
             }
             IpcCommand::InstallExtensionFromStore { url } => {
-                self.install_extension_from_store(wid, &url);
+                self.install_extension_from_store(wid, &url, None);
             }
             IpcCommand::PageContextMenuAction { token, action } => {
                 self.on_page_context_menu_action(wid, token, &action);
@@ -4467,10 +4488,13 @@ impl App {
     const INSTALL_REVIEW_MAX_LINES: usize = 8;
 
     /// Builds the install review event for a Warning or Blocked scan.
-    fn install_review_event(
+    /// Review event that also names the store the package came from (store-page
+    /// sentinel installs, which always ask for confirmation).
+    fn install_review_event_from_store(
         token: String,
         name: String,
         report: &crate::extensions::scanner::ScanReport,
+        store: Option<&str>,
     ) -> ChromeEvent {
         let lines = report.display_findings();
         let more = lines.len().saturating_sub(Self::INSTALL_REVIEW_MAX_LINES);
@@ -4478,6 +4502,7 @@ impl App {
             token,
             name,
             verdict: report.verdict.as_str().to_string(),
+            store: store.unwrap_or("").to_string(),
             findings: lines
                 .iter()
                 .take(Self::INSTALL_REVIEW_MAX_LINES)
@@ -4493,12 +4518,31 @@ impl App {
     }
 
     fn install_extension_from_path(&mut self, wid: WindowId, picked: PathBuf, unpacked: bool) {
+        self.install_extension_from_path_inner(wid, picked, unpacked, None);
+    }
+
+    /// `sentinel_store`: `Some(store)` when the package came from a store-page
+    /// sentinel install; the review modal is then always shown (Clean too).
+    fn install_extension_from_path_inner(
+        &mut self,
+        wid: WindowId,
+        picked: PathBuf,
+        unpacked: bool,
+        sentinel_store: Option<&str>,
+    ) {
         let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(true);
         if private {
             self.toast(wid, "Extensions cannot be installed from a private window");
             return;
         }
-        match self.shared.extensions.prepare_install(&picked, unpacked, private) {
+        let prepared = if sentinel_store.is_some() {
+            self.shared
+                .extensions
+                .prepare_install_requiring_confirm(&picked, unpacked, private)
+        } else {
+            self.shared.extensions.prepare_install(&picked, unpacked, private)
+        };
+        match prepared {
             Ok(InstallOutcome::Installed { id }) => {
                 tracing::info!(%id, "extension installed");
                 self.refresh_extension_runtime();
@@ -4510,32 +4554,96 @@ impl App {
                 report,
             }) => {
                 if let Some(w) = self.windows.get_mut(&wid) {
-                    w.emit(Self::install_review_event(token, name, &report));
+                    w.emit(Self::install_review_event_from_store(
+                        token,
+                        name,
+                        &report,
+                        sentinel_store,
+                    ));
                 }
             }
             Ok(InstallOutcome::Blocked { name, report }) => {
                 tracing::info!(%name, "extension blocked by security scan");
                 if let Some(w) = self.windows.get_mut(&wid) {
-                    w.emit(Self::install_review_event(String::new(), name, &report));
+                    w.emit(Self::install_review_event_from_store(
+                        String::new(),
+                        name,
+                        &report,
+                        sentinel_store,
+                    ));
                 }
             }
             Err(e) => self.toast(wid, &e),
         }
     }
 
+    /// A tab navigated to the store-install sentinel (the store page's own
+    /// A tab navigated to the store-install sentinel (the store page's own
+    /// install button was clicked). The navigation was already cancelled.
+    /// Starts the store install flow only if no browser-initiated navigation is
+    /// pending, the tab's committed top-level document is on an exact Chrome
+    /// Web Store / Firefox Add-ons HTTPS host, the window is not private, no
+    /// review is open and the tab is not cooling down. The result always goes
+    /// through the review modal, even for a Clean scan.
+    fn on_store_install_sentinel(&mut self, wid: WindowId, tab: u64, target: &str) {
+        use crate::extensions::store::{SentinelTabState, StoreInstallRequest};
+        let Some(private) = self.windows.get(&wid).map(|w| w.private) else { return };
+        let review_pending = self.shared.extensions.has_pending_install();
+        let now = Instant::now();
+        let cooldown = crate::extensions::store::SENTINEL_INSTALL_COOLDOWN;
+        let decision = {
+            let Some(t) = self.windows.get(&wid).and_then(|w| w.tabs.get(tab)) else {
+                return;
+            };
+            let state = SentinelTabState {
+                committed_url: t.sentinel_committed_url(),
+                private,
+                review_pending,
+                cooling_down: t.sentinel_cooling_down(now, cooldown),
+            };
+            crate::extensions::store::store_install_request(target, &state)
+        };
+        match decision {
+            StoreInstallRequest::NotSentinel | StoreInstallRequest::Rejected => {
+                tracing::debug!("ignored store install sentinel");
+            }
+            StoreInstallRequest::RejectedPrivate => {
+                self.toast(wid, "Extensions cannot be installed from a private window");
+            }
+            StoreInstallRequest::Install { url, store } => {
+                if self.install_extension_from_store(wid, &url, Some(store)) {
+                    if let Some(t) = self.windows.get_mut(&wid).and_then(|w| w.tabs.get_mut(tab)) {
+                        t.note_sentinel_install(now);
+                    }
+                }
+            }
+        }
+    }
+
     /// Starts a background download of a store extension. The download never
     /// runs on the tao event loop thread.
-    fn install_extension_from_store(&mut self, wid: WindowId, url: &str) {
+    /// Returns true when a download was started. `sentinel_store` is the store
+    /// name when the request came from the store-page sentinel.
+    fn install_extension_from_store(
+        &mut self,
+        wid: WindowId,
+        url: &str,
+        sentinel_store: Option<&'static str>,
+    ) -> bool {
         let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(true);
         if private {
             self.toast(wid, "Extensions cannot be installed from a private window");
-            return;
+            return false;
+        }
+        if sentinel_store.is_some() && self.shared.extensions.has_pending_install() {
+            tracing::debug!("ignored store install sentinel while a review is open");
+            return false;
         }
         let target = match crate::extensions::store::parse_store_url(url) {
             Ok(t) => t,
             Err(e) => {
                 self.toast(wid, &e);
-                return;
+                return false;
             }
         };
         if self
@@ -4544,8 +4652,9 @@ impl App {
             .is_err()
         {
             self.toast(wid, "An extension download is already in progress");
-            return;
+            return false;
         }
+        self.store_download_sentinel = sentinel_store;
         self.toast(wid, &format!("Downloading from {}…", target.store_name()));
         let proxy = self.proxy.clone();
         let guard = StoreDownloadFlagGuard(Some(Arc::clone(&self.extension_store_downloading)));
@@ -4579,7 +4688,10 @@ impl App {
                 .store(false, Ordering::Release);
             tracing::warn!(error = %e, "could not start extension download thread");
             self.toast(wid, "Could not start the extension download");
+            self.store_download_sentinel = None;
+            return false;
         }
+        true
     }
 
     fn on_extension_store_download_done(
@@ -4589,6 +4701,7 @@ impl App {
     ) {
         self.extension_store_downloading
             .store(false, Ordering::Release);
+        let sentinel_store = self.store_download_sentinel.take();
         let path = match result {
             Ok(p) => p,
             Err(e) => {
@@ -4600,8 +4713,11 @@ impl App {
         };
         // The window may have closed, or be private, while downloading.
         let target_ok = self.windows.get(&wid).map(|w| !w.private).unwrap_or(false);
-        if target_ok {
-            self.install_extension_from_path(wid, path.clone(), false);
+        if target_ok && sentinel_store.is_some() && self.shared.extensions.has_pending_install() {
+            // A review opened while this sentinel download ran; never replace it.
+            tracing::debug!("dropped sentinel store download while a review is open");
+        } else if target_ok {
+            self.install_extension_from_path_inner(wid, path.clone(), false, sentinel_store);
         } else if self.windows.contains_key(&wid) {
             self.toast(wid, "Extensions cannot be installed from a private window");
         }

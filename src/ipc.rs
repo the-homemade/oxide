@@ -1032,10 +1032,15 @@ pub enum ChromeEvent {
     },
     /// Pre-install security review: verdict is "warning" (Cancel + Install
     /// anyway) or "blocked" (Close only). findings are "file - rule" lines.
+    /// A "clean" verdict only occurs for store-page sentinel installs, which
+    /// always ask for confirmation (Cancel + Install). `store` names the
+    /// store the package came from, or is empty.
     ExtensionInstallReview {
         token: String,
         name: String,
         verdict: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        store: String,
         findings: Vec<ScanFindingLine>,
         more: usize,
         files_scanned: usize,

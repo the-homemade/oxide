@@ -457,6 +457,8 @@ pub enum HostEvent {
     FindResult { window: WindowId, query: String, active: u32, total: u32 },
     /// A tab webview received keyboard/mouse focus (used by split view).
     TabFocused { window: WindowId, tab: u64 },
+    /// A tab navigated to the store-install sentinel URL (store page install button).
+    StoreInstallRequested { window: WindowId, tab: u64, url: String },
     /// Reader extraction JSON from a tab webview.
     ReaderExtracted { window: WindowId, tab: u64, payload: String, generation: u64 },
     /// A tab webview asked for a context menu (right-click). Coordinates are
@@ -586,6 +588,37 @@ impl WindowHost {
         self.window.set_background_color(Some(color));
     }
 
+/// WebView2 browser arguments for every webview that shares a profile.
+///
+/// Keeps wry's defaults (`--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`)
+/// and adds Chromium's `--disable-extensions`, which makes
+/// `ExtensionRegistrar` refuse to add extensions (`CanAddExtension` returns false).
+#[cfg(target_os = "windows")]
+pub const WINDOWS_BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-extensions";
+
+/// Turns off WebView2's own browser-extension support for a webview builder.
+///
+/// * `AreBrowserExtensionsEnabled(false)` (the WebView2 default, set explicitly)
+///   means new extensions cannot be added to the profile.
+/// * `--disable-extensions` disables the Chromium extension system for the profile.
+///
+/// Every webview sharing a user-data folder must pass identical environment
+/// options, so this is applied to both the chrome and tab builders (popups use
+/// their own data folders).
+#[cfg(target_os = "windows")]
+fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
+    use wry::WebViewBuilderExtWindows;
+    builder
+        .with_browser_extensions_enabled(false)
+        .with_additional_browser_args(Self::WINDOWS_BROWSER_ARGS)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
+    builder
+}
+
     /// Creates the chrome (browser UI) webview. Chrome and the floating popup are the
     /// only webviews with an IPC handler.
     pub fn build_chrome(
@@ -624,6 +657,7 @@ impl WindowHost {
         // The chrome UI handles most shortcuts itself in JS (ui/chrome.js keydown
         // listener). Hooking those natively as well would run them twice (e.g. Ctrl+T
         // opening two tabs), so only shortcuts the UI does not handle are forwarded.
+        let builder = Self::disable_webview2_extensions(builder);
         let view = self.attach(builder)?;
         platform::attach_chrome_shortcuts(&view, window_id);
         Ok(view)
@@ -707,6 +741,7 @@ impl WindowHost {
         let s3 = sink.clone();
         let s4 = sink.clone();
         let s5 = sink.clone();
+        let s6 = sink.clone();
         let mut builder = WebViewBuilder::new_with_web_context(context)
             .with_url(if url.is_empty() { "about:blank" } else { url })
             .with_incognito(private)
@@ -723,6 +758,18 @@ impl WindowHost {
                         tracing::debug!(url = %target, "blocked navigation in a view-source tab");
                     }
                     return allowed;
+                }
+                // Store-page hook: the store's own install button navigates to a
+                // sentinel URL. Cancel it and let the app decide (it checks the
+                // tab's committed host and private state) whether to start the
+                // normal store install flow. No IPC is used.
+                if crate::extensions::store::is_store_install_sentinel(&target) {
+                    s6(HostEvent::StoreInstallRequested {
+                        window: window_id,
+                        tab,
+                        url: target,
+                    });
+                    return false;
                 }
                 // Pages must not navigate themselves into the internal UI origin
                 // or an extension origin.
@@ -778,6 +825,7 @@ impl WindowHost {
             })
             .with_visible(false)
             .with_bounds(self.content_rect(DEFAULT_CHROME_HEIGHT));
+        let builder = Self::disable_webview2_extensions(builder);
         let view = self.attach(builder)?;
         platform::attach_shortcuts(&view, window_id);
         platform::attach_tab_focus(&view, window_id, tab, sink.clone());
