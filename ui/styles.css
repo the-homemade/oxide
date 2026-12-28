@@ -1051,3 +1051,46 @@ html.sidebar-collapsed .vtab-new { margin: 8px 6px; }
   font-size: 12.5px;
 }
 .ext-store-url input:disabled { opacity: .6; }
+
+/* ---------------------------- Custom page right-click menu ---------------------------- */
+.ctx.page-ctx {
+  min-width: 236px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, .5), 0 2px 6px rgba(0, 0, 0, .35);
+  font-family: var(--font-ui);
+}
+.ctx.page-ctx .menu-item {
+  height: 32px;
+  border-radius: 8px;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--text);
+  transition: background .1s ease, color .1s ease;
+}
+.ctx.page-ctx .menu-item .icon { color: var(--accent-2); }
+.ctx.page-ctx .menu-item span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+.ctx.page-ctx .menu-item kbd {
+  font-family: var(--font-vcr);
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: .02em;
+  margin-left: 18px;
+}
+.ctx.page-ctx .menu-item:hover,
+.ctx.page-ctx .menu-item:focus-visible {
+  background: var(--accent-soft);
+  color: var(--text);
+  outline: none;
+}
+.ctx.page-ctx .menu-item:hover .icon,
+.ctx.page-ctx .menu-item:focus-visible .icon { color: var(--accent); }
+.ctx.page-ctx .menu-sep { background: var(--border-soft); margin: 5px 8px; }

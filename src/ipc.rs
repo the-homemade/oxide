@@ -415,6 +415,12 @@ pub enum IpcCommand {
     InstallExtensionFromStore {
         url: String,
     },
+    /// Run an item of the custom page right-click menu. `token` identifies the
+    /// menu instance; `action` is one of the ids Rust put in that menu.
+    PageContextMenuAction {
+        token: u64,
+        action: String,
+    },
 }
 
 fn default_gen_length() -> u8 {
@@ -1033,6 +1039,15 @@ pub enum ChromeEvent {
         findings: Vec<ScanFindingLine>,
         more: usize,
         files_scanned: usize,
+    },
+    /// Custom Oxide right-click menu for a tab page. `items` come from
+    /// `context_menu::build_menu`; labels may contain untrusted page text and
+    /// must be rendered with `textContent`.
+    PageContextMenu {
+        token: u64,
+        x: f64,
+        y: f64,
+        items: Vec<crate::context_menu::MenuEntry>,
     },
 }
 
