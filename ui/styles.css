@@ -1013,3 +1013,19 @@ html.sidebar-collapsed .vtab-new { margin: 8px 6px; }
 @media (prefers-reduced-motion: reduce) {
   * { animation-duration: .001ms !important; transition-duration: .001ms !important; }
 }
+
+/* extension install security review */
+.ext-scan { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.ext-scan-head { display: flex; align-items: center; gap: 8px; }
+.ext-scan-name { font-weight: 600; overflow-wrap: anywhere; }
+.ext-scan-badge { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: 2px 8px; border-radius: 999px; }
+.ext-scan-badge.warning { color: #f5b942; background: rgba(245, 185, 66, .14); border: 1px solid rgba(245, 185, 66, .45); }
+.ext-scan-badge.blocked { color: var(--danger); background: rgba(220, 70, 70, .14); border: 1px solid rgba(220, 70, 70, .45); }
+.ext-scan-summary { margin: 0; color: var(--muted); font-size: 12.5px; }
+.ext-scan-findings { margin: 0; padding: 8px 10px 8px 26px; max-height: 220px; overflow: auto; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); font-size: 12.5px; }
+.ext-scan-findings li { margin: 2px 0; overflow-wrap: anywhere; }
+.ext-scan-file { font-family: var(--font-mono, monospace); }
+.ext-scan-detail { display: block; color: var(--muted); font-size: 11.5px; }
+.ext-scan-more, .ext-scan-meta { margin: 0; color: var(--muted); font-size: 11.5px; }
+.btn.quiet { background: transparent; border-color: transparent; color: var(--muted); }
+.btn.quiet:hover { color: var(--text); background: var(--surface-2); }

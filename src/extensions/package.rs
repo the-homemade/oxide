@@ -16,6 +16,8 @@ pub const MAX_EXTRACTED_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_FILE_BYTES: u64 = 15 * 1024 * 1024;
 /// Maximum number of files in an archive or unpacked tree.
 pub const MAX_FILES: usize = 2_000;
+/// Maximum total directory entries (files + folders) copied from an unpacked folder.
+pub const MAX_UNPACKED_ENTRIES: usize = 4_000;
 /// Maximum path depth.
 pub const MAX_PATH_DEPTH: usize = 16;
 
@@ -482,7 +484,8 @@ pub fn copy_unpacked_hardened(src: &Path, dest: &Path) -> Result<(), String> {
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let mut total = 0u64;
     let mut files = 0usize;
-    copy_unpacked_walk(&src, &src, dest, &mut total, &mut files)?;
+    let mut entries = 0usize;
+    copy_unpacked_walk(&src, &src, dest, &mut total, &mut files, &mut entries)?;
     Ok(())
 }
 
@@ -492,9 +495,14 @@ fn copy_unpacked_walk(
     dest_root: &Path,
     total: &mut u64,
     files: &mut usize,
+    entries: &mut usize,
 ) -> Result<(), String> {
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
+        *entries += 1;
+        if *entries > MAX_UNPACKED_ENTRIES {
+            return Err("unpacked folder contains more than 4000 files and folders".into());
+        }
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
         if meta.file_type().is_symlink() {
@@ -508,7 +516,7 @@ fn copy_unpacked_walk(
         validate_zip_relpath(&rel)?;
         if meta.is_dir() {
             fs::create_dir_all(dest_root.join(&rel)).map_err(|e| e.to_string())?;
-            copy_unpacked_walk(root, &path, dest_root, total, files)?;
+            copy_unpacked_walk(root, &path, dest_root, total, files, entries)?;
         } else if meta.is_file() {
             *files += 1;
             if *files > MAX_FILES {

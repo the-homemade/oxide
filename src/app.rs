@@ -899,6 +899,8 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        // Drop any extension install waiting for review, including its staged copy.
+        self.shared.extensions.discard_pending();
         self.shared.vault.lock();
         self.filter_stop.store(true, Ordering::Relaxed);
         self.save_session();
@@ -3831,6 +3833,35 @@ impl App {
         self.install_extension_from_path(wid, path, unpacked);
     }
 
+    /// Maximum finding lines shown in the install review modal.
+    const INSTALL_REVIEW_MAX_LINES: usize = 8;
+
+    /// Builds the install review event for a Warning or Blocked scan.
+    fn install_review_event(
+        token: String,
+        name: String,
+        report: &crate::extensions::scanner::ScanReport,
+    ) -> ChromeEvent {
+        let lines = report.display_findings();
+        let more = lines.len().saturating_sub(Self::INSTALL_REVIEW_MAX_LINES);
+        ChromeEvent::ExtensionInstallReview {
+            token,
+            name,
+            verdict: report.verdict.as_str().to_string(),
+            findings: lines
+                .iter()
+                .take(Self::INSTALL_REVIEW_MAX_LINES)
+                .map(|f| crate::ipc::ScanFindingLine {
+                    file: f.file.clone(),
+                    rule: f.rule.clone(),
+                    detail: f.detail.clone(),
+                })
+                .collect(),
+            more,
+            files_scanned: report.files_scanned,
+        }
+    }
+
     fn install_extension_from_path(&mut self, wid: WindowId, picked: PathBuf, unpacked: bool) {
         let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(true);
         if private {
@@ -3843,9 +3874,19 @@ impl App {
                 self.refresh_extension_runtime();
                 self.toast(wid, "Extension installed");
             }
-            Ok(InstallOutcome::NeedsConfirm { token, name, hosts }) => {
+            Ok(InstallOutcome::NeedsConfirm {
+                token,
+                name,
+                report,
+            }) => {
                 if let Some(w) = self.windows.get_mut(&wid) {
-                    w.emit(ChromeEvent::ExtensionInstallPrompt { token, name, hosts });
+                    w.emit(Self::install_review_event(token, name, &report));
+                }
+            }
+            Ok(InstallOutcome::Blocked { name, report }) => {
+                tracing::info!(%name, "extension blocked by security scan");
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(Self::install_review_event(String::new(), name, &report));
                 }
             }
             Err(e) => self.toast(wid, &e),
