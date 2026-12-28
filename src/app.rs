@@ -3949,10 +3949,10 @@ impl App {
                 }
             }
             MenuAction::Inspect => {
-                if cfg!(debug_assertions) {
-                    if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
-                        v.open_devtools();
-                    }
+                // `open_devtools` only exists in debug builds (or with wry's `devtools` feature).
+                #[cfg(debug_assertions)]
+                if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
+                    v.open_devtools();
                 }
             }
             MenuAction::ViewSource => {
