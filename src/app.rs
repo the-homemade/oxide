@@ -74,6 +74,11 @@ pub enum UserEvent {
         unpacked: bool,
         path: Option<PathBuf>,
     },
+    /// Store extension download finished on its background thread.
+    ExtensionStoreDownloadDone {
+        window: WindowId,
+        result: Result<PathBuf, String>,
+    },
 }
 
 /// Shared state used by every window.
@@ -281,6 +286,10 @@ pub struct App {
     /// the result is handled on the event loop (pick or cancel), or by the
     /// picker thread if the dialog panics or the thread cannot be spawned.
     extension_picker_open: Arc<AtomicBool>,
+    /// True while a store extension download is running on its background
+    /// thread. Cleared when the result is handled on the event loop, or by the
+    /// download thread if it panics or cannot be spawned.
+    extension_store_downloading: Arc<AtomicBool>,
     adblock_persist: bool,
 }
 
@@ -534,6 +543,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
         filter_stop,
         filter_updates_started,
         extension_picker_open: Arc::new(AtomicBool::new(false)),
+        extension_store_downloading: Arc::new(AtomicBool::new(false)),
         adblock_persist: !start_private,
     };
 
@@ -569,6 +579,9 @@ pub fn run(start_private: bool) -> Result<(), String> {
                 path,
             }) => {
                 app.on_extension_picker_done(window, unpacked, path);
+            }
+            Event::UserEvent(UserEvent::ExtensionStoreDownloadDone { window, result }) => {
+                app.on_extension_store_download_done(window, result);
             }
             Event::UserEvent(UserEvent::ReaderImagesReady { window, tab, article }) => {
                 app.apply_reader_article(window, tab, article);
@@ -2643,6 +2656,9 @@ impl App {
             IpcCommand::ExtensionInstallConfirm { token, accept } => {
                 self.confirm_extension_install(wid, &token, accept);
             }
+            IpcCommand::InstallExtensionFromStore { url } => {
+                self.install_extension_from_store(wid, &url);
+            }
             IpcCommand::ExtensionSetEnabled { id, enabled } => {
                 if self.reject_private_extension_mutation(wid) {
                     return;
@@ -3891,6 +3907,87 @@ impl App {
             }
             Err(e) => self.toast(wid, &e),
         }
+    }
+
+    /// Starts a background download of a store extension. The download never
+    /// runs on the tao event loop thread.
+    fn install_extension_from_store(&mut self, wid: WindowId, url: &str) {
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(true);
+        if private {
+            self.toast(wid, "Extensions cannot be installed from a private window");
+            return;
+        }
+        let target = match crate::extensions::store::parse_store_url(url) {
+            Ok(t) => t,
+            Err(e) => {
+                self.toast(wid, &e);
+                return;
+            }
+        };
+        if self
+            .extension_store_downloading
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.toast(wid, "An extension download is already in progress");
+            return;
+        }
+        self.toast(wid, &format!("Downloading from {}…", target.store_name()));
+        let proxy = self.proxy.clone();
+        let guard = Arc::clone(&self.extension_store_downloading);
+        let spawned = std::thread::Builder::new()
+            .name("extension-store-download".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::extensions::store::download_store_package(&target)
+                }));
+                let result = match result {
+                    Ok(Ok(pkg)) => Ok(pkg.path),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => {
+                        guard.store(false, Ordering::Release);
+                        Err("Extension download failed".to_string())
+                    }
+                };
+                let _ = proxy.send_event(UserEvent::ExtensionStoreDownloadDone {
+                    window: wid,
+                    result,
+                });
+            });
+        if let Err(e) = spawned {
+            self.extension_store_downloading
+                .store(false, Ordering::Release);
+            tracing::warn!(error = %e, "could not start extension download thread");
+            self.toast(wid, "Could not start the extension download");
+        }
+    }
+
+    fn on_extension_store_download_done(
+        &mut self,
+        wid: WindowId,
+        result: Result<PathBuf, String>,
+    ) {
+        self.extension_store_downloading
+            .store(false, Ordering::Release);
+        let path = match result {
+            Ok(p) => p,
+            Err(e) => {
+                if self.windows.contains_key(&wid) {
+                    self.toast(wid, &e);
+                }
+                return;
+            }
+        };
+        // The window may have closed, or be private, while downloading.
+        let target_ok = self.windows.get(&wid).map(|w| !w.private).unwrap_or(false);
+        if target_ok {
+            self.install_extension_from_path(wid, path.clone(), false);
+        } else if self.windows.contains_key(&wid) {
+            self.toast(wid, "Extensions cannot be installed from a private window");
+        }
+        // prepare_install stages its own copy, so the temp download is no
+        // longer needed on any path.
+        crate::extensions::store::remove_download(&path);
     }
 
     fn private_window(&self, wid: WindowId) -> bool {
