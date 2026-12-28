@@ -474,6 +474,331 @@ pub fn remove_download(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
+/// Host part of the sentinel URL the store-page hook navigates to when the
+/// user clicks the store's own install button.
+pub const STORE_INSTALL_SENTINEL_HOST: &str = "install-from-store";
+
+/// Document-start script for tab webviews. It does nothing unless the top
+/// frame is `https://chromewebstore.google.com` or `https://addons.mozilla.org`.
+/// There it catches clicks (capture phase) on the store's own install control
+/// and navigates to the sentinel URL instead, so the click never reaches the
+/// store's handler (which on WebView2 opens Edge's "Add to Microsoft Edge?"
+/// prompt). The tab navigation handler cancels the sentinel navigation and
+/// starts Oxide's normal store install (download -> scanner -> review modal).
+/// No IPC is involved, so tabs stay zero-IPC.
+pub const STORE_INSTALL_HOOK_SCRIPT: &str = r#"(function () {
+  "use strict";
+  try {
+    if (window.top !== window) return;
+    if (location.protocol !== "https:") return;
+    var host = location.hostname;
+    var isCws = host === "chromewebstore.google.com";
+    var isAmo = host === "addons.mozilla.org";
+    if (!isCws && !isAmo) return;
+    if (window.__oxideStoreInstallHook) return;
+    window.__oxideStoreInstallHook = true;
+
+    var REMOVE_WORDS = /\b(remove|uninstall|entfernen|supprimer|eliminar|remover|rimuovere|usun|удалить)\b|削除|제거|移除|删除/i;
+    var CWS_LABELS = ["add to chrome", "add to edge", "add extension", "add to chromium"];
+    var AMO_LABELS = ["add to firefox", "install theme", "download file"];
+    var lastSent = 0;
+
+    function labelOf(el) {
+      var t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      var a = (el.getAttribute && el.getAttribute("aria-label")) || "";
+      return (t + " " + a.trim().toLowerCase()).trim();
+    }
+
+    function isDetailPage() {
+      var p = location.pathname;
+      return isCws ? /\/detail\//.test(p) : /\/addon\//.test(p);
+    }
+
+    function installControlFrom(node) {
+      if (!node || node.nodeType !== 1 || !node.closest) return null;
+      var ctl = node.closest("button, a, [role='button']");
+      if (!ctl) return null;
+      var label = labelOf(ctl);
+      if (REMOVE_WORDS.test(label)) return null;
+      if (isCws) {
+        if (ctl.closest(".kgmDH")) return ctl;
+        for (var i = 0; i < CWS_LABELS.length; i++) {
+          if (label === CWS_LABELS[i]) return ctl;
+        }
+        // Localized stores: the install button is the detail page's main
+        // button and names Chrome (e.g. "Zu Chrome hinzufugen"). Only a real
+        // <button> in the header area qualifies; the Rust side still requires
+        // the committed page to be the store and always asks for confirmation.
+        if (
+          ctl.tagName === "BUTTON" &&
+          /\bchrome\b/.test(label) &&
+          ctl.closest("header, [role='main'], main")
+        ) {
+          return ctl;
+        }
+        return null;
+      }
+      var cls = ctl.classList;
+      if (cls && (cls.contains("InstallButtonWrapper-download-link") || cls.contains("AMInstallButton-button"))) {
+        if (cls.contains("AMInstallButton-button--uninstall") || cls.contains("AMInstallButton-button--enable")) return null;
+        return ctl;
+      }
+      for (var j = 0; j < AMO_LABELS.length; j++) {
+        if (label === AMO_LABELS[j]) return ctl;
+      }
+      return null;
+    }
+
+    function findControl(e) {
+      var path = typeof e.composedPath === "function" ? e.composedPath() : [e.target];
+      for (var i = 0; i < path.length; i++) {
+        var ctl = installControlFrom(path[i]);
+        if (ctl) return ctl;
+      }
+      return null;
+    }
+
+    function send() {
+      var now = Date.now();
+      if (now - lastSent < 1500) return;
+      lastSent = now;
+      location.href = "https://oxide.localhost/install-from-store?url=" + encodeURIComponent(location.href);
+    }
+
+    function onClick(e) {
+      if (e.button !== undefined && e.button !== 0) return;
+      if (!isDetailPage()) return;
+      if (!findControl(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      send();
+    }
+
+    // Capture phase on window runs before the store's own delegated handlers.
+    window.addEventListener("click", onClick, true);
+    // If the store ever acts on pointerdown, keep that from reaching it too.
+    window.addEventListener(
+      "pointerdown",
+      function (e) {
+        if (e.button !== undefined && e.button !== 0) return;
+        if (!isDetailPage()) return;
+        if (!findControl(e)) return;
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+      },
+      true,
+    );
+  } catch (err) {
+    /* never break the page */
+  }
+})();"#;
+
+/// True when `url` is the store-install sentinel navigation, in any form a
+/// platform may deliver it: `oxide://install-from-store?...` or, where wry maps
+/// custom schemes (Windows), `http(s)://oxide.localhost/install-from-store?...`.
+/// Also true for `oxide://localhost/install-from-store`.
+pub fn is_store_install_sentinel(url: &str) -> bool {
+    sentinel_parts(url).is_some()
+}
+
+/// Percent-decodes `path` once. Invalid escapes are kept literally. Returns
+/// `None` if the decoded bytes are not UTF-8.
+fn percent_decode_once(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let hex = |b: u8| (b as char).to_digit(16);
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// True when `path` names the sentinel, comparing both the raw path and its
+/// once percent-decoded form (so `/install%2Dfrom%2Dstore` is recognised and
+/// always cancelled instead of being loaded).
+fn is_sentinel_path(path: &str) -> bool {
+    let matches = |p: &str| p == "/install-from-store" || p == "/install-from-store/";
+    matches(path) || percent_decode_once(path).is_some_and(|d| d != path && matches(&d))
+}
+
+/// Same for the `oxide://install-from-store` host form.
+fn is_sentinel_host(host: &str) -> bool {
+    host == STORE_INSTALL_SENTINEL_HOST
+        || percent_decode_once(host).is_some_and(|d| d == STORE_INSTALL_SENTINEL_HOST)
+}
+
+fn sentinel_parts(url: &str) -> Option<url::Url> {
+    let trimmed = url.trim();
+    if trimmed.len() > MAX_STORE_URL_LEN * 4 {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path();
+    let ok = match parsed.scheme() {
+        "oxide" => {
+            (is_sentinel_host(&host) && (path.is_empty() || path == "/"))
+                || (host == "localhost" && is_sentinel_path(path))
+        }
+        "http" | "https" => {
+            parsed.port().is_none()
+                && host == crate::webview::INTERNAL_MAPPED_HOST
+                && is_sentinel_path(path)
+        }
+        _ => false,
+    };
+    ok.then_some(parsed)
+}
+
+/// Extracts the `url` query parameter from a sentinel URL.
+pub fn store_install_sentinel_target(url: &str) -> Option<String> {
+    let parsed = sentinel_parts(url)?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "url")
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// True when `committed_url` is an HTTPS page whose host is exactly
+/// `chromewebstore.google.com` or `addons.mozilla.org`.
+pub fn is_store_page_url(committed_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(committed_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if parsed.port().is_some_and(|p| p != 443) {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("chromewebstore.google.com" | "addons.mozilla.org")
+    )
+}
+
+/// Outcome of a sentinel navigation from a tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreInstallRequest {
+    /// Not a sentinel navigation.
+    NotSentinel,
+    /// Sentinel, but ignored (not on a store page, navigation pending,
+    /// cooling down, or a review is already open).
+    Rejected,
+    /// Sentinel from a store page in a private window: ignore, tell the user.
+    RejectedPrivate,
+    /// Start the store install flow for this store page URL. The install must
+    /// always be confirmed by the user in the review modal.
+    Install { url: String, store: &'static str },
+}
+
+/// Minimum time between two sentinel-triggered store installs in one tab.
+pub const SENTINEL_INSTALL_COOLDOWN: Duration = Duration::from_secs(3);
+
+/// Per-tab state a sentinel navigation is judged against.
+#[derive(Debug, Clone, Copy)]
+pub struct SentinelTabState<'a> {
+    /// Committed top-level URL of the tab, or `None` while a browser-initiated
+    /// navigation (address bar, Back/Forward) has not committed yet.
+    pub committed_url: Option<&'a str>,
+    pub private: bool,
+    /// True while an extension install review is waiting for the user.
+    pub review_pending: bool,
+    /// True while this tab is inside its sentinel cooldown.
+    pub cooling_down: bool,
+}
+
+/// The extension a store detail URL identifies, if it is one.
+fn detail_target(url: &str) -> Option<StoreTarget> {
+    if !is_store_page_url(url) {
+        return None;
+    }
+    parse_store_url(url).ok()
+}
+
+fn url_host(url: &str) -> Option<String> {
+    url::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+/// Picks the store URL a sentinel install should download.
+///
+/// The `url` parameter is only trusted when the committed URL is a store page
+/// but not an extension detail page (the stale single-page-app case, where the
+/// store moved to a detail page without a full load). When the committed URL
+/// is itself a detail page, the parameter is used only if both resolve to the
+/// same extension id/slug; otherwise the committed URL wins.
+pub fn resolve_sentinel_store_url(target: &str, committed_url: &str) -> String {
+    let committed = committed_url.trim();
+    let Some(param) = store_install_sentinel_target(target) else {
+        return committed.to_string();
+    };
+    let Some(param_target) = detail_target(&param) else {
+        return committed.to_string();
+    };
+    let param_host = url_host(&param);
+    if param_host.is_none() || param_host != url_host(committed) {
+        return committed.to_string();
+    }
+    match detail_target(committed) {
+        None => param,
+        Some(committed_target) if committed_target == param_target => param,
+        Some(_) => committed.to_string(),
+    }
+}
+
+/// Decides what a tab navigation to `target` means.
+///
+/// The install only proceeds when no browser-initiated navigation is pending,
+/// the tab's committed top-level URL is an HTTPS store page on an exact store
+/// host, the window is not private, no review is already open and the tab is
+/// not cooling down. The store URL is chosen by
+/// [`resolve_sentinel_store_url`]. The caller always shows the review modal
+/// for the result, Clean scans included.
+pub fn store_install_request(target: &str, state: &SentinelTabState<'_>) -> StoreInstallRequest {
+    if !is_store_install_sentinel(target) {
+        return StoreInstallRequest::NotSentinel;
+    }
+    let Some(committed_url) = state.committed_url else {
+        return StoreInstallRequest::Rejected;
+    };
+    if !is_store_page_url(committed_url) {
+        return StoreInstallRequest::Rejected;
+    }
+    if state.private {
+        return StoreInstallRequest::RejectedPrivate;
+    }
+    if state.review_pending || state.cooling_down {
+        return StoreInstallRequest::Rejected;
+    }
+    let url = resolve_sentinel_store_url(target, committed_url);
+    let store = parse_store_url(&url)
+        .map(|t| t.store_name())
+        .unwrap_or_else(|_| {
+            if url_host(committed_url).as_deref() == Some("addons.mozilla.org") {
+                "Firefox Add-ons"
+            } else {
+                "Chrome Web Store"
+            }
+        });
+    StoreInstallRequest::Install { url, store }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,5 +996,257 @@ mod tests {
         assert!(check_deadline(future).is_ok());
         let passed = Instant::now() - Duration::from_millis(1);
         assert_eq!(check_deadline(passed).unwrap_err(), TIMEOUT_MSG);
+    }
+}
+
+#[cfg(test)]
+mod sentinel_tests {
+    use super::*;
+
+    const CWS: &str = "https://chromewebstore.google.com/detail/volume-master/jghecgabfgfdldnmbfkhmffcabddioke";
+    const AMO: &str = "https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/";
+    const CWS_OTHER: &str =
+        "https://chromewebstore.google.com/detail/dark-reader/eimadpbcbfnmbkopoojfekhnkhdbieeh";
+
+    fn on_page(url: &str) -> SentinelTabState<'_> {
+        SentinelTabState {
+            committed_url: Some(url),
+            private: false,
+            review_pending: false,
+            cooling_down: false,
+        }
+    }
+
+    fn sentinel_for(param: &str) -> String {
+        format!(
+            "oxide://install-from-store?url={}",
+            url::form_urlencoded::byte_serialize(param.as_bytes()).collect::<String>()
+        )
+    }
+
+    fn install(url: &str, store: &'static str) -> StoreInstallRequest {
+        StoreInstallRequest::Install {
+            url: url.to_string(),
+            store,
+        }
+    }
+
+    #[test]
+    fn recognizes_sentinel_forms() {
+        assert!(is_store_install_sentinel("oxide://install-from-store?url=https%3A%2F%2Fchromewebstore.google.com%2F"));
+        assert!(is_store_install_sentinel("oxide://install-from-store/?url=x"));
+        assert!(is_store_install_sentinel("OXIDE://Install-From-Store?url=x"));
+        assert!(is_store_install_sentinel("oxide://localhost/install-from-store?url=x"));
+        assert!(is_store_install_sentinel("http://oxide.localhost/install-from-store?url=x"));
+        assert!(is_store_install_sentinel("https://oxide.localhost/install-from-store/?url=x"));
+        assert!(is_store_install_sentinel("oxide://install-from-store"));
+    }
+
+    #[test]
+    fn rejects_non_sentinel_urls() {
+        for u in [
+            "https://chromewebstore.google.com/detail/x",
+            "oxide://settings",
+            "oxide://install-from-store.evil?url=x",
+            "oxide://install-from-store/extra?url=x",
+            "http://oxide.localhost/ui/index.html",
+            "http://oxide.localhost.evil.test/install-from-store?url=x",
+            "http://oxide.localhost:8080/install-from-store?url=x",
+            "http://user@oxide.localhost/install-from-store?url=x",
+            "https://evil.test/install-from-store?url=x",
+            "oxide-ext://install-from-store?url=x",
+            "not a url",
+        ] {
+            assert!(!is_store_install_sentinel(u), "{u}");
+            assert_eq!(
+                store_install_request(u, &on_page(CWS)),
+                StoreInstallRequest::NotSentinel,
+                "{u}"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_target_url() {
+        let s = format!("oxide://install-from-store?url={}", url::form_urlencoded::byte_serialize(CWS.as_bytes()).collect::<String>());
+        assert_eq!(store_install_sentinel_target(&s).as_deref(), Some(CWS));
+        assert_eq!(store_install_sentinel_target("oxide://install-from-store"), None);
+    }
+
+    #[test]
+    fn store_page_host_check_is_exact() {
+        assert!(is_store_page_url(CWS));
+        assert!(is_store_page_url(AMO));
+        assert!(is_store_page_url("https://ChromeWebStore.Google.com/detail/a/b"));
+        assert!(is_store_page_url("https://addons.mozilla.org:443/en-US/firefox/addon/x/"));
+        for u in [
+            "http://chromewebstore.google.com/detail/x",
+            "https://www.chromewebstore.google.com/detail/x",
+            "https://chromewebstore.google.com.evil.test/detail/x",
+            "https://evilchromewebstore.google.com/",
+            "https://addons.mozilla.org.evil.test/addon/x",
+            "https://sub.addons.mozilla.org/addon/x",
+            "https://chrome.google.com/webstore/detail/x",
+            "https://addons.mozilla.org:8443/addon/x",
+            "https://user@addons.mozilla.org/addon/x",
+            "about:blank",
+            "oxide://settings",
+        ] {
+            assert!(!is_store_page_url(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn sentinel_installs_only_from_store_pages() {
+        let s = format!("oxide://install-from-store?url={}", url::form_urlencoded::byte_serialize(CWS.as_bytes()).collect::<String>());
+        assert_eq!(store_install_request(&s, &on_page(CWS)), install(CWS, "Chrome Web Store"));
+        let mapped = format!("http://oxide.localhost/install-from-store?url={}", url::form_urlencoded::byte_serialize(AMO.as_bytes()).collect::<String>());
+        assert_eq!(store_install_request(&mapped, &on_page(AMO)), install(AMO, "Firefox Add-ons"));
+        // Private windows never install, but only a store page reports it.
+        assert_eq!(
+            store_install_request(&s, &SentinelTabState { private: true, ..on_page(CWS) }),
+            StoreInstallRequest::RejectedPrivate
+        );
+        assert_eq!(
+            store_install_request(&s, &SentinelTabState { private: true, ..on_page("https://evil.test/") }),
+            StoreInstallRequest::Rejected
+        );
+        // Other sites cannot trigger it by navigating to the sentinel.
+        assert_eq!(store_install_request(&s, &on_page("https://evil.test/")), StoreInstallRequest::Rejected);
+        assert_eq!(store_install_request(&s, &on_page("https://chromewebstore.google.com.evil.test/")), StoreInstallRequest::Rejected);
+        assert_eq!(store_install_request(&s, &on_page("http://chromewebstore.google.com/detail/x")), StoreInstallRequest::Rejected);
+        assert_eq!(store_install_request(&s, &on_page("")), StoreInstallRequest::Rejected);
+    }
+
+    #[test]
+    fn sentinel_param_must_match_committed_store() {
+        // Param on a different store, or not a store URL, falls back to the committed URL.
+        let bad = format!("oxide://install-from-store?url={}", url::form_urlencoded::byte_serialize(AMO.as_bytes()).collect::<String>());
+        assert_eq!(store_install_request(&bad, &on_page(CWS)), install(CWS, "Chrome Web Store"));
+        let evil = "oxide://install-from-store?url=https%3A%2F%2Fevil.test%2Fdetail%2Fx";
+        assert_eq!(store_install_request(evil, &on_page(CWS)), install(CWS, "Chrome Web Store"));
+        // Store page that is not a detail page: falls back to committed URL, which
+        // the normal install flow then rejects with a toast.
+        let home = "https://chromewebstore.google.com/";
+        assert_eq!(
+            store_install_request("oxide://install-from-store", &on_page(home)),
+            install(home, "Chrome Web Store")
+        );
+        // SPA navigation: committed URL stale but same store host; param wins.
+        let s = format!("oxide://install-from-store?url={}", url::form_urlencoded::byte_serialize(CWS.as_bytes()).collect::<String>());
+        assert_eq!(
+            store_install_request(&s, &on_page("https://chromewebstore.google.com/")),
+            install(CWS, "Chrome Web Store")
+        );
+    }
+
+    #[test]
+    fn hook_script_is_host_gated_and_has_no_ipc() {
+        let js = STORE_INSTALL_HOOK_SCRIPT;
+        assert!(js.contains("chromewebstore.google.com"));
+        assert!(js.contains("addons.mozilla.org"));
+        assert!(js.contains("https://oxide.localhost/install-from-store?url="));
+        assert!(js.contains("window.top !== window"));
+        assert!(!js.contains("ipc"));
+        assert!(!js.contains("postMessage"));
+    }
+
+    #[test]
+    fn recognizes_percent_encoded_sentinel_paths() {
+        for u in [
+            "https://oxide.localhost/install%2Dfrom%2Dstore?url=x",
+            "http://oxide.localhost/install%2dfrom%2dstore/?url=x",
+            "https://oxide.localhost/%69nstall-from-store?url=x",
+            "https://oxide.localhost/install-from-stor%65",
+            "oxide://localhost/install%2Dfrom%2Dstore?url=x",
+            "oxide://install%2Dfrom%2Dstore?url=x",
+            "oxide://INSTALL%2DFROM%2DSTORE",
+        ] {
+            assert!(is_store_install_sentinel(u), "{u}");
+            // Recognised, so the navigation handler cancels it; off-store it is ignored.
+            assert_eq!(
+                store_install_request(u, &on_page("https://evil.test/")),
+                StoreInstallRequest::Rejected,
+                "{u}"
+            );
+        }
+        let encoded = format!(
+            "https://oxide.localhost/install%2Dfrom%2Dstore?url={}",
+            url::form_urlencoded::byte_serialize(CWS.as_bytes()).collect::<String>()
+        );
+        assert_eq!(store_install_sentinel_target(&encoded).as_deref(), Some(CWS));
+        assert_eq!(store_install_request(&encoded, &on_page(CWS)), install(CWS, "Chrome Web Store"));
+        for u in [
+            // Double encoding is decoded only once.
+            "https://oxide.localhost/install%252Dfrom%252Dstore?url=x",
+            // Encoded slash must not turn into the sentinel path.
+            "https://oxide.localhost/install%2Ffrom-store?url=x",
+            "https://oxide.localhost/install%2Dfrom%2Dstore/extra",
+            "https://oxide.localhost/install%2Dfrom%2Dstore%2Fextra",
+            "https://evil.test/install%2Dfrom%2Dstore?url=x",
+            "https://oxide.localhost/%FF?url=x",
+            "https://oxide.localhost/install%2-from-store",
+        ] {
+            assert!(!is_store_install_sentinel(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn sentinel_rejected_while_browser_navigation_pending() {
+        let s = sentinel_for(CWS);
+        let pending = SentinelTabState {
+            committed_url: None,
+            ..on_page(CWS)
+        };
+        assert_eq!(store_install_request(&s, &pending), StoreInstallRequest::Rejected);
+        let pending_private = SentinelTabState {
+            committed_url: None,
+            private: true,
+            ..on_page(CWS)
+        };
+        assert_eq!(store_install_request(&s, &pending_private), StoreInstallRequest::Rejected);
+    }
+
+    #[test]
+    fn sentinel_does_not_replace_open_review_or_bypass_cooldown() {
+        let s = sentinel_for(CWS);
+        assert_eq!(
+            store_install_request(&s, &SentinelTabState { review_pending: true, ..on_page(CWS) }),
+            StoreInstallRequest::Rejected
+        );
+        assert_eq!(
+            store_install_request(&s, &SentinelTabState { cooling_down: true, ..on_page(CWS) }),
+            StoreInstallRequest::Rejected
+        );
+        assert_eq!(SENTINEL_INSTALL_COOLDOWN, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn sentinel_param_cannot_name_a_different_extension() {
+        // Committed detail page A, param names B on the same store: A wins.
+        let s = sentinel_for(CWS_OTHER);
+        assert_eq!(store_install_request(&s, &on_page(CWS)), install(CWS, "Chrome Web Store"));
+        // Same extension, different slug text / query: the param is fine.
+        let same = sentinel_for(
+            "https://chromewebstore.google.com/detail/anderer-name/jghecgabfgfdldnmbfkhmffcabddioke?hl=de",
+        );
+        assert_eq!(
+            store_install_request(&same, &on_page(CWS)),
+            install(
+                "https://chromewebstore.google.com/detail/anderer-name/jghecgabfgfdldnmbfkhmffcabddioke?hl=de",
+                "Chrome Web Store"
+            )
+        );
+        // AMO: committed ublock-origin, param names another add-on.
+        let amo_other = sentinel_for("https://addons.mozilla.org/en-US/firefox/addon/darkreader/");
+        assert_eq!(store_install_request(&amo_other, &on_page(AMO)), install(AMO, "Firefox Add-ons"));
+        // AMO stale SPA: committed listing page, param is a detail page.
+        assert_eq!(
+            store_install_request(&sentinel_for(AMO), &on_page("https://addons.mozilla.org/en-US/firefox/")),
+            install(AMO, "Firefox Add-ons")
+        );
+        // Committed detail page with sub-path still counts as that extension.
+        let amo_versions = "https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/versions/";
+        assert_eq!(store_install_request(&amo_other, &on_page(amo_versions)), install(amo_versions, "Firefox Add-ons"));
     }
 }

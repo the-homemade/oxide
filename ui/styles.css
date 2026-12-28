@@ -1020,6 +1020,8 @@ html.sidebar-collapsed .vtab-new { margin: 8px 6px; }
 .ext-scan-name { font-weight: 600; overflow-wrap: anywhere; }
 .ext-scan-badge { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: 2px 8px; border-radius: 999px; }
 .ext-scan-badge.warning { color: #f5b942; background: rgba(245, 185, 66, .14); border: 1px solid rgba(245, 185, 66, .45); }
+.ext-scan-badge.clean { color: #4caf7d; background: rgba(76, 175, 125, .14); border: 1px solid rgba(76, 175, 125, .45); }
+.ext-scan-store { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
 .ext-scan-badge.blocked { color: var(--danger); background: rgba(220, 70, 70, .14); border: 1px solid rgba(220, 70, 70, .45); }
 .ext-scan-summary { margin: 0; color: var(--muted); font-size: 12.5px; }
 .ext-scan-findings { margin: 0; padding: 8px 10px 8px 26px; max-height: 220px; overflow: auto; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); font-size: 12.5px; }
