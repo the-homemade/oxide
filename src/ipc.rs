@@ -365,6 +365,49 @@ pub enum IpcCommand {
     ImportTheme {
         contents: String,
     },
+
+    // ---- WebExtensions ----
+    GetExtensions,
+    /// Install a `.crx` or `.xpi`. When `path` is omitted, a native file picker is shown.
+    ExtensionInstallFile {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Load an unpacked extension folder. When `path` is omitted, a native folder picker is shown.
+    ExtensionInstallUnpacked {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    ExtensionInstallConfirm {
+        token: String,
+        accept: bool,
+    },
+    ExtensionSetEnabled {
+        id: String,
+        enabled: bool,
+    },
+    ExtensionSetPinned {
+        id: String,
+        pinned: bool,
+    },
+    ExtensionSetAllowPrivate {
+        id: String,
+        allow: bool,
+    },
+    ExtensionReload {
+        id: String,
+    },
+    ExtensionRemove {
+        id: String,
+    },
+    ExtensionOpenPopup {
+        id: String,
+        #[serde(default)]
+        x: f64,
+        #[serde(default)]
+        y: f64,
+    },
+    ExtensionClosePopup,
 }
 
 fn default_gen_length() -> u8 {
@@ -723,8 +766,40 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
             Ok(())
         }
         IpcCommand::ImportTheme { contents } => check_len("theme file", contents, MAX_TOB_BYTES),
+        IpcCommand::ExtensionInstallFile { path: Some(p) }
+        | IpcCommand::ExtensionInstallUnpacked { path: Some(p) } => {
+            check_len("path", p, MAX_INPUT_LEN)?;
+            if p.contains('\0') {
+                Err(IpcError::Validation("path contains NUL".into()))
+            } else {
+                Ok(())
+            }
+        }
+        IpcCommand::ExtensionInstallConfirm { token, .. } => check_extension_token(token),
+        IpcCommand::ExtensionSetEnabled { id, .. }
+        | IpcCommand::ExtensionSetPinned { id, .. }
+        | IpcCommand::ExtensionSetAllowPrivate { id, .. }
+        | IpcCommand::ExtensionReload { id }
+        | IpcCommand::ExtensionRemove { id }
+        | IpcCommand::ExtensionOpenPopup { id, .. } => check_extension_id(id),
         _ => Ok(()),
     }
+}
+
+fn check_extension_id(id: &str) -> Result<(), IpcError> {
+    check_len("extension id", id, 64)?;
+    if !crate::extensions::is_safe_extension_id(id) {
+        return Err(IpcError::Validation("invalid extension id".into()));
+    }
+    Ok(())
+}
+
+fn check_extension_token(token: &str) -> Result<(), IpcError> {
+    check_len("token", token, 64)?;
+    if token.is_empty() || token.contains('/') || token.contains('\\') || token.contains("..") {
+        return Err(IpcError::Validation("invalid install token".into()));
+    }
+    Ok(())
 }
 
 fn check_theme_id(id: &str) -> Result<(), IpcError> {
@@ -928,6 +1003,16 @@ pub enum ChromeEvent {
     /// Forward a popup UI event (click, hover, input, key) to the chrome.
     PopupUi {
         payload: Value,
+    },
+    Extensions {
+        extensions: Vec<Value>,
+        private: bool,
+        can_install: bool,
+    },
+    ExtensionInstallPrompt {
+        token: String,
+        name: String,
+        hosts: Vec<String>,
     },
 }
 
@@ -1331,5 +1416,34 @@ mod tests {
         assert!(s.contains(r#""event":"ThemeSaved""#));
         let closed = serde_json::to_string(&ChromeEvent::OverlayClosed).unwrap();
         assert!(closed.contains(r#""event":"OverlayClosed""#));
+    }
+
+    #[test]
+    fn extension_commands_parse_and_reject_bad_ids() {
+        assert!(matches!(parse_ipc(r#"{"cmd":"GetExtensions"}"#), Ok(IpcCommand::GetExtensions)));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"ExtensionInstallFile"}"#),
+            Ok(IpcCommand::ExtensionInstallFile { path: None })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"ExtensionInstallUnpacked","path":"/tmp/ext"}"#),
+            Ok(IpcCommand::ExtensionInstallUnpacked { .. })
+        ));
+        assert!(parse_ipc(r#"{"cmd":"ExtensionSetEnabled","id":"../x","enabled":true}"#).is_err());
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"ExtensionSetEnabled","id":"0123456789abcdef0123456789abcdef","enabled":false}"#),
+            Ok(IpcCommand::ExtensionSetEnabled { enabled: false, .. })
+        ));
+        assert!(matches!(
+            parse_ipc(r#"{"cmd":"ExtensionClosePopup"}"#),
+            Ok(IpcCommand::ExtensionClosePopup)
+        ));
+        let ev = ChromeEvent::Extensions {
+            extensions: vec![],
+            private: false,
+            can_install: true,
+        };
+        let s = serde_json::to_string(&ev).unwrap();
+        assert!(s.contains(r#""event":"Extensions""#));
     }
 }

@@ -12,6 +12,7 @@ Power-user layout features (no AI, no telemetry):
 - **Passwords** — local encrypted vault (`oxide://passwords`) with a master password, auto-lock, generator, CSV import/export, and user-initiated autofill. Private windows cannot use the vault. Toggle with the `...` menu or `Ctrl+Shift+P`.
 - **Command Palette** — `Ctrl+K` (or the `...` menu) searches open tabs, browser actions, bookmarks, recent history, and themes, with URL/search fallbacks. Works on internal pages and live sites, including Split View and Vertical Tabs.
 - **Themes & `.tob` files** — Warm Autumn plus Midnight Slate, Forest Moss, Ember Rose, Nordic Dusk, and Parchment Light. Custom themes live in `themes/` as validated JSON `.tob` files and can be imported or exported from Settings → Appearance.
+- **Extensions** — Chrome `.crx` / unpacked MV2 & MV3 and Firefox `.xpi` / unpacked WebExtensions. Supported in v1: content scripts on `http://` and `https://` pages, isolated action popups, persistent `storage.local` / `storage.sync`, and i18n. `webRequest`, `declarativeNetRequest`, and background service workers are out of scope. Install from Settings → Extensions. Private windows cannot install extensions; extensions stay off in private windows unless you turn on **Allow in Private Windows**.
 
 > **Status:** early MVP. Check the feature list below against what actually builds before relying on any of it.
 
@@ -105,6 +106,8 @@ git push origin v0.1.0
 | `src/vault.rs` | Encrypted local password vault (Argon2id + AES-256-GCM), generator, CSV, origin matching |
 | `src/themes.rs` | Built-in themes, `.tob` validation, custom theme CRUD, atomic export |
 | `src/palette.rs` | Command Palette query matching and ranking |
+| `src/extensions/` | CRX/XPI/unpacked install, manifests, match patterns, storage, i18n, content-script injection |
+| `src/ext_popup.rs` | Isolated `oxide-ext://` action popup window, CSP, and gated extension IPC |
 
 ### `.tob` theme files
 
@@ -137,7 +140,9 @@ The chrome applies tokens with `document.documentElement.style.setProperty` and 
 
 ### Chrome / tab security boundary
 
-The chrome webview is the only view with an IPC handler. It loads the UI through the `oxide://` protocol, which serves files from `ui/` and `assets/` only. Chrome navigation is limited to that protocol (`oxide://` on Linux/macOS; on Windows/Android the exact rewritten host `oxide.localhost` is also accepted). Tab webviews have **no** IPC handler and cannot navigate into the internal UI origin, so a page cannot call browser commands or impersonate Settings/History. Address-bar navigation allowlists `http`, `https`, `oxide`, `about`, and `file`; `javascript:`, `data:`, and `view-source:` are treated as searches and are never stored in history or New Tab shortcuts.
+The chrome webview is the only view with an IPC handler. It loads the UI through the `oxide://` protocol, which serves files from `ui/` and `assets/` only. Chrome navigation is limited to that protocol (`oxide://` on Linux/macOS; on Windows/Android the exact rewritten host `oxide.localhost` is also accepted). Tab webviews have **no** IPC handler and cannot navigate into the internal UI origin or `oxide-ext://`, so a page cannot call browser commands or impersonate Settings/History. Address-bar navigation allowlists `http`, `https`, `oxide`, `about`, and `file`; `javascript:`, `data:`, and `view-source:` are treated as searches and are never stored in history or New Tab shortcuts.
+
+Extension action popups use a separate borderless window and `WebContext`. They load `oxide-ext://<ext_id>/...` (on Windows, `http://oxide-ext.<ext_id>/...`) and a small permission-gated IPC surface. Content scripts receive a read-only `browser` / `chrome` shim with no IPC bridge.
 
 ## Manual test checklist
 
@@ -155,6 +160,7 @@ The chrome webview is the only view with an IPC handler. It loads the UI through
 - [ ] **Passwords:** `Ctrl+Shift+P` opens `oxide://passwords`. Create a master password, add a login, Reveal/Hide, Copy, lock, and unlock. Generate a password. Export and re-import CSV. On an `https://` page the key icon lists matching logins for that exact origin; Fill populates the form. A private window shows that passwords are unavailable and hides the key icon. Auto-lock timeout in Settings is kept after restart.
 - [ ] **Command Palette:** `Ctrl+K` opens the palette on New Tab and on a live `https://` page, including Split View and Vertical Tabs. The page does not paint over the palette. Category labels stay in their own column and do not overlap titles. Arrow keys wrap, Enter runs the selection, Esc or backdrop click closes and restores tab webviews. `Ctrl+T`, `Ctrl+Tab`, `Ctrl+1–9`, `Ctrl+H`, and `Ctrl+J` close the palette first so overlay state stays in sync. Search finds tabs, actions, bookmarks, history, and themes. Typing a host offers “Go to …”; other text offers “Search …”. On macOS, `Cmd+K` from a live web page is not yet wired.
 - [ ] **Themes:** Settings → Appearance lists built-in and custom themes with swatches. Apply Forest Moss and Parchment Light and confirm Settings, New Tab, Reader View, and the palette stay readable, including danger and empty-state text. Duplicate & Customize opens the editor for the new copy. New custom theme creates a new file instead of overwriting the active custom theme. Save stays open if validation fails. Export `.tob` lands in Downloads without changing the Downloads folder permissions. Import the exported file. Restart keeps the active theme and saved accent preset. A private window can switch themes for the session but cannot save, import, export, or delete custom themes, and launching with `--private` does not create `<config>/themes`.
+- [ ] **Extensions:** Settings → Extensions installs `tests/fixtures/extensions/chrome-mv3-sample.crx`, `firefox-sample.xpi`, or an unpacked folder. The puzzle-piece button lists enabled extensions; pin up to six. Clicking an extension with a popup opens an isolated window, not the chrome UI. On `https://example.com/` the sample content scripts run; they do not run on `oxide://` pages. A private window cannot install extensions.
 
 ## Known issues
 

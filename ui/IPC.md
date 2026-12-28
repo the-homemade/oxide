@@ -82,12 +82,23 @@ Flat objects tagged with `"cmd"`. Rust uses `deny_unknown_fields`, so the UI nev
 | `DuplicateTheme` | `id` | copy any theme as a new custom theme |
 | `ExportTheme` | `id` | write a collision-free `.tob` file to Downloads from Rust |
 | `ImportTheme` | `contents` | validate a `.tob` document and save it as a custom theme |
+| `GetExtensions` | – | list installed extensions |
+| `ExtensionInstallFile` | `path?` | install a `.crx` / `.xpi`; native picker when `path` is omitted |
+| `ExtensionInstallUnpacked` | `path?` | load an unpacked folder; native picker when `path` is omitted |
+| `ExtensionInstallConfirm` | `token`, `accept` | confirm or cancel a broad-host install |
+| `ExtensionSetEnabled` | `id`, `enabled` | enable or disable an extension |
+| `ExtensionSetPinned` | `id`, `pinned` | pin or unpin (max 6) |
+| `ExtensionSetAllowPrivate` | `id`, `allow` | allow the extension in private windows |
+| `ExtensionReload` | `id` | reload an unpacked extension |
+| `ExtensionRemove` | `id` | uninstall an extension |
+| `ExtensionOpenPopup` | `id`, `x?`, `y?` | open the isolated action popup |
+| `ExtensionClosePopup` | – | close the extension popup |
 
 ## Rust → Chrome
 
 Rust calls `window.__OXIDE_EVENT__(event)` and also fires `new CustomEvent("oxide", {detail: event})`. The UI handles both, plus `window.__oxide.dispatch(event)`. Events are flat objects tagged with `"event"`:
 
-`Init`, `TabsChanged {tabs, groups, active, split, split_primary, split_secondary, split_ratio, active_pane}`, `ActiveTabChanged {state}` (`state.security` is `secure` / `insecure` / `internal` / `local` from Rust; `reader_available` / `reader_active` report Reader View), `ReaderChanged {tab, active, article, prefs}`, `Settings {settings}`, `Bookmarks {bookmarks}`, `BookmarkState {bookmarked}`, `History {entries, query}`, `Downloads {downloads}`, `AdblockStats {...}`, `NewTabData {shortcuts, most_visited}`, `Shortcut {action}` (`"find"`, `"focusaddress"`, `"commandpalette"`), `FindResult {query}`, `Toast {message}`, `Error {message}`, `VaultState {state, private, auto_lock_minutes, available}`, `VaultEntries {entries}`, `VaultEntryRevealed {id, username, password, notes, url, origin, name}`, `VaultOriginMatches {origin, entries, state, available, page_url}`, `GeneratedPassword {password, entropy_bits, strength}`, `VaultExported {path}`, `VaultFilled {ok}`, `Themes {catalog:{themes, active, private, can_edit}}`, `ThemeExported {path}`, `ThemeSaved {theme}`, `ThemeDuplicated {theme}`, `OverlayClosed`, `PopupUi {payload}`.
+`Init`, `TabsChanged {tabs, groups, active, split, split_primary, split_secondary, split_ratio, active_pane}`, `ActiveTabChanged {state}` (`state.security` is `secure` / `insecure` / `internal` / `local` from Rust; `reader_available` / `reader_active` report Reader View), `ReaderChanged {tab, active, article, prefs}`, `Settings {settings}`, `Bookmarks {bookmarks}`, `BookmarkState {bookmarked}`, `History {entries, query}`, `Downloads {downloads}`, `AdblockStats {...}`, `NewTabData {shortcuts, most_visited}`, `Shortcut {action}` (`"find"`, `"focusaddress"`, `"commandpalette"`), `FindResult {query}`, `Toast {message}`, `Error {message}`, `VaultState {state, private, auto_lock_minutes, available}`, `VaultEntries {entries}`, `VaultEntryRevealed {id, username, password, notes, url, origin, name}`, `VaultOriginMatches {origin, entries, state, available, page_url}`, `GeneratedPassword {password, entropy_bits, strength}`, `VaultExported {path}`, `VaultFilled {ok}`, `Themes {catalog:{themes, active, private, can_edit}}`, `ThemeExported {path}`, `ThemeSaved {theme}`, `ThemeDuplicated {theme}`, `OverlayClosed`, `PopupUi {payload}`, `Extensions {extensions, private, can_install}`, `ExtensionInstallPrompt {token, name, hosts}`.
 
 Private windows receive `VaultState.available = false` and every vault command is rejected. Tab webviews still have no IPC handler; Fill injects a JSON-escaped script from Rust only after the user clicks Fill.
 

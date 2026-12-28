@@ -403,6 +403,8 @@
     vault: { state: "uninitialized", private: false, available: true, autoLockMinutes: 15, entries: [], matches: [], origin: null, revealed: {}, generated: null },
     themes: [],
     themeCanEdit: true,
+    extensions: [],
+    extensionsCanInstall: true,
   };
 
   const ui = {
@@ -807,6 +809,19 @@
         return;
       case "PopupUi":
         handlePopupUi(ev.payload || ev);
+        return;
+      case "Extensions":
+        state.extensions = Array.isArray(ev.extensions) ? ev.extensions : [];
+        state.extensionsCanInstall = ev.can_install !== false && !state.private;
+        renderExtensionsUi();
+        break;
+      case "ExtensionInstallPrompt":
+        confirmModal(
+          "Install " + (ev.name || "extension") + "?",
+          "This extension wants access to many sites: " + ((ev.hosts || []).join(", ") || "all sites") + ". Only install extensions you trust.",
+          "Install",
+          () => sendCmd("ExtensionInstallConfirm", { token: ev.token, accept: true })
+        );
         return;
       case "Toast": toast(ev.message || ""); return;
       case "Error":
@@ -1315,7 +1330,7 @@
     if (page === "bookmarks") sendCmd("GetBookmarks");
     else if (page === "history") sendCmd("GetHistory");
     else if (page === "downloads") sendCmd("GetDownloads");
-    else if (page === "settings") { sendCmd("GetSettings"); sendCmd("GetHistory"); sendCmd("GetThemes"); }
+    else if (page === "settings") { sendCmd("GetSettings"); sendCmd("GetHistory"); sendCmd("GetThemes"); sendCmd("GetExtensions"); }
     else if (page === "newtab") sendCmd("GetNewTabData");
     else if (page === "passwords") sendCmd("GetVaultState");
   }
@@ -1328,7 +1343,7 @@
   const POPUP_SHADOW_PAD = 48;
   function nativePopupEnabled() { return hasNativeIpc(); }
   function popoverOpen() {
-    return ["#shield-pop", "#menu-pop", "#ctx-menu", "#ctx-submenu", "#password-pop"].some((s) => {
+    return ["#shield-pop", "#menu-pop", "#ctx-menu", "#ctx-submenu", "#password-pop", "#extensions-pop"].some((s) => {
       const el = $(s);
       return !!(el && !el.hidden);
     });
@@ -1344,7 +1359,7 @@
     return { x, y, width: Math.max(a.x + a.width, b.x + b.width) - x, height: Math.max(a.y + a.height, b.y + b.height) - y };
   }
   function floatingPopupSnapshot() {
-    const nodes = ["#shield-pop", "#menu-pop", "#password-pop", "#ctx-menu", "#ctx-submenu"]
+    const nodes = ["#shield-pop", "#menu-pop", "#password-pop", "#extensions-pop", "#ctx-menu", "#ctx-submenu"]
       .map((s) => $(s))
       .filter((el) => el && !el.hidden);
     if (!nodes.length) return null;
@@ -1421,7 +1436,7 @@
     return String(value).replace(/["\\]/g, "\\$&");
   }
   function popoverRoots() {
-    return ["#shield-pop", "#menu-pop", "#password-pop", "#ctx-menu", "#ctx-submenu"].map((s) => $(s)).filter(Boolean);
+    return ["#shield-pop", "#menu-pop", "#password-pop", "#extensions-pop", "#ctx-menu", "#ctx-submenu"].map((s) => $(s)).filter(Boolean);
   }
   function findInPopovers(id) {
     if (!id) return null;
@@ -1461,7 +1476,14 @@
         if (bm) return bm;
       }
       if (p.data_action) {
-        const act = root.querySelector('[data-action="' + cssEscape(p.data_action) + '"]');
+        let sel = '[data-action="' + cssEscape(p.data_action) + '"]';
+        if (p.data_id) sel += '[data-id="' + cssEscape(p.data_id) + '"]';
+        if (p.data_group) sel += '[data-group="' + cssEscape(p.data_group) + '"]';
+        if (p.data_color) sel += '[data-color="' + cssEscape(p.data_color) + '"]';
+        if (p.data_fill) sel += '[data-fill="' + cssEscape(p.data_fill) + '"]';
+        if (p.data_ctx) sel += '[data-ctx="' + cssEscape(p.data_ctx) + '"]';
+        if (p.data_bm) sel += '[data-bm="' + cssEscape(p.data_bm) + '"]';
+        const act = root.querySelector(sel);
         if (act) return act;
       }
     }
@@ -1866,6 +1888,131 @@
     });
   }
 
+  function extById(id) { return (state.extensions || []).find((x) => String(x.id) === String(id)); }
+  function extIconHtml(ext) {
+    if (ext && ext.icon) return '<img src="' + esc(ext.icon) + '" alt="">';
+    return '<svg class="icon"><use href="#i-puzzle"/></svg>';
+  }
+  function renderExtensionsUi() {
+    renderPinnedExtensions();
+    renderExtensionsPopover();
+    if (ui.settingsSection === "extensions" && $("#view-settings") && !$("#view-settings").hidden) renderSettings();
+  }
+  function extensionVisibleInWindow(e) {
+    if (!e || !e.enabled) return false;
+    if (state.private && !e.allow_private) return false;
+    return true;
+  }
+  function renderPinnedExtensions() {
+    const host = $("#ext-pinned");
+    if (!host) return;
+    const pinned = (state.extensions || []).filter((e) => extensionVisibleInWindow(e) && e.pinned).slice(0, 6);
+    host.innerHTML = pinned.map((e) => {
+      const badge = e.badge_text ? '<span class="badge" data-badge-color="' + esc(e.badge_color || "") + '">' + esc(e.badge_text) + "</span>" : "";
+      return '<button class="tool-btn ext-icon" data-ext-open="' + esc(e.id) + '" title="' + esc(e.name) + '" aria-label="' + esc(e.name) + '">' + extIconHtml(e) + badge + "</button>";
+    }).join("");
+    host.querySelectorAll("[data-badge-color]").forEach((el) => {
+      const color = el.getAttribute("data-badge-color");
+      if (color) el.style.backgroundColor = color;
+    });
+  }
+  function renderExtensionsPopover() {
+    const body = $("#extensions-pop-body");
+    if (!body) return;
+    const list = (state.extensions || []).filter((e) => extensionVisibleInWindow(e));
+    if (!list.length) {
+      body.innerHTML = '<p class="pop-note">No enabled extensions. Open Manage extensions to install one.</p>';
+      return;
+    }
+    body.innerHTML = list.map((e) =>
+      '<div class="ext-pop-row">' +
+        '<button class="tool-btn" data-action="ext-open" data-id="' + esc(e.id) + '" title="' + esc(e.name) + '">' + extIconHtml(e) + "</button>" +
+        '<button class="ext-name" data-action="ext-open" data-id="' + esc(e.id) + '">' + esc(e.name) + "</button>" +
+        '<button class="icon-btn" data-action="ext-pin" data-id="' + esc(e.id) + '" title="' + (e.pinned ? "Unpin" : "Pin") + '"><svg class="icon"><use href="#i-pin"/></svg></button>' +
+      "</div>"
+    ).join("");
+  }
+  function renderExtensionsSettings() {
+    const canInstall = !!state.extensionsCanInstall && !state.private;
+    let html = "<h2>Extensions</h2>";
+    html += '<div class="card"><h3>Install</h3><p class="card-desc">Chrome <code>.crx</code> / unpacked MV2 &amp; MV3 and Firefox <code>.xpi</code> / unpacked WebExtensions. Content scripts run on http(s) pages. Action popups open in an isolated window.</p>';
+    html += '<div class="ext-card-actions">';
+    html += '<button class="btn primary" data-ext-install="file"' + (canInstall ? "" : " disabled") + ">Install .crx / .xpi</button>";
+    html += '<button class="btn" data-ext-install="unpacked"' + (canInstall ? "" : " disabled") + ">Load unpacked</button>";
+    html += "</div>";
+    if (!canInstall) html += '<p class="ext-warn">Private windows cannot install or remove extensions.</p>';
+    html += "</div>";
+    const list = state.extensions || [];
+    if (!list.length) html += '<div class="card"><p class="card-desc">No extensions installed.</p></div>';
+    list.forEach((e) => {
+      html += '<div class="card ext-card" data-ext-id="' + esc(e.id) + '">';
+      html += '<div class="ext-card-head"><div class="ext-card-icon">' + extIconHtml(e) + "</div><div>";
+      html += '<div class="ext-card-title">' + esc(e.name) + '</div><div class="ext-card-meta">Version ' + esc(e.version || "") + "</div>";
+      html += '<div class="ext-chips"><span class="ext-chip">' + esc(e.source_label || e.source) + '</span><span class="ext-chip">MV' + esc(e.manifest_version) + "</span></div>";
+      html += "</div></div>";
+      html += row("Enabled", "Turn this extension on or off.", '<button class="switch" role="switch" data-ext-enable="' + esc(e.id) + '" aria-checked="' + (e.enabled ? "true" : "false") + '"></button>');
+      html += row("Allow in Private Windows", "Off by default. Private windows never write extension storage to disk.", '<button class="switch" role="switch" data-ext-private="' + esc(e.id) + '" aria-checked="' + (e.allow_private ? "true" : "false") + '"' + (state.private ? " disabled" : "") + "></button>");
+      html += "<details><summary>Permissions</summary><ul>";
+      (e.permissions || []).forEach((p) => { html += "<li>" + esc(permissionEnglish(p)) + "</li>"; });
+      (e.host_permissions || []).forEach((p) => { html += "<li>Can read and change data on " + esc(p) + "</li>"; });
+      if (!(e.permissions || []).length && !(e.host_permissions || []).length) html += "<li>No extra permissions requested.</li>";
+      html += "</ul>";
+      if ((e.unsupported_permissions || []).length) {
+        html += '<p class="ext-warn">Ignored unsupported APIs: ' + esc((e.unsupported_permissions || []).join(", ")) + ". Background workers, webRequest, and declarativeNetRequest are out of scope.</p>";
+      }
+      html += "</details>";
+      html += '<div class="ext-card-actions">';
+      html += '<button class="btn small" data-ext-pin="' + esc(e.id) + '">' + (e.pinned ? "Unpin" : "Pin") + "</button>";
+      if (e.source === "unpacked") html += '<button class="btn small" data-ext-reload="' + esc(e.id) + '">Reload</button>';
+      html += '<button class="btn small danger" data-ext-remove="' + esc(e.id) + '"' + (state.private ? " disabled" : "") + ">Remove</button>";
+      html += "</div></div>";
+    });
+    return html;
+  }
+  function permissionEnglish(p) {
+    if (p === "storage") return "Store data on this device";
+    if (p === "tabs") return "See open tabs";
+    if (p === "activeTab") return "Access the current tab when you click the extension";
+    if (p === "scripting") return "Run declared content scripts";
+    return p;
+  }
+  function openExtensionPopup(id, anchor) {
+    const ext = extById(id);
+    if (!ext || !ext.has_popup) { toast(ext ? "This extension has no popup" : "Unknown extension"); return; }
+    const r = (anchor || $("#extensions-btn")).getBoundingClientRect();
+    sendCmd("ExtensionOpenPopup", { id: id, x: r.left, y: r.bottom + 6 });
+  }
+  function handleExtensionSettingsClick(e) {
+    const install = e.target.closest("[data-ext-install]");
+    if (install) {
+      if (install.disabled) return true;
+      sendCmd(install.dataset.extInstall === "unpacked" ? "ExtensionInstallUnpacked" : "ExtensionInstallFile", {});
+      return true;
+    }
+    const en = e.target.closest("[data-ext-enable]");
+    if (en) { sendCmd("ExtensionSetEnabled", { id: en.dataset.extEnable, enabled: en.getAttribute("aria-checked") !== "true" }); return true; }
+    const pr = e.target.closest("[data-ext-private]");
+    if (pr && !pr.disabled) { sendCmd("ExtensionSetAllowPrivate", { id: pr.dataset.extPrivate, allow: pr.getAttribute("aria-checked") !== "true" }); return true; }
+    const pin = e.target.closest("[data-ext-pin]");
+    if (pin) { const ext = extById(pin.dataset.extPin); sendCmd("ExtensionSetPinned", { id: pin.dataset.extPin, pinned: !(ext && ext.pinned) }); return true; }
+    const rel = e.target.closest("[data-ext-reload]");
+    if (rel) { sendCmd("ExtensionReload", { id: rel.dataset.extReload }); return true; }
+    const rm = e.target.closest("[data-ext-remove]");
+    if (rm && !rm.disabled) {
+      e.preventDefault();
+      e.stopPropagation();
+      const id = rm.getAttribute("data-ext-remove") || rm.dataset.extRemove;
+      const ext = extById(id);
+      confirmModal("Remove extension", "Remove " + ((ext && ext.name) || "this extension") + "?", "Remove", () => {
+        sendCmd("ExtensionRemove", { id: id });
+        state.extensions = (state.extensions || []).filter((x) => String(x.id) !== String(id));
+        renderExtensionsUi();
+      });
+      return true;
+    }
+    return false;
+  }
+
   function renderAll() {
     applyAppearance();
     renderTabs();
@@ -1873,6 +2020,7 @@
     renderBookmarksBar();
     renderContent();
     renderFind();
+    renderExtensionsUi();
     if (ui.paletteOpen) renderPaletteResults();
     updateLayout(false);
     syncOverlay();
@@ -1989,6 +2137,8 @@
         row("Cookies and cache", "Clears cookies and cached files for this profile.", '<button class="btn danger small" data-action="clear-cookies">Clear cookies &amp; cache</button>') +
         row("All browsing data", "History, cookies, and cache.", '<button class="btn danger small" data-action="clear-all-data">Clear browsing data</button>') +
         "</div>";
+    } else if (ui.settingsSection === "extensions") {
+      html += renderExtensionsSettings();
     } else if (ui.settingsSection === "shortcuts") {
       html += "<h2>Keyboard shortcuts</h2>";
       html += '<div class="card"><h3>Reference</h3><p class="card-desc">Shortcuts are read-only in this version.' + (isMac ? " On macOS, ⌘ works in place of Ctrl." : "") + "</p>" +
@@ -2348,9 +2498,10 @@
   function closePopovers() {
     hideCtxSubmenu();
     clearPasswordPopoverSecrets();
-    ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
+    ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop", "#extensions-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
     $("#shield-btn").classList.remove("open");
     $("#menu-btn").classList.remove("open");
+    const extBtn = $("#extensions-btn"); if (extBtn) extBtn.classList.remove("open");
     const pwBtn = $("#password-btn"); if (pwBtn) pwBtn.classList.remove("open");
     openPop = null;
     lastPopupUiKey = "";
@@ -2395,6 +2546,9 @@
       if (key === "shield") {
         sendIpc("adblock.get", {});
         renderShield();
+      } else if (key === "extensions") {
+        sendCmd("GetExtensions");
+        renderExtensionsPopover();
       } else if (key === "password") {
         sendIpc("vault.lookup", {});
         renderPasswordPopover();
@@ -2815,6 +2969,7 @@
     $("#star-btn").addEventListener("click", toggleBookmark);
     bindToolbarToggle($("#shield-btn"), $("#shield-pop"), "shield");
     bindToolbarToggle($("#menu-btn"), $("#menu-pop"), "menu");
+    bindToolbarToggle($("#extensions-btn"), $("#extensions-pop"), "extensions");
 
     $("#shield-master").addEventListener("click", () => {
       const on = !(state.adblock.enabled && state.settings.adblockEnabled);
@@ -2960,6 +3115,7 @@
         return;
       }
       if (handleThemeSettingsClick(e)) return;
+      if (handleExtensionSettingsClick(e)) return;
       const act = e.target.closest("[data-action]");
       if (act && act.dataset.action === "clear-history") clearHistoryConfirm();
       if (act && act.dataset.action === "clear-cookies") {
@@ -3081,7 +3237,7 @@
 
   function wireGlobal() {
     document.addEventListener("pointerdown", (e) => {
-      if (openPop && !e.target.closest(".popover") && !e.target.closest("#ctx-submenu") && !e.target.closest("#shield-btn") && !e.target.closest("#menu-btn") && !e.target.closest("#password-btn")) closePopovers();
+      if (openPop && !e.target.closest(".popover") && !e.target.closest("#ctx-submenu") && !e.target.closest("#shield-btn") && !e.target.closest("#menu-btn") && !e.target.closest("#password-btn") && !e.target.closest("#extensions-btn") && !e.target.closest("#ext-pinned")) closePopovers();
     }, true);
     $("#modal-backdrop").addEventListener("pointerdown", (e) => { if (e.target === $("#modal-backdrop")) closeModal(); });
     $("#modal-body").addEventListener("keydown", (e) => {
@@ -3717,9 +3873,10 @@
     hideCtxSubmenu();
     clearPasswordPopoverSecrets();
     lastPopupUiKey = "";
-    ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
+    ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop", "#extensions-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
     const shieldBtn = $("#shield-btn"); if (shieldBtn) shieldBtn.classList.remove("open");
     const menuBtn = $("#menu-btn"); if (menuBtn) menuBtn.classList.remove("open");
+    const extBtnClose = $("#extensions-btn"); if (extBtnClose) extBtnClose.classList.remove("open");
     const pwBtn = $("#password-btn"); if (pwBtn) pwBtn.classList.remove("open");
     openPop = null;
     if (modalOpen()) {
@@ -3779,6 +3936,39 @@
     closePalette();
     try { item.run(ev); } catch (err) { console.error(err); }
   }
+  function wireExtensions() {
+    const pop = $("#extensions-pop");
+    if (pop) {
+      pop.addEventListener("click", (e) => {
+        const manage = e.target.closest("[data-action='ext-manage']");
+        if (manage) {
+          closePopovers();
+          ui.settingsSection = "extensions";
+          openUrl("oxide://settings", "current");
+          return;
+        }
+        const pin = e.target.closest("[data-action='ext-pin']");
+        if (pin) {
+          const ext = extById(pin.dataset.id);
+          sendCmd("ExtensionSetPinned", { id: pin.dataset.id, pinned: !(ext && ext.pinned) });
+          return;
+        }
+        const open = e.target.closest("[data-action='ext-open']");
+        if (open) {
+          closePopovers();
+          openExtensionPopup(open.dataset.id, $("#extensions-btn"));
+        }
+      });
+    }
+    const pinned = $("#ext-pinned");
+    if (pinned) {
+      pinned.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-ext-open]");
+        if (!btn) return;
+        openExtensionPopup(btn.dataset.extOpen, btn);
+      });
+    }
+  }
   function wirePalette() {
     const backdrop = $("#palette-backdrop");
     const input = $("#palette-input");
@@ -3810,12 +4000,12 @@
     ensureActive();
     // apply ?accent= for quick previews
     try { const a = new URLSearchParams(location.search).get("accent"); if (a) state.settings.accent = a; } catch (e) {}
-    wireTabs(); wireToolbar(); wireNewTab(); wireSettings(); wirePages(); wireFind(); wireGlobal(); wirePowerUser(); wirePasswords(); wirePalette(); wireThemes();
+    wireTabs(); wireToolbar(); wireNewTab(); wireSettings(); wirePages(); wireFind(); wireGlobal(); wirePowerUser(); wirePasswords(); wirePalette(); wireThemes(); wireExtensions();
     if (demoMode && (!state.themes || !state.themes.length)) applyThemeCatalog({ themes: BUILTIN_THEMES, active: state.settings.activeTheme || "warm-autumn", private: false, can_edit: true });
     sendIpc("chrome.ready", {});
     renderAll();
     updateLayout(true);
-    if (!demoMode) { sendCmd("GetSettings"); sendCmd("GetBookmarks"); sendCmd("GetHistory"); sendCmd("GetNewTabData"); sendCmd("GetAdblockStats"); sendCmd("GetVaultState"); sendCmd("LookupVaultOrigin"); sendCmd("GetThemes"); }
+    if (!demoMode) { sendCmd("GetSettings"); sendCmd("GetBookmarks"); sendCmd("GetHistory"); sendCmd("GetNewTabData"); sendCmd("GetAdblockStats"); sendCmd("GetVaultState"); sendCmd("LookupVaultOrigin"); sendCmd("GetThemes"); sendCmd("GetExtensions"); }
     const t = activeTab();
     if (demoMode && t && internalPageOf(t.url) === "newtab") setTimeout(() => $("#nt-search-input").focus(), 50);
   }

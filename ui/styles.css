@@ -290,6 +290,28 @@ input:focus, input:focus-visible { outline: none; }
   border: 1.5px solid var(--surface);
 }
 .shield-btn.off { color: var(--muted); }
+.ext-pinned { display: flex; align-items: center; gap: 2px; }
+.ext-pinned .tool-btn { width: 30px; height: 30px; }
+.ext-pinned img, .ext-icon img, .ext-card-icon img { width: 18px; height: 18px; border-radius: 4px; }
+.ext-pinned .badge, .ext-icon .badge {
+  position: absolute; top: 0; right: -2px; min-width: 14px; height: 14px; padding: 0 3px;
+  border-radius: 7px; background: var(--accent); color: #1E1510; font-size: 9px; font-weight: 700; line-height: 14px; text-align: center;
+}
+.ext-pop-row { display: flex; align-items: center; gap: 8px; padding: 8px 6px; border-radius: 8px; }
+.ext-pop-row:hover { background: var(--hover); }
+.ext-pop-row .ext-name { flex: 1; min-width: 0; font-size: 13px; }
+.ext-card { display: flex; flex-direction: column; gap: 10px; }
+.ext-card-head { display: flex; align-items: flex-start; gap: 12px; }
+.ext-card-icon { width: 36px; height: 36px; border-radius: 10px; background: var(--surface-2); display: grid; place-items: center; flex: none; }
+.ext-card-icon img { width: 24px; height: 24px; }
+.ext-card-title { font-weight: 600; }
+.ext-card-meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.ext-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.ext-chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--text); }
+.ext-card details { color: var(--muted); font-size: 12.5px; }
+.ext-card details ul { margin: 6px 0 0 18px; }
+.ext-card-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.ext-warn { color: var(--accent-2); font-size: 12px; }
 .zoom-pill {
   height: 24px; padding: 0 8px; border-radius: 999px;
   background: var(--accent-soft); color: var(--text);
@@ -708,7 +730,7 @@ kbd, .keys kbd {
    Modal
    ========================================================================== */
 .modal-backdrop {
-  position: fixed; inset: 0; z-index: 60;
+  position: fixed; inset: 0; z-index: 80;
   background: rgba(21, 14, 10, .6); backdrop-filter: blur(2px);
   display: grid; place-items: center;
   animation: fade .12s ease;

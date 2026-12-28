@@ -25,6 +25,9 @@ argon2 = "0.5"
 aes-gcm = "0.10"
 rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "deflate-flate2-zlib-rs"] }
+sha2 = "0.10"
+base64 = "0.22"
 
 [dev-dependencies]
 uuid = { version = "1", features = ["v4"] }
@@ -40,6 +43,10 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = "0.15"
 
 [profile.release]
 opt-level = 3
