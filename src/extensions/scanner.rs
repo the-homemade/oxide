@@ -502,8 +502,20 @@ fn extension_of(rel: &str) -> String {
 fn has_dangerous_suffix(rel: &str) -> Option<String> {
     let name = normalized_name(rel);
     let suffixes = name_suffixes(&name);
-    for s in &suffixes {
-        if DANGEROUS_EXTENSIONS.contains(s) {
+    let (last, earlier) = suffixes.split_last()?;
+    // Final extension.
+    if DANGEROUS_EXTENSIONS.contains(last) {
+        return Some(last.to_string());
+    }
+    // An earlier segment only counts when every segment after it is a
+    // numeric version, e.g. libx.so.1 or libx.dylib.1.2. This keeps
+    // site.com.png / logo.o.png / data.a.json clean.
+    for (i, s) in earlier.iter().enumerate() {
+        let trailing = &suffixes[i + 1..];
+        let versioned = trailing
+            .iter()
+            .all(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()));
+        if versioned && DANGEROUS_EXTENSIONS.contains(s) {
             return Some(s.to_string());
         }
     }
@@ -1150,7 +1162,26 @@ mod tests {
             assert_eq!(r.verdict, ScanVerdict::Blocked, "{name:?}: {:?}", r.findings);
             let _ = fs::remove_dir_all(&dir);
         }
-        // Normal dotted names stay clean.
+        // Normal dotted names stay clean, including dangerous-looking middle segments.
+        for name in [
+            "site.com.png", "logo.o.png", "data.a.json", "readme.com.txt", "icon.node.svg",
+            "sprite.jar.css", "notes.sys.md", "font.lnk.woff", "x.reg.json", "style.cpl.css",
+        ] {
+            let dir = temp_root("m1mid");
+            write_manifest(&dir, "");
+            fs::write(dir.join(name), "plain text").unwrap();
+            let r = scan(&dir, true);
+            assert_eq!(r.verdict, ScanVerdict::Clean, "{name:?}: {:?}", r.findings);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Versioned libraries stay blocked.
+        for name in ["libx.so.1", "libx.dylib.1.2"] {
+            let dir = temp_root("m1ver");
+            write_manifest(&dir, "");
+            fs::write(dir.join(name), "plain text").unwrap();
+            assert_eq!(scan(&dir, true).verdict, ScanVerdict::Blocked, "{name}");
+            let _ = fs::remove_dir_all(&dir);
+        }
         let dir = temp_root("m1ok");
         write_manifest(&dir, "");
         fs::write(dir.join("jquery.min.js"), "var a=1;").unwrap();

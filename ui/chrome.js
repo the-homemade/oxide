@@ -2736,8 +2736,20 @@
       installReviewToken = null;
     }
   }
+  // Identifies the review currently on screen. Rust delivers every chrome event
+  // twice (__OXIDE_EVENT__ and the "oxide" CustomEvent), so the second delivery
+  // of the same review must be ignored instead of cancelling the pending install.
+  let pendingInstallReviewId = null;
+  function extensionInstallReviewId(ev) {
+    if (typeof ev.token === "string" && ev.token) return "token:" + ev.token;
+    // Blocked reviews carry no token; key them by their content.
+    return "blocked:" + JSON.stringify([ev.name || "", ev.verdict || "", ev.findings || [], ev.more || 0]);
+  }
   function showExtensionInstallReview(ev) {
-    cancelExtensionInstallReview();
+    const reviewId = extensionInstallReviewId(ev);
+    if (pendingInstallReviewId && pendingInstallReviewId === reviewId && modalOpen()) return;
+    if (pendingInstallReviewId && pendingInstallReviewId !== reviewId) cancelExtensionInstallReview();
+    pendingInstallReviewId = reviewId;
     const blocked = ev.verdict === "blocked";
     const token = typeof ev.token === "string" ? ev.token : "";
     const name = ev.name || "extension";
@@ -2769,7 +2781,7 @@
         } },
       ];
     }
-    openModal({ title: blocked ? "Extension blocked" : "Review extension install", body: body, actions: actions, onClose: cancelExtensionInstallReview, enterSafe: true });
+    openModal({ title: blocked ? "Extension blocked" : "Review extension install", body: body, actions: actions, onClose: () => { pendingInstallReviewId = null; cancelExtensionInstallReview(); }, enterSafe: true });
     const cancelBtn = $('#modal-actions [data-modal-action="0"]');
     if (cancelBtn) cancelBtn.focus();
   }
