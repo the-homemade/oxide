@@ -95,6 +95,7 @@ html.overlay-open, html.overlay-open body { background: var(--bg); }
 html.popup-proxy #shield-pop,
 html.popup-proxy #menu-pop,
 html.popup-proxy #password-pop,
+html.popup-proxy #extensions-pop,
 html.popup-proxy #ctx-menu,
 html.popup-proxy #ctx-submenu {
   visibility: hidden !important;
@@ -319,7 +320,7 @@ input:focus, input:focus-visible { outline: none; }
 .ext-pop-row .extension-icon-img, .ext-pop-row .extension-icon-fallback { width: 20px; height: 20px; }
 
 .ext-pop-row:hover { background: var(--hover); }
-.ext-pop-row .ext-name { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; overflow-wrap: anywhere; }
+.ext-pop-row .ext-name { flex: 1; min-width: 0; font-size: 13px; text-align: left; overflow: hidden; overflow-wrap: anywhere; }
 .ext-card-head > div:last-child { min-width: 0; overflow-wrap: anywhere; }
 .ext-card { display: flex; flex-direction: column; gap: 10px; }
 .ext-card-head { display: flex; align-items: flex-start; gap: 12px; }

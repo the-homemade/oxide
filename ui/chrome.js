@@ -1516,6 +1516,118 @@
     const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
     return { x, y, width: Math.max(a.x + a.width, b.x + b.width) - x, height: Math.max(a.y + a.height, b.y + b.height) - y };
   }
+  // Extension icons are embedded images and can be much larger than the
+  // floating popup's IPC limit. Only the mirrored popup uses these thumbnails;
+  // Settings keeps the original icons.
+  const POPUP_PAYLOAD_BUDGET = 88 * 1024;
+  const popupIconThumbnails = new Map();
+  const popupIconPending = new Map();
+  let popupIconRefreshTimer = null;
+
+  function popupPayloadFits(payload) {
+    const outer = JSON.stringify({ cmd: "ShowChromePopup", x: -10000, y: -10000, width: 4000, height: 4000, payload });
+    return new TextEncoder().encode(payload).length <= POPUP_PAYLOAD_BUDGET &&
+      new TextEncoder().encode(outer).length <= 240 * 1024;
+  }
+
+  function drawPopupIconThumbnail(img) {
+    try {
+      if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
+      const canvas = document.createElement("canvas");
+      canvas.width = 40;
+      canvas.height = 40;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      const scale = Math.min(40 / img.naturalWidth, 40 / img.naturalHeight);
+      const w = img.naturalWidth * scale, h = img.naturalHeight * scale;
+      ctx.drawImage(img, (40 - w) / 2, (40 - h) / 2, w, h);
+      const png = canvas.toDataURL("image/png");
+      if (png.length <= 3500) return png;
+      const webp = canvas.toDataURL("image/webp", 0.85);
+      return webp.startsWith("data:image/webp") && webp.length < png.length ? webp : png;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function popupIconThumbnail(img) {
+    const src = img.getAttribute("src") || "";
+    if (!src) return null;
+    if (popupIconThumbnails.has(src)) return popupIconThumbnails.get(src);
+    const ready = drawPopupIconThumbnail(img);
+    if (ready) {
+      popupIconThumbnails.set(src, ready);
+      return ready;
+    }
+    if (!popupIconPending.has(src)) {
+      const loader = new Image();
+      popupIconPending.set(src, loader);
+      const finish = () => {
+        popupIconPending.delete(src);
+        popupIconThumbnails.set(src, drawPopupIconThumbnail(loader));
+        if (!popupIconRefreshTimer) {
+          popupIconRefreshTimer = setTimeout(() => {
+            popupIconRefreshTimer = null;
+            const pop = $("#extensions-pop");
+            if (pop && !pop.hidden) presentFloatingPopup();
+          }, 0);
+        }
+      };
+      loader.onload = finish;
+      loader.onerror = finish;
+      loader.src = src;
+    }
+    return null;
+  }
+
+  function useFallbackPopupIcon(img) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "icon extension-icon-fallback");
+    svg.setAttribute("width", "20");
+    svg.setAttribute("height", "20");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", "#i-puzzle");
+    svg.appendChild(use);
+    img.replaceWith(svg);
+  }
+
+  function compactExtensionsPopup(data) {
+    const panel = data.panels.find((p) => p.id === "extensions-pop");
+    const original = JSON.stringify(data);
+    if (!panel || popupPayloadFits(original)) return original;
+    // Drop cached images from uninstalled or reloaded extensions lazily.
+    const source = $("#extensions-pop");
+    const sourceImages = source ? Array.from(source.querySelectorAll("img.extension-icon-img")) : [];
+    const active = new Set(sourceImages.map((img) => img.getAttribute("src") || ""));
+    popupIconThumbnails.forEach((_, src) => { if (!active.has(src)) popupIconThumbnails.delete(src); });
+
+    const copy = document.createElement("div");
+    copy.innerHTML = panel.html;
+    const images = Array.from(copy.querySelectorAll("img.extension-icon-img"));
+    images.forEach((img, i) => {
+      const src = img.getAttribute("src") || "";
+      if (src.length <= 3500) return;
+      const thumb = popupIconThumbnail(sourceImages[i] && sourceImages[i].getAttribute("src") === src ? sourceImages[i] : img);
+      if (thumb && thumb.length < src.length) img.setAttribute("src", thumb);
+      else useFallbackPopupIcon(img);
+    });
+    panel.html = copy.innerHTML;
+    let payload = JSON.stringify(data);
+    if (!popupPayloadFits(payload)) {
+      // Keep every extension row and its actions even if thumbnails still
+      // exceed the limit. Replace the largest icons first.
+      const remaining = Array.from(copy.querySelectorAll("img.extension-icon-img"))
+        .sort((a, b) => (b.getAttribute("src") || "").length - (a.getAttribute("src") || "").length);
+      for (const img of remaining) {
+        useFallbackPopupIcon(img);
+        panel.html = copy.innerHTML;
+        payload = JSON.stringify(data);
+        if (popupPayloadFits(payload)) break;
+      }
+    }
+    return payload;
+  }
+
   function floatingPopupSnapshot() {
     const nodes = ["#shield-pop", "#menu-pop", "#password-pop", "#extensions-pop", "#update-pop", "#ctx-menu", "#ctx-submenu"]
       .map((s) => $(s))
@@ -1549,13 +1661,14 @@
       });
     });
     const theme = currentTheme();
+    const data = Object.assign(
+      { theme: theme, panels: panels, inputs: inputs, dpr: window.devicePixelRatio || 1 },
+      nodes.some((el) => el.id === "ctx-menu" && el.classList.contains("page-ctx"))
+        ? { page_menu_token: pageMenuToken } : {}
+    );
     return {
       x, y, width, height,
-      payload: JSON.stringify(Object.assign(
-        { theme: theme, panels: panels, inputs: inputs, dpr: window.devicePixelRatio || 1 },
-        nodes.some((el) => el.id === "ctx-menu" && el.classList.contains("page-ctx"))
-          ? { page_menu_token: pageMenuToken } : {}
-      ))
+      payload: compactExtensionsPopup(data)
     };
   }
   let toastFloatingUnavailable = false;
@@ -1716,7 +1829,7 @@
   }
   let lastPopupUiKey = "";
   let lastPopupUiAt = 0;
-  const toggleWasOpen = { shield: false, menu: false, password: false };
+  const toggleWasOpen = { shield: false, menu: false, password: false, extensions: false, update: false };
   function popupUiCacheKey(p) {
     if (!p || typeof p !== "object") return "";
     return JSON.stringify(p);
@@ -2152,13 +2265,21 @@
       body.innerHTML = '<p class="pop-note">No enabled extensions. Open Manage extensions to install one.</p>';
       return;
     }
-    body.innerHTML = list.map((e) =>
+    const html = list.map((e) =>
       '<div class="ext-pop-row">' +
         '<button class="tool-btn" data-action="ext-open" data-id="' + esc(e.id) + '" title="' + esc(e.name) + '">' + extIconHtml(e, 20) + "</button>" +
         '<button class="ext-name" data-action="ext-open" data-id="' + esc(e.id) + '">' + esc(e.name) + "</button>" +
         '<button class="icon-btn" data-action="ext-pin" data-id="' + esc(e.id) + '" title="' + (e.pinned ? "Unpin" : "Pin") + '"><svg class="icon"><use href="#i-pin"/></svg></button>' +
       "</div>"
     ).join("");
+    // Preserve loaded icons and the scroll position when unrelated events
+    // re-render the browser chrome.
+    if (body._extensionsHtml !== html || !body.querySelector(".ext-pop-row")) {
+      const scroll = body.scrollTop;
+      body.innerHTML = html;
+      body._extensionsHtml = html;
+      body.scrollTop = scroll;
+    }
   }
   function renderExtensionsSettings() {
     const canInstall = !!state.extensionsCanInstall && !state.private;
@@ -2907,7 +3028,7 @@
     clearTimeout(ctxSubmenuHideTimer);
     ctxSubmenuHideTimer = null;
   }
-  function closePopovers() {
+  function closePopovers(sync = true) {
     hideCtxSubmenu();
     clearPasswordPopoverSecrets();
     ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop", "#extensions-pop", "#update-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
@@ -2918,7 +3039,7 @@
     const pwBtn = $("#password-btn"); if (pwBtn) pwBtn.classList.remove("open");
     openPop = null;
     lastPopupUiKey = "";
-    syncOverlay();
+    if (sync) syncOverlay();
   }
   function closeAllPopovers() {
     closePopovers();
@@ -2936,8 +3057,13 @@
   }
   function togglePopover(pop, anchor, align) {
     const wasOpen = !pop.hidden;
-    closePopovers();
-    if (wasOpen) return;
+    if (wasOpen) {
+      closePopovers();
+      return;
+    }
+    // Switch directly to the new popover. Closing the native overlay first
+    // briefly returns focus to the page, which can dismiss the new popover.
+    closePopovers(false);
     placePopover(pop, anchor, align);
     anchor.classList.add("open");
     openPop = pop;
@@ -2945,14 +3071,20 @@
   }
   function bindToolbarToggle(btn, pop, key, align) {
     if (!btn) return;
-    btn.addEventListener("pointerdown", () => {
+    btn.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
       toggleWasOpen[key] = !!(pop && !pop.hidden);
+    });
+    ["pointercancel", "pointerleave"].forEach((type) => {
+      btn.addEventListener(type, () => { toggleWasOpen[key] = false; });
     });
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (toggleWasOpen[key]) {
-        toggleWasOpen[key] = false;
+      // Keyboard activation has no preceding pointerdown.
+      const wasOpen = e.detail === 0 ? !!(pop && !pop.hidden) : !!toggleWasOpen[key];
+      toggleWasOpen[key] = false;
+      if (wasOpen) {
         closePopovers();
         return;
       }
