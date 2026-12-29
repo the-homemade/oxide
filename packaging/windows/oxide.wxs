@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Oxide Windows installer (WiX Toolset v5).
+
+  Build (from the repository root, after staging the payload):
+    wix build packaging/windows/oxide.wxs -arch x64 -ext WixToolset.UI.wixext ^
+      -d Version=0.1.5 -d StageDir=dist/msi-stage -o dist/oxide-browser-0.1.5-windows-x86_64.msi
+
+  StageDir must contain oxide-browser.exe, README.md, LICENSE, ui/ and assets/,
+  the same layout as the zip archive. The browser finds ui/ and assets/ next to
+  the executable.
+
+  Installs per-machine into %ProgramFiles%\Oxide, adds a Start Menu shortcut,
+  and adds a desktop shortcut only when the user ticks the optional
+  "Desktop shortcut" feature. The UpgradeCode below is stable, so newer
+  versions upgrade an existing install in place.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Oxide"
+           Manufacturer="the homemade"
+           Version="$(var.Version)"
+           UpgradeCode="A524BBCA-3224-4DAB-96C8-FB634AE3F038"
+           Scope="perMachine"
+           Compressed="yes"
+           InstallerVersion="500">
+
+    <SummaryInformation Description="Oxide browser installer" Manufacturer="the homemade" />
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="OxideIcon" SourceFile="assets/brand/oxide.ico" />
+    <Property Id="ARPPRODUCTICON" Value="OxideIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/the-homemade/oxide" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/the-homemade/oxide" />
+    <Property Id="ARPCOMMENTS" Value="A fast, cozy desktop browser with built-in ad blocking" />
+
+    <!-- Default install folder: %ProgramFiles%\Oxide -->
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch Id="RememberInstallFolder" Root="HKLM" Key="Software\the homemade\Oxide" Name="InstallDir" Type="raw" Bitness="always64" />
+    </Property>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Oxide" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- Everything from the staged payload, keeping its folder structure. -->
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StageDir)/**" />
+      <Component Id="InstallFolderRegistry" Guid="6C1F0B52-8E3A-4C7D-9B21-3F5E7A9D4C10">
+        <RegistryValue Root="HKLM" Key="Software\the homemade\Oxide" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="2B9D4E71-5A6C-4F08-8D3B-7E1A9C5F2D64">
+      <Shortcut Id="StartMenuShortcut"
+                Name="Oxide"
+                Description="Oxide browser"
+                Target="[INSTALLFOLDER]oxide-browser.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="OxideIcon" />
+      <RemoveFolder Id="RemoveStartMenuShortcut" On="uninstall" />
+      <RegistryValue Root="HKLM" Key="Software\the homemade\Oxide" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="9E4A7C13-2D58-4B6F-A0E9-1C3B5D7F8A26">
+      <Shortcut Id="DesktopShortcut"
+                Name="Oxide"
+                Description="Oxide browser"
+                Target="[INSTALLFOLDER]oxide-browser.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="OxideIcon" />
+      <RegistryValue Root="HKLM" Key="Software\the homemade\Oxide" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Main" Title="Oxide" Description="The Oxide browser and its Start Menu shortcut." Level="1" AllowAbsent="no" Display="expand">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <Feature Id="DesktopShortcutFeature" Title="Desktop shortcut" Description="Add an Oxide shortcut to the desktop." Level="2">
+        <ComponentRef Id="DesktopShortcut" />
+      </Feature>
+    </Feature>
+
+    <ui:WixUI Id="WixUI_FeatureTree" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="packaging/windows/License.rtf" />
+  </Package>
+</Wix>

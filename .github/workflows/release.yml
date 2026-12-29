@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -11,6 +13,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned WiX Toolset version used to build the Windows .msi.
+  WIX_VERSION: "5.0.2"
 
 jobs:
   build-windows:
@@ -66,7 +70,7 @@ jobs:
             Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
             Sort-Object FullName |
             ForEach-Object {
-              $rel = $_.FullName.Substring((Resolve-Path $stage).Path.Length + 1).Replace("\", "/")
+              $rel = $_.FullName.Substring((Resolve-Path $stage).Path.Length + 1).Replace("\\", "/")
               $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
               "$hash  $rel"
             } | Set-Content -Path $sums -Encoding ascii
@@ -78,12 +82,52 @@ jobs:
           $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
           "$zipHash  $name.zip" | Set-Content -Path (Join-Path "dist" "SHA256SUMS-windows-x86_64.txt") -Encoding ascii
 
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          wix extension add --global WixToolset.UI.wixext/$env:WIX_VERSION
+          wix --version
+
+      - name: Build MSI installer
+        shell: pwsh
+        run: |
+          $name = "oxide-browser-$env:VERSION-windows-x86_64"
+          $stage = Join-Path "dist" "msi-stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "target/${{ matrix.target }}/release/oxide-browser.exe" $stage
+          Copy-Item "README.md" $stage
+          Copy-Item "LICENSE" $stage
+          Copy-Item -Recurse "ui" (Join-Path $stage "ui")
+          Copy-Item -Recurse "assets" (Join-Path $stage "assets")
+
+          # MSI ProductVersion is numeric (major.minor.build); drop any pre-release suffix.
+          $msiVersion = ($env:VERSION -split '[-+]')[0]
+          if ($msiVersion -notmatch '^\d+(\.\d+){0,3}$') { throw "Version '$env:VERSION' is not usable as an MSI version" }
+
+          $msi = Join-Path "dist" "$name.msi"
+          wix build packaging/windows/oxide.wxs `
+            -arch x64 `
+            -ext WixToolset.UI.wixext `
+            -d "Version=$msiVersion" `
+            -d "StageDir=$stage" `
+            -o $msi
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+
+          $msiHash = (Get-FileHash -Algorithm SHA256 -Path $msi).Hash.ToLowerInvariant()
+          Add-Content -Path (Join-Path "dist" "SHA256SUMS-windows-x86_64.txt") -Value "$msiHash  $name.msi" -Encoding ascii
+          Get-Item $msi | Format-List Name, Length
+          Get-Content (Join-Path "dist" "SHA256SUMS-windows-x86_64.txt")
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: oxide-browser-windows-x86_64
           path: |
             dist/oxide-browser-*-windows-x86_64.zip
+            dist/oxide-browser-*-windows-x86_64.msi
             dist/SHA256SUMS-windows-x86_64.txt
           if-no-files-found: error
 
@@ -106,7 +150,8 @@ jobs:
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
             libsoup-3.0-dev \
-            libjavascriptcoregtk-4.1-dev
+            libjavascriptcoregtk-4.1-dev \
+            dpkg-dev
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -159,12 +204,57 @@ jobs:
             sha256sum "${name}.tar.gz" > SHA256SUMS-linux-x86_64.txt
           )
 
+      - name: Install cargo-deb and cargo-generate-rpm
+        run: |
+          cargo install cargo-deb --locked --version 3.8.0
+          cargo install cargo-generate-rpm --locked --version 0.21.1
+
+      - name: Build deb and rpm packages
+        run: |
+          name="oxide-browser-${VERSION}-linux-x86_64"
+          mkdir -p dist
+
+          cargo deb --no-build --locked --target ${{ matrix.target }} \
+            --output "dist/${name}.deb"
+          cargo generate-rpm --target ${{ matrix.target }} \
+            --output "dist/${name}.rpm"
+
+          dpkg-deb --info "dist/${name}.deb"
+          dpkg-deb --contents "dist/${name}.deb"
+
+          (
+            cd dist
+            sha256sum "${name}.deb" "${name}.rpm" >> SHA256SUMS-linux-x86_64.txt
+            cat SHA256SUMS-linux-x86_64.txt
+          )
+
+      - name: Smoke test the deb package
+        run: |
+          name="oxide-browser-${VERSION}-linux-x86_64"
+          sudo apt-get install -y "./dist/${name}.deb" xvfb desktop-file-utils
+          test -x /usr/bin/oxide-browser
+          test -f /opt/oxide-browser/ui/index.html
+          desktop-file-validate /usr/share/applications/oxide-browser.desktop
+          # Start the installed browser from an unrelated directory and make sure
+          # it finds its UI instead of warning that ui/index.html is missing.
+          cd /tmp
+          OXIDE_LOG=debug timeout 20 xvfb-run -a oxide-browser > /tmp/oxide-smoke.log 2>&1 || true
+          cat /tmp/oxide-smoke.log
+          if grep -q "ui/index.html not found" /tmp/oxide-smoke.log; then
+            echo "Installed browser could not find its UI files" >&2
+            exit 1
+          fi
+          grep -q "starting" /tmp/oxide-smoke.log
+          sudo apt-get remove -y oxide-browser
+
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
           name: oxide-browser-linux-x86_64
           path: |
             dist/oxide-browser-*-linux-x86_64.tar.gz
+            dist/oxide-browser-*-linux-x86_64.deb
+            dist/oxide-browser-*-linux-x86_64.rpm
             dist/SHA256SUMS-linux-x86_64.txt
           if-no-files-found: error
 
@@ -191,7 +281,14 @@ jobs:
       - name: Write combined checksums
         run: |
           cd dist
-          sha256sum oxide-browser-*-windows-x86_64.zip oxide-browser-*-linux-x86_64.tar.gz > SHA256SUMS.txt
+          ls -la
+          sha256sum \
+            oxide-browser-*-windows-x86_64.zip \
+            oxide-browser-*-windows-x86_64.msi \
+            oxide-browser-*-linux-x86_64.tar.gz \
+            oxide-browser-*-linux-x86_64.deb \
+            oxide-browser-*-linux-x86_64.rpm \
+            > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -200,7 +297,10 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" \
             dist/oxide-browser-*-windows-x86_64.zip \
+            dist/oxide-browser-*-windows-x86_64.msi \
             dist/oxide-browser-*-linux-x86_64.tar.gz \
+            dist/oxide-browser-*-linux-x86_64.deb \
+            dist/oxide-browser-*-linux-x86_64.rpm \
             dist/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \

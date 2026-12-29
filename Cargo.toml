@@ -60,3 +60,70 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# ---------------------------------------------------------------------------
+# Linux packages. Both install the real binary plus ui/ and assets/ into
+# /opt/oxide-browser, and put a small launcher at /usr/bin/oxide-browser that
+# points the browser at /opt/oxide-browser (see packaging/linux/oxide-browser.sh).
+# ---------------------------------------------------------------------------
+
+[package.metadata.deb]
+maintainer = "the homemade"
+extended-description = """Oxide is a small desktop web browser written in Rust, built on GTK3 and WebKitGTK 4.1. This package installs the browser in /opt/oxide-browser with a launcher at /usr/bin/oxide-browser plus a desktop entry and icons."""
+copyright = "2026, the homemade. Licensed under the MIT License."
+section = "web"
+priority = "optional"
+depends = "$auto, libwebkit2gtk-4.1-0, libgtk-3-0"
+assets = [
+  ["target/release/oxide-browser", "opt/oxide-browser/oxide-browser", "755"],
+  ["packaging/linux/oxide-browser.sh", "usr/bin/oxide-browser", "755"],
+  ["ui/*", "opt/oxide-browser/ui/", "644"],
+  ["assets/logo.svg", "opt/oxide-browser/assets/logo.svg", "644"],
+  ["assets/brand/*", "opt/oxide-browser/assets/brand/", "644"],
+  ["assets/fonts/*", "opt/oxide-browser/assets/fonts/", "644"],
+  ["README.md", "opt/oxide-browser/README.md", "644"],
+  ["LICENSE", "opt/oxide-browser/LICENSE", "644"],
+  ["README.md", "usr/share/doc/oxide-browser/README.md", "644"],
+  ["LICENSE", "usr/share/doc/oxide-browser/copyright", "644"],
+  ["packaging/linux/oxide-browser.desktop", "usr/share/applications/oxide-browser.desktop", "644"],
+  ["packaging/linux/icons/hicolor/16x16/apps/oxide-browser.png", "usr/share/icons/hicolor/16x16/apps/oxide-browser.png", "644"],
+  ["packaging/linux/icons/hicolor/24x24/apps/oxide-browser.png", "usr/share/icons/hicolor/24x24/apps/oxide-browser.png", "644"],
+  ["packaging/linux/icons/hicolor/32x32/apps/oxide-browser.png", "usr/share/icons/hicolor/32x32/apps/oxide-browser.png", "644"],
+  ["packaging/linux/icons/hicolor/48x48/apps/oxide-browser.png", "usr/share/icons/hicolor/48x48/apps/oxide-browser.png", "644"],
+  ["packaging/linux/icons/hicolor/64x64/apps/oxide-browser.png", "usr/share/icons/hicolor/64x64/apps/oxide-browser.png", "644"],
+  ["packaging/linux/icons/hicolor/128x128/apps/oxide-browser.png", "usr/share/icons/hicolor/128x128/apps/oxide-browser.png", "644"],
+  ["packaging/linux/icons/hicolor/256x256/apps/oxide-browser.png", "usr/share/icons/hicolor/256x256/apps/oxide-browser.png", "644"],
+  ["packaging/linux/icons/hicolor/512x512/apps/oxide-browser.png", "usr/share/icons/hicolor/512x512/apps/oxide-browser.png", "644"],
+  ["packaging/linux/icons/hicolor/scalable/apps/oxide-browser.svg", "usr/share/icons/hicolor/scalable/apps/oxide-browser.svg", "644"],
+]
+
+[package.metadata.generate-rpm]
+summary = "A fast, cozy desktop browser with built-in ad blocking"
+license = "MIT"
+vendor = "the homemade"
+url = "https://github.com/the-homemade/oxide"
+
+assets = [
+  { source = "target/release/oxide-browser", dest = "/opt/oxide-browser/oxide-browser", mode = "755" },
+  { source = "packaging/linux/oxide-browser.sh", dest = "/usr/bin/oxide-browser", mode = "755" },
+  { source = "ui/*", dest = "/opt/oxide-browser/ui/", mode = "644" },
+  { source = "assets/logo.svg", dest = "/opt/oxide-browser/assets/logo.svg", mode = "644" },
+  { source = "assets/brand/*", dest = "/opt/oxide-browser/assets/brand/", mode = "644" },
+  { source = "assets/fonts/*", dest = "/opt/oxide-browser/assets/fonts/", mode = "644" },
+  { source = "README.md", dest = "/opt/oxide-browser/README.md", mode = "644", doc = true },
+  { source = "LICENSE", dest = "/opt/oxide-browser/LICENSE", mode = "644", doc = true },
+  { source = "packaging/linux/oxide-browser.desktop", dest = "/usr/share/applications/oxide-browser.desktop", mode = "644" },
+  { source = "packaging/linux/icons/hicolor/16x16/apps/oxide-browser.png", dest = "/usr/share/icons/hicolor/16x16/apps/oxide-browser.png", mode = "644" },
+  { source = "packaging/linux/icons/hicolor/24x24/apps/oxide-browser.png", dest = "/usr/share/icons/hicolor/24x24/apps/oxide-browser.png", mode = "644" },
+  { source = "packaging/linux/icons/hicolor/32x32/apps/oxide-browser.png", dest = "/usr/share/icons/hicolor/32x32/apps/oxide-browser.png", mode = "644" },
+  { source = "packaging/linux/icons/hicolor/48x48/apps/oxide-browser.png", dest = "/usr/share/icons/hicolor/48x48/apps/oxide-browser.png", mode = "644" },
+  { source = "packaging/linux/icons/hicolor/64x64/apps/oxide-browser.png", dest = "/usr/share/icons/hicolor/64x64/apps/oxide-browser.png", mode = "644" },
+  { source = "packaging/linux/icons/hicolor/128x128/apps/oxide-browser.png", dest = "/usr/share/icons/hicolor/128x128/apps/oxide-browser.png", mode = "644" },
+  { source = "packaging/linux/icons/hicolor/256x256/apps/oxide-browser.png", dest = "/usr/share/icons/hicolor/256x256/apps/oxide-browser.png", mode = "644" },
+  { source = "packaging/linux/icons/hicolor/512x512/apps/oxide-browser.png", dest = "/usr/share/icons/hicolor/512x512/apps/oxide-browser.png", mode = "644" },
+  { source = "packaging/linux/icons/hicolor/scalable/apps/oxide-browser.svg", dest = "/usr/share/icons/hicolor/scalable/apps/oxide-browser.svg", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+"webkit2gtk4.1" = "*"
+gtk3 = "*"
