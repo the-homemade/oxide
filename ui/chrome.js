@@ -231,6 +231,8 @@
     verticalSidebarCollapsed: (v) => ["vertical_sidebar_collapsed", !!v],
     vaultAutoLockMinutes: (v) => ["vault_auto_lock_minutes", Number(v)],
     activeTheme: (v) => ["active_theme", v],
+    autoCheckUpdates: (v) => ["auto_check_updates", !!v],
+    updateChannel: (v) => ["update_channel", v === "stable" ? "stable" : "beta"],
   };
 
   function saveShortcutsNative() {
@@ -322,6 +324,11 @@
       case "split.close": return sendCmd("CloseSplitView");
       case "split.ratio": return sendCmd("SetSplitRatio", { ratio: Number(p.ratio) });
       case "split.focus": return sendCmd("FocusSplitPane", { pane: p.pane });
+      case "update.check": return sendCmd("UpdateCheck");
+      case "update.download": return sendCmd("UpdateDownload");
+      case "update.install": return sendCmd("UpdateInstall");
+      case "update.dismiss": return sendCmd("UpdateDismiss");
+      case "update.notes": return sendCmd("UpdateOpenReleaseNotes");
       case "reader.toggle": return sendCmd("ToggleReaderView");
       case "reader.exit": return sendCmd("ExitReaderView");
       case "reader.prefs": return sendCmd("SetReaderPrefs", p);
@@ -378,6 +385,8 @@
     clearOnExit: false,
     tabLayout: "horizontal",
     verticalSidebarCollapsed: false,
+    autoCheckUpdates: true,
+    updateChannel: "beta",
     vaultAutoLockMinutes: 15,
     activeTheme: "warm-autumn",
   };
@@ -404,6 +413,7 @@
     themes: [],
     themeCanEdit: true,
     extensions: [],
+    update: { status: "idle", current_version: "", channel: "beta", auto_check: true, install_kind: "portable", can_self_update: true, available_version: null, release_notes: null, release_url: null, downloaded_bytes: 0, total_bytes: null, error: null, dismissed: false, last_checked: null },
     extensionsCanInstall: true,
   };
 
@@ -516,6 +526,10 @@
     if (c.vaultAutoLockMinutes != null) o.vaultAutoLockMinutes = Number(c.vaultAutoLockMinutes);
     if (c.active_theme != null) o.activeTheme = String(c.active_theme);
     if (c.activeTheme != null) o.activeTheme = String(c.activeTheme);
+    if (c.auto_check_updates != null) o.autoCheckUpdates = !!c.auto_check_updates;
+    if (c.autoCheckUpdates != null) o.autoCheckUpdates = !!c.autoCheckUpdates;
+    if (c.update_channel != null) o.updateChannel = String(c.update_channel).toLowerCase();
+    if (c.updateChannel != null) o.updateChannel = String(c.updateChannel).toLowerCase();
     return o;
   }
   function titleForUrl(url) {
@@ -806,6 +820,12 @@
         break;
       case "PageContextMenu":
         showPageContextMenu(ev);
+        return;
+      case "UpdateState":
+        if (ev.update && typeof ev.update === "object") {
+          state.update = Object.assign({}, state.update, ev.update);
+          renderUpdateUi();
+        }
         return;
       case "OverlayClosed":
         closeChromeOverlays(false);
@@ -1409,7 +1429,7 @@
   const POPUP_SHADOW_PAD = 48;
   function nativePopupEnabled() { return hasNativeIpc(); }
   function popoverOpen() {
-    return ["#shield-pop", "#menu-pop", "#ctx-menu", "#ctx-submenu", "#password-pop", "#extensions-pop"].some((s) => {
+    return ["#shield-pop", "#menu-pop", "#ctx-menu", "#ctx-submenu", "#password-pop", "#extensions-pop", "#update-pop"].some((s) => {
       const el = $(s);
       return !!(el && !el.hidden);
     });
@@ -1425,7 +1445,7 @@
     return { x, y, width: Math.max(a.x + a.width, b.x + b.width) - x, height: Math.max(a.y + a.height, b.y + b.height) - y };
   }
   function floatingPopupSnapshot() {
-    const nodes = ["#shield-pop", "#menu-pop", "#password-pop", "#extensions-pop", "#ctx-menu", "#ctx-submenu"]
+    const nodes = ["#shield-pop", "#menu-pop", "#password-pop", "#extensions-pop", "#update-pop", "#ctx-menu", "#ctx-submenu"]
       .map((s) => $(s))
       .filter((el) => el && !el.hidden);
     if (!nodes.length) return null;
@@ -2158,6 +2178,180 @@
     return '<div class="segmented" data-setting-seg="' + esc(key) + '">' + options.map(([v, l]) => '<button data-value="' + esc(v) + '" class="' + (String(current) === String(v) ? "active" : "") + '">' + esc(l) + "</button>").join("") + "</div>";
   }
 
+  function formatUpdateBytes(n) {
+    const v = Number(n) || 0;
+    if (v >= 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + " MB";
+    if (v >= 1024) return Math.round(v / 1024) + " KB";
+    return v + " B";
+  }
+  function updateInstallKindLabel(kind) {
+    if (kind === "msi") return "Windows installer (MSI)";
+    if (kind === "appimage") return "AppImage";
+    if (kind === "system_package") return "System package";
+    return "Portable";
+  }
+  function updateProgressPercent(u) {
+    if (!u || !u.total_bytes || u.total_bytes <= 0) return null;
+    return Math.max(0, Math.min(100, Math.round((u.downloaded_bytes / u.total_bytes) * 100)));
+  }
+  function renderUpdatePopover() {
+    const body = $("#update-pop-body");
+    const title = $("#update-pop-title");
+    const sub = $("#update-pop-sub");
+    if (!body || !title || !sub) return;
+    const u = state.update || {};
+    const ver = u.available_version ? "v" + u.available_version : "";
+    const cur = u.current_version || ("v" + (state.brand.version || "0.1.5"));
+    sub.textContent = cur + (ver ? " -> " + ver : "");
+    let html = "";
+    if (u.status === "ready") {
+      title.textContent = "Update ready";
+      html += '<p class="update-meta">Oxide ' + esc(ver) + ' is downloaded and verified. Restart to apply the update and restore your tabs.</p>';
+      html += '<div class="update-actions">' +
+        '<button type="button" class="btn primary" data-update-action="install">Restart to update</button>' +
+        '<button type="button" class="btn" data-update-action="notes">Release notes</button>' +
+        '<button type="button" class="btn quiet" data-update-action="dismiss">Later</button>' +
+        "</div>";
+    } else if (u.status === "downloading" || u.status === "verifying") {
+      const pct = updateProgressPercent(u);
+      title.textContent = u.status === "verifying" ? "Verifying update" : "Downloading update";
+      const info = u.status === "verifying"
+        ? "Checking Ed25519 signature and SHA-256 checksum..."
+        : (formatUpdateBytes(u.downloaded_bytes) + (u.total_bytes ? " / " + formatUpdateBytes(u.total_bytes) + (pct != null ? " (" + pct + "%)" : "") : ""));
+      html += '<p class="update-meta">' + esc(info) + "</p>";
+      html += '<div class="update-progress"><div class="update-progress-bar" style="width:' + (u.status === "verifying" ? 100 : (pct != null ? pct : 35)) + '%"></div></div>';
+      html += '<div class="update-actions"><button type="button" class="btn" data-update-action="notes">Release notes</button></div>';
+    } else if (u.status === "available") {
+      title.textContent = "Update available: " + ver;
+      if (u.release_notes) {
+        const snippet = String(u.release_notes).slice(0, 500);
+        html += '<pre class="update-notes">' + esc(snippet) + "</pre>";
+      }
+      if (u.can_self_update) {
+        html += '<div class="update-actions">' +
+          '<button type="button" class="btn primary" data-update-action="download">Download</button>' +
+          '<button type="button" class="btn" data-update-action="notes">Release notes</button>' +
+          '<button type="button" class="btn quiet" data-update-action="dismiss">Dismiss</button>' +
+          "</div>";
+      } else {
+        html += '<p class="update-meta">Oxide was installed via a system package. Download the new package from the Releases page to update.</p>';
+        html += '<div class="update-actions">' +
+          '<button type="button" class="btn primary" data-update-action="notes">Open releases</button>' +
+          '<button type="button" class="btn quiet" data-update-action="dismiss">Dismiss</button>' +
+          "</div>";
+      }
+    } else if (u.status === "error") {
+      title.textContent = "Update error";
+      html += '<p class="update-error">' + esc(u.error || "Could not complete update.") + "</p>";
+      html += '<div class="update-actions">' +
+        '<button type="button" class="btn primary" data-update-action="check">Try again</button>' +
+        '<button type="button" class="btn" data-update-action="notes">Release notes</button>' +
+        "</div>";
+    } else {
+      title.textContent = "Oxide updates";
+      html += '<p class="update-meta">Oxide is up to date.</p>';
+    }
+    body.innerHTML = html;
+  }
+  function renderUpdatePill() {
+    const btn = $("#update-pill");
+    const label = $("#update-pill-label");
+    if (!btn || !label) return;
+    const u = state.update || {};
+    const show = !u.dismissed && (u.status === "available" || u.status === "downloading" || u.status === "verifying" || u.status === "ready");
+    btn.hidden = !show;
+    btn.classList.toggle("ready", u.status === "ready");
+    if (!show) {
+      const pop = $("#update-pop");
+      if (pop && !pop.hidden) closePopovers();
+      return;
+    }
+    const ver = u.available_version ? "v" + u.available_version : "";
+    if (u.status === "ready") {
+      label.textContent = "Restart to update" + (ver ? " (" + ver + ")" : "");
+    } else if (u.status === "downloading") {
+      const pct = updateProgressPercent(u);
+      label.textContent = "Downloading" + (pct != null ? " " + pct + "%" : "...");
+    } else if (u.status === "verifying") {
+      label.textContent = "Verifying update...";
+    } else {
+      label.textContent = "Update available: " + ver;
+    }
+    renderUpdatePopover();
+    const pop = $("#update-pop");
+    if (pop && !pop.hidden) presentFloatingPopup();
+  }
+  function renderUpdateSettingsCard() {
+    const s = state.settings;
+    const u = state.update || {};
+    const curVer = u.current_version || ("v" + (state.brand.version || "0.1.5") + ((s.updateChannel || "beta") === "beta" ? "-beta" : ""));
+    const kindLabel = updateInstallKindLabel(u.install_kind);
+    let badgeClass = "";
+    let statusText = "Not checked yet";
+    if (u.status === "checking") statusText = "Checking for updates...";
+    else if (u.status === "up_to_date") statusText = "Up to date";
+    else if (u.status === "available") { badgeClass = "available"; statusText = "Update available: v" + (u.available_version || ""); }
+    else if (u.status === "downloading") {
+      badgeClass = "available";
+      const pct = updateProgressPercent(u);
+      statusText = "Downloading (" + formatUpdateBytes(u.downloaded_bytes) + (u.total_bytes ? " / " + formatUpdateBytes(u.total_bytes) : "") + (pct != null ? ", " + pct + "%" : "") + ")";
+    } else if (u.status === "verifying") { badgeClass = "available"; statusText = "Verifying Ed25519 signature and SHA-256..."; }
+    else if (u.status === "ready") { badgeClass = "ready"; statusText = "Ready to restart (v" + (u.available_version || "") + ")"; }
+    else if (u.status === "error") { badgeClass = "error"; statusText = "Check failed"; }
+
+    let actions = '<button type="button" class="btn" data-update-action="check"' + (u.status === "checking" || u.status === "downloading" || u.status === "verifying" ? " disabled" : "") + ">Check for updates</button>";
+    if (u.status === "available") {
+      if (u.can_self_update) {
+        actions += ' <button type="button" class="btn primary" data-update-action="download">Download update</button>';
+      } else {
+        actions += ' <button type="button" class="btn primary" data-update-action="notes">Open releases</button>';
+      }
+      actions += ' <button type="button" class="btn" data-update-action="notes">Release notes</button>';
+    } else if (u.status === "ready") {
+      actions += ' <button type="button" class="btn primary" data-update-action="install">Restart to update</button>';
+      actions += ' <button type="button" class="btn" data-update-action="notes">Release notes</button>';
+    }
+
+    let extra = "";
+    if (u.status === "downloading" || u.status === "verifying") {
+      const pct = updateProgressPercent(u);
+      extra += '<div class="update-progress" style="margin-top:10px"><div class="update-progress-bar" style="width:' + (u.status === "verifying" ? 100 : (pct != null ? pct : 35)) + '%"></div></div>';
+    }
+    if (u.status === "error" && u.error) {
+      extra += '<p class="update-error" style="margin-top:8px">' + esc(u.error) + "</p>";
+    }
+    if (u.status === "available" && !u.can_self_update) {
+      extra += '<p class="update-disclosure">Oxide is installed as a system package. Use your package manager or download the updated package from the Releases page.</p>';
+    }
+    const lastChecked = u.last_checked ? " · Last checked " + esc(u.last_checked) : "";
+
+    return '<div class="card"><h3>Updates</h3>' +
+      '<p class="card-desc">Current version: <strong>' + esc(curVer) + "</strong> · " + esc(kindLabel) + lastChecked + "</p>" +
+      '<div class="setting-row"><div class="setting-label"><span class="update-status-pill ' + badgeClass + '">' + esc(statusText) + '</span></div><div class="update-actions">' + actions + "</div></div>" +
+      extra +
+      row("Automatically check for updates", "Check on startup and every 6 hours.", switchHtml("autoCheckUpdates", s.autoCheckUpdates !== false)) +
+      row("Update channel", "Beta includes prerelease builds while Oxide is in beta.",
+        '<select class="select-field" data-setting-select="updateChannel">' +
+        '<option value="beta"' + ((s.updateChannel || "beta") === "beta" ? " selected" : "") + ">Beta (includes prereleases)</option>" +
+        '<option value="stable"' + (s.updateChannel === "stable" ? " selected" : "") + ">Stable</option>" +
+        "</select>") +
+      '<p class="update-disclosure">Privacy note: the only network request made by the updater is to GitHub&#39;s public releases endpoint (the-homemade/oxide-releases) with a plain Oxide/&lt;version&gt; User-Agent and no identifiers or telemetry. Every update is verified against an embedded Ed25519 public key and SHA-256 checksum before installing.</p>' +
+      "</div>";
+  }
+  function renderUpdateUi() {
+    renderUpdatePill();
+    if (ui.settingsSection === "general" && $("#view-settings") && !$("#view-settings").hidden) {
+      renderSettings();
+    }
+  }
+  function handleUpdateAction(action) {
+    if (action === "check") sendIpc("update.check", {});
+    else if (action === "download") sendIpc("update.download", {});
+    else if (action === "install") { closePopovers(); sendIpc("update.install", {}); }
+    else if (action === "notes") { closePopovers(); sendIpc("update.notes", {}); }
+    else if (action === "dismiss") { closePopovers(); sendIpc("update.dismiss", {}); }
+  }
+
   function renderSettings() {
     $$(".settings-nav-item").forEach((b) => b.classList.toggle("active", b.dataset.section === ui.settingsSection));
     const s = state.settings;
@@ -2179,6 +2373,7 @@
       html += '<div class="card"><h3>Downloads</h3>' +
         row("Download location", "Files are saved to your system Downloads folder.", '<input class="text-field" value="' + esc(s.downloadsDir) + '" readonly spellcheck="false">') +
         "</div>";
+      html += renderUpdateSettingsCard();
     } else if (ui.settingsSection === "appearance") {
       html += "<h2>Appearance</h2>";
       html += renderThemeGallery();
@@ -2576,7 +2771,8 @@
   function closePopovers() {
     hideCtxSubmenu();
     clearPasswordPopoverSecrets();
-    ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop", "#extensions-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
+    ["#shield-pop", "#menu-pop", "#ctx-menu", "#password-pop", "#extensions-pop", "#update-pop"].forEach((s) => { const el = $(s); if (el) el.hidden = true; });
+    const updBtn = $("#update-pill"); if (updBtn) updBtn.classList.remove("open");
     $("#shield-btn").classList.remove("open");
     $("#menu-btn").classList.remove("open");
     const extBtn = $("#extensions-btn"); if (extBtn) extBtn.classList.remove("open");
@@ -3211,6 +3407,12 @@
     bindToolbarToggle($("#shield-btn"), $("#shield-pop"), "shield");
     bindToolbarToggle($("#menu-btn"), $("#menu-pop"), "menu");
     bindToolbarToggle($("#extensions-btn"), $("#extensions-pop"), "extensions");
+    bindToolbarToggle($("#update-pill"), $("#update-pop"), "update");
+    const updatePop = $("#update-pop");
+    if (updatePop) updatePop.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-update-action]");
+      if (b) { e.preventDefault(); handleUpdateAction(b.dataset.updateAction); }
+    });
 
     $("#shield-master").addEventListener("click", () => {
       const on = !(state.adblock.enabled && state.settings.adblockEnabled);
@@ -3363,6 +3565,8 @@
       }
       if (handleThemeSettingsClick(e)) return;
       if (handleExtensionSettingsClick(e)) return;
+      const updAct = e.target.closest("[data-update-action]");
+      if (updAct) { e.preventDefault(); handleUpdateAction(updAct.dataset.updateAction); return; }
       const act = e.target.closest("[data-action]");
       if (act && act.dataset.action === "clear-history") clearHistoryConfirm();
       if (act && act.dataset.action === "clear-cookies") {

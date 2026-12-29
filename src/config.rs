@@ -345,6 +345,10 @@ pub struct Config {
     pub vault_auto_lock_minutes: u32,
     /// Active theme id (`warm-autumn` by default). Missing custom themes fall back at runtime.
     pub active_theme: String,
+    /// Automatically check GitHub's public releases endpoint for Oxide updates.
+    pub auto_check_updates: bool,
+    /// Update channel: `beta` (includes prereleases, default) or `stable`.
+    pub update_channel: crate::updater::UpdateChannel,
 }
 
 impl Default for Config {
@@ -362,6 +366,8 @@ impl Default for Config {
             vertical_sidebar_collapsed: false,
             vault_auto_lock_minutes: crate::vault::DEFAULT_AUTO_LOCK_MINUTES,
             active_theme: crate::themes::DEFAULT_THEME_ID.to_string(),
+            auto_check_updates: true,
+            update_channel: crate::updater::UpdateChannel::Beta,
         }
     }
 }

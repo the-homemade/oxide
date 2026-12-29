@@ -115,6 +115,9 @@
         <span class="badge" id="shield-badge" hidden>0</span>
       </button>
       <span id="ext-pinned" class="ext-pinned" aria-label="Pinned extensions"></span>
+      <button type="button" class="update-pill" id="update-pill" title="Oxide update" aria-haspopup="dialog" hidden>
+        <svg class="icon"><use href="#i-download"/></svg><span id="update-pill-label">Update available</span>
+      </button>
       <button type="button" class="store-install-pill" id="store-install-btn" title="Download this extension and install it in Oxide" hidden>
         <svg class="icon"><use href="#i-puzzle"/></svg><span id="store-install-label">Install in Oxide</span>
       </button>
@@ -315,6 +318,14 @@
     <div class="stat"><div class="stat-num" id="shield-today-count">0</div><div class="stat-label">Blocked today</div></div>
   </div>
   <p class="pop-note" id="shield-note" hidden></p>
+</div>
+
+<div class="popover update-pop" id="update-pop" role="dialog" aria-label="Oxide update" hidden>
+  <div class="pop-head">
+    <svg class="icon accent"><use href="#i-download"/></svg>
+    <div><div class="pop-title" id="update-pop-title">Update available</div><div class="pop-sub" id="update-pop-sub">Oxide</div></div>
+  </div>
+  <div class="update-pop-body" id="update-pop-body"></div>
 </div>
 
 <div class="popover" id="extensions-pop" role="dialog" aria-label="Extensions" hidden>

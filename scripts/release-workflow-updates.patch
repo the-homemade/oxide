@@ -1,0 +1,163 @@
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index 7b8ac4c..09c5f60 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -188,20 +188,149 @@ jobs:
+           name: oxide-browser-linux-x86_64
+           path: dist
+ 
+-      - name: Write combined checksums
++      - name: Write combined checksums and update-manifest.json
+         run: |
++          set -euo pipefail
+           cd dist
+-          sha256sum oxide-browser-*-windows-x86_64.zip oxide-browser-*-linux-x86_64.tar.gz > SHA256SUMS.txt
++          shopt -s nullglob
++          ARTIFACTS=(
++            oxide-browser-*-windows-x86_64.msi
++            oxide-browser-*-windows-x86_64.zip
++            oxide-browser-*-linux-x86_64.tar.gz
++            oxide-browser-*-linux-x86_64.AppImage
++            oxide-browser-*-linux-x86_64.deb
++            oxide-browser-*-linux-x86_64.rpm
++          )
++          if [ "${#ARTIFACTS[@]}" -eq 0 ]; then
++            echo "No release artifacts found in dist/" >&2
++            exit 1
++          fi
++          sha256sum "${ARTIFACTS[@]}" > SHA256SUMS.txt
+           cat SHA256SUMS.txt
+ 
++          VERSION="${GITHUB_REF_NAME#v}"
++          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
++          python3 - "${VERSION}" "${PUB_DATE}" "${ARTIFACTS[@]}" <<'PY'
++          import hashlib, json, sys
++          version, pub_date, files = sys.argv[1], sys.argv[2], sys.argv[3:]
++          def key_for(name):
++              if name.endswith("-windows-x86_64.msi"): return "windows-x86_64-msi"
++              if name.endswith("-windows-x86_64.zip"): return "windows-x86_64-zip"
++              if name.endswith("-linux-x86_64.tar.gz"): return "linux-x86_64-tarball"
++              if name.endswith("-linux-x86_64.AppImage"): return "linux-x86_64-appimage"
++              if name.endswith("-linux-x86_64.deb"): return "linux-x86_64-deb"
++              if name.endswith("-linux-x86_64.rpm"): return "linux-x86_64-rpm"
++              return None
++          assets = {}
++          for path in files:
++              k = key_for(path)
++              if not k:
++                  continue
++              h = hashlib.sha256()
++              with open(path, "rb") as fh:
++                  for chunk in iter(lambda: fh.read(65536), b""):
++                      h.update(chunk)
++              assets[k] = {"name": path, "sha256": h.hexdigest()}
++          manifest = {
++              "version": version,
++              "pub_date": pub_date,
++              "assets": assets,
++          }
++          with open("update-manifest.json", "w", encoding="utf-8") as fh:
++              json.dump(manifest, fh, indent=2, sort_keys=True)
++              fh.write("\n")
++          PY
++          cat update-manifest.json
++
++      - name: Sign release artifacts and update-manifest.json
++        env:
++          OXIDE_UPDATE_SIGNING_KEY: ${{ secrets.OXIDE_UPDATE_SIGNING_KEY }}
++        run: |
++          set -euo pipefail
++          if [ -z "${OXIDE_UPDATE_SIGNING_KEY:-}" ]; then
++            echo "::warning::OXIDE_UPDATE_SIGNING_KEY secret is not set; skipping Ed25519 artifact signing."
++            exit 0
++          fi
++          KEY_FILE="$(mktemp)"
++          trap 'rm -f "${KEY_FILE}"' EXIT
++          chmod 600 "${KEY_FILE}"
++          printf '%s\n' "${OXIDE_UPDATE_SIGNING_KEY}" > "${KEY_FILE}"
++
++          cd dist
++          shopt -s nullglob
++          TO_SIGN=(
++            update-manifest.json
++            oxide-browser-*-windows-x86_64.msi
++            oxide-browser-*-windows-x86_64.zip
++            oxide-browser-*-linux-x86_64.tar.gz
++            oxide-browser-*-linux-x86_64.AppImage
++            oxide-browser-*-linux-x86_64.deb
++            oxide-browser-*-linux-x86_64.rpm
++          )
++          for f in "${TO_SIGN[@]}"; do
++            openssl pkeyutl -sign -inkey "${KEY_FILE}" -rawin -in "${f}" | base64 -w0 > "${f}.sig"
++            printf '\n' >> "${f}.sig"
++            echo "Signed ${f} -> ${f}.sig"
++          done
++
+       - name: Create GitHub Release
+         env:
+           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+         run: |
+-          gh release create "${GITHUB_REF_NAME}" \
+-            dist/oxide-browser-*-windows-x86_64.zip \
+-            dist/oxide-browser-*-linux-x86_64.tar.gz \
+-            dist/SHA256SUMS.txt \
+-            --repo "${GITHUB_REPOSITORY}" \
+-            --title "${GITHUB_REF_NAME}" \
+-            --generate-notes
++          set -euo pipefail
++          shopt -s nullglob
++          UPLOAD_FILES=(
++            dist/oxide-browser-*-windows-x86_64.msi
++            dist/oxide-browser-*-windows-x86_64.msi.sig
++            dist/oxide-browser-*-windows-x86_64.zip
++            dist/oxide-browser-*-windows-x86_64.zip.sig
++            dist/oxide-browser-*-linux-x86_64.tar.gz
++            dist/oxide-browser-*-linux-x86_64.tar.gz.sig
++            dist/oxide-browser-*-linux-x86_64.AppImage
++            dist/oxide-browser-*-linux-x86_64.AppImage.sig
++            dist/oxide-browser-*-linux-x86_64.deb
++            dist/oxide-browser-*-linux-x86_64.deb.sig
++            dist/oxide-browser-*-linux-x86_64.rpm
++            dist/oxide-browser-*-linux-x86_64.rpm.sig
++            dist/update-manifest.json
++            dist/update-manifest.json.sig
++            dist/SHA256SUMS.txt
++          )
++          gh release create "${GITHUB_REF_NAME}"             "${UPLOAD_FILES[@]}"             --repo "${GITHUB_REPOSITORY}"             --title "${GITHUB_REF_NAME}"             --generate-notes
++
++      - name: Mirror release to public oxide-releases repo
++        env:
++          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
++        run: |
++          set -euo pipefail
++          if [ -z "${GH_TOKEN:-}" ]; then
++            echo "::warning::RELEASES_REPO_TOKEN secret is not set; skipping mirror to the-homemade/oxide-releases. Run scripts/mirror-release.sh ${GITHUB_REF_NAME} manually to publish."
++            exit 0
++          fi
++          shopt -s nullglob
++          UPLOAD_FILES=(
++            dist/oxide-browser-*-windows-x86_64.msi
++            dist/oxide-browser-*-windows-x86_64.msi.sig
++            dist/oxide-browser-*-windows-x86_64.zip
++            dist/oxide-browser-*-windows-x86_64.zip.sig
++            dist/oxide-browser-*-linux-x86_64.tar.gz
++            dist/oxide-browser-*-linux-x86_64.tar.gz.sig
++            dist/oxide-browser-*-linux-x86_64.AppImage
++            dist/oxide-browser-*-linux-x86_64.AppImage.sig
++            dist/oxide-browser-*-linux-x86_64.deb
++            dist/oxide-browser-*-linux-x86_64.deb.sig
++            dist/oxide-browser-*-linux-x86_64.rpm
++            dist/oxide-browser-*-linux-x86_64.rpm.sig
++            dist/update-manifest.json
++            dist/update-manifest.json.sig
++            dist/SHA256SUMS.txt
++          )
++          PRERELEASE_FLAG=()
++          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
++            PRERELEASE_FLAG=(--prerelease)
++          fi
++          if gh release view "${GITHUB_REF_NAME}" --repo "the-homemade/oxide-releases" >/dev/null 2>&1; then
++            gh release upload "${GITHUB_REF_NAME}" "${UPLOAD_FILES[@]}"               --repo "the-homemade/oxide-releases"               --clobber
++          else
++            gh release create "${GITHUB_REF_NAME}"               "${UPLOAD_FILES[@]}"               --repo "the-homemade/oxide-releases"               --title "${GITHUB_REF_NAME}"               --notes "Signed release artifacts for Oxide ${GITHUB_REF_NAME}."               "${PRERELEASE_FLAG[@]}"
++          fi

@@ -18,6 +18,7 @@ mod reader;
 mod storage;
 mod themes;
 mod tabs;
+mod updater;
 mod url;
 mod vault;
 mod webview;

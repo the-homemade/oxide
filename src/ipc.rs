@@ -421,6 +421,16 @@ pub enum IpcCommand {
         token: u64,
         action: String,
     },
+    /// Trigger a manual check for Oxide updates.
+    UpdateCheck,
+    /// Download and verify the currently available Oxide update.
+    UpdateDownload,
+    /// Save session, apply the verified staged update, and restart Oxide.
+    UpdateInstall,
+    /// Hide the update pill for the rest of this session.
+    UpdateDismiss,
+    /// Open the validated release notes page for the available update.
+    UpdateOpenReleaseNotes,
 }
 
 fn default_gen_length() -> u8 {
@@ -1053,6 +1063,10 @@ pub enum ChromeEvent {
         x: f64,
         y: f64,
         items: Vec<crate::context_menu::MenuEntry>,
+    },
+    /// Built-in updater status, progress, and available version metadata.
+    UpdateState {
+        update: crate::updater::UpdateSnapshot,
     },
 }
 

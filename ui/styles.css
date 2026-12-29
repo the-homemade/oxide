@@ -1096,3 +1096,50 @@ html.sidebar-collapsed .vtab-new { margin: 8px 6px; }
 .ctx.page-ctx .menu-item:hover .icon,
 .ctx.page-ctx .menu-item:focus-visible .icon { color: var(--accent); }
 .ctx.page-ctx .menu-sep { background: var(--border-soft); margin: 5px 8px; }
+
+/* Built-in updater pill, popover, and settings card */
+.update-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 28px; padding: 0 11px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent-2);
+  border: 1px solid color-mix(in srgb, var(--accent-2) 55%, transparent);
+  font-size: 12px; font-weight: 600; white-space: nowrap;
+  transition: background .12s, filter .12s;
+}
+.update-pill:hover {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.update-pill.ready {
+  background: var(--olive); color: #150E0A; border-color: transparent;
+}
+.update-pill.ready:hover { filter: brightness(1.08); }
+.update-pill .icon { width: 13px; height: 13px; }
+.update-pill[hidden] { display: none; }
+
+.update-pop { width: 320px; }
+.update-pop-body { display: flex; flex-direction: column; gap: 10px; }
+.update-notes {
+  margin: 0; padding: 8px 10px; border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border-soft);
+  color: var(--muted); font-size: 12px; line-height: 1.45;
+  max-height: 120px; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
+}
+.update-progress {
+  width: 100%; height: 6px; border-radius: 999px; overflow: hidden;
+  background: var(--surface-2); border: 1px solid var(--border-soft);
+}
+.update-progress-bar {
+  height: 100%; background: var(--accent); transition: width .15s ease;
+}
+.update-meta { color: var(--muted); font-size: 12px; margin: 0; }
+.update-error { color: var(--danger); font-size: 12px; margin: 0; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.update-status-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+  background: var(--surface-2); color: var(--muted); border: 1px solid var(--border-soft);
+}
+.update-status-pill.available { color: var(--accent-2); border-color: var(--accent-2); }
+.update-status-pill.ready { color: var(--olive); border-color: var(--olive); }
+.update-status-pill.error { color: var(--danger); border-color: var(--danger); }
+.update-disclosure { margin: 8px 0 0; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
