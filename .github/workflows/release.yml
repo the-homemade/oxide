@@ -70,7 +70,7 @@ jobs:
             Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
             Sort-Object FullName |
             ForEach-Object {
-              $rel = $_.FullName.Substring((Resolve-Path $stage).Path.Length + 1).Replace("\\", "/")
+              $rel = $_.FullName.Substring((Resolve-Path $stage).Path.Length + 1).Replace("\", "/")
               $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
               "$hash  $rel"
             } | Set-Content -Path $sums -Encoding ascii
@@ -150,7 +150,7 @@ jobs:
 
   build-linux:
     name: Linux release (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     strategy:
       matrix:
         include:
@@ -277,7 +277,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     permissions:
