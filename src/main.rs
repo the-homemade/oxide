@@ -25,6 +25,10 @@ mod webview;
 
 fn main() {
     init_tracing();
+    // Elevated MSI update helper mode (Windows): verify + install, then exit.
+    if let Some(code) = updater::install::maybe_run_msi_apply_helper() {
+        std::process::exit(code);
+    }
     let started = std::time::Instant::now();
     let private = std::env::args().skip(1).any(|a| a == "--private");
     tracing::info!(brand = brand::BRAND_NAME, version = env!("CARGO_PKG_VERSION"), "starting");

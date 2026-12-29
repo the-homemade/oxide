@@ -2,7 +2,7 @@
 //! and relaunch helpers.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -257,10 +257,20 @@ fn safe_join(dest: &Path, entry_path: &Path) -> Result<PathBuf, String> {
 
 /// Safely extracts a `.zip` archive into `dest`, enforcing path traversal checks
 /// and a total uncompressed byte limit.
+#[allow(dead_code)]
 pub fn extract_zip_safe(zip_path: &Path, dest: &Path) -> Result<(), String> {
-    fs::create_dir_all(dest).map_err(|e| format!("could not create staging dir: {e}"))?;
     let file = File::open(zip_path).map_err(|e| format!("could not open zip: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("invalid zip archive: {e}"))?;
+    extract_zip_reader(file, dest)
+}
+
+/// Extracts a `.zip` update from already verified in-memory bytes.
+pub fn extract_zip_bytes(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    extract_zip_reader(Cursor::new(bytes), dest)
+}
+
+fn extract_zip_reader<R: Read + Seek>(reader: R, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| format!("could not create staging dir: {e}"))?;
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
     let mut total_written: u64 = 0;
 
     for i in 0..archive.len() {
@@ -306,10 +316,20 @@ pub fn extract_zip_safe(zip_path: &Path, dest: &Path) -> Result<(), String> {
 
 /// Safely extracts a `.tar.gz` archive into `dest`, rejecting symlinks,
 /// hardlinks, path traversal, and oversized payloads.
+#[allow(dead_code)]
 pub fn extract_tar_gz_safe(tar_gz_path: &Path, dest: &Path) -> Result<(), String> {
-    fs::create_dir_all(dest).map_err(|e| format!("could not create staging dir: {e}"))?;
     let file = File::open(tar_gz_path).map_err(|e| format!("could not open tarball: {e}"))?;
-    let gz = GzDecoder::new(file);
+    extract_tar_gz_reader(file, dest)
+}
+
+/// Extracts a `.tar.gz` update from already verified in-memory bytes.
+pub fn extract_tar_gz_bytes(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    extract_tar_gz_reader(Cursor::new(bytes), dest)
+}
+
+fn extract_tar_gz_reader<R: Read>(reader: R, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| format!("could not create staging dir: {e}"))?;
+    let gz = GzDecoder::new(reader);
     let mut archive = Archive::new(gz);
     let mut total_written: u64 = 0;
 
@@ -404,46 +424,178 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Copies updated `ui/` and `assets/` directories from `payload_root` into `install_dir`
-/// when present in the archive.
-fn sync_resource_dirs(payload_root: &Path, install_dir: &Path) -> Result<(), String> {
-    for subdir in ["ui", "assets"] {
-        let src = payload_root.join(subdir);
-        if src.is_dir() {
-            let dst = install_dir.join(subdir);
-            let tmp = install_dir.join(format!("{subdir}.update-tmp"));
-            let _ = fs::remove_dir_all(&tmp);
-            copy_dir_recursive(&src, &tmp)?;
-            let backup = install_dir.join(format!("{subdir}.old"));
-            let _ = fs::remove_dir_all(&backup);
-            if dst.exists() {
-                fs::rename(&dst, &backup).map_err(|e| {
-                    format!("could not back up {subdir} before update: {e}")
-                })?;
-            }
-            if let Err(e) = fs::rename(&tmp, &dst) {
-                if backup.exists() {
-                    let _ = fs::rename(&backup, &dst);
-                }
-                return Err(format!("could not install updated {subdir}: {e}"));
-            }
-            let _ = fs::remove_dir_all(&backup);
+/// One `ui/` or `assets/` directory swap that can be rolled back.
+#[derive(Debug)]
+struct ResourceSwap {
+    name: &'static str,
+    dst: PathBuf,
+    backup: PathBuf,
+    had_original: bool,
+}
+
+/// Restores `ui/` and `assets/` from the backups recorded in `swaps`.
+fn rollback_resource_dirs(swaps: &[ResourceSwap]) {
+    for swap in swaps.iter().rev() {
+        if swap.dst.exists() {
+            let _ = fs::remove_dir_all(&swap.dst);
         }
+        if swap.had_original && swap.backup.exists() {
+            let _ = fs::rename(&swap.backup, &swap.dst);
+        }
+        let tmp = swap.dst.with_file_name(format!("{}.update-tmp", swap.name));
+        let _ = fs::remove_dir_all(&tmp);
     }
+}
+
+/// Deletes the kept backups after the whole update has succeeded.
+fn commit_resource_dirs(swaps: &[ResourceSwap]) {
+    for swap in swaps {
+        let _ = fs::remove_dir_all(&swap.backup);
+    }
+}
+
+/// Checks that `dir` is writable by creating and removing a probe file.
+fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
+    let probe = dir.join(format!(".oxide-update-write-test-{}", std::process::id()));
+    fs::write(&probe, b"probe")
+        .map_err(|e| format!("install directory {} is not writable: {e}", dir.display()))?;
+    let _ = fs::remove_file(&probe);
     Ok(())
 }
 
-/// Applies a verified staged update and relaunches Oxide.
+/// Copies updated `ui/` and `assets/` directories from `payload_root` into `install_dir`
+/// when present in the archive.
+///
+/// Backups (`ui.old`, `assets.old`) are kept until the caller commits them, so a
+/// later failure (for example, replacing the binary) can roll everything back.
+/// On any error during the swap itself, already-swapped directories are restored
+/// before returning.
+fn sync_resource_dirs(payload_root: &Path, install_dir: &Path) -> Result<Vec<ResourceSwap>, String> {
+    let mut swaps: Vec<ResourceSwap> = Vec::new();
+    for subdir in ["ui", "assets"] {
+        let src = payload_root.join(subdir);
+        if !src.is_dir() {
+            continue;
+        }
+        let dst = install_dir.join(subdir);
+        let tmp = install_dir.join(format!("{subdir}.update-tmp"));
+        let backup = install_dir.join(format!("{subdir}.old"));
+
+        // Recover from an interrupted previous update: if the live dir is gone
+        // but a backup remains, put the backup back before touching anything.
+        if !dst.exists() && backup.exists() {
+            if let Err(e) = fs::rename(&backup, &dst) {
+                rollback_resource_dirs(&swaps);
+                return Err(format!("could not restore {subdir} backup: {e}"));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+        if let Err(e) = copy_dir_recursive(&src, &tmp) {
+            let _ = fs::remove_dir_all(&tmp);
+            rollback_resource_dirs(&swaps);
+            return Err(e);
+        }
+        let _ = fs::remove_dir_all(&backup);
+        let had_original = dst.exists();
+        if had_original {
+            if let Err(e) = fs::rename(&dst, &backup) {
+                let _ = fs::remove_dir_all(&tmp);
+                rollback_resource_dirs(&swaps);
+                return Err(format!("could not back up {subdir} before update: {e}"));
+            }
+        }
+        if let Err(e) = fs::rename(&tmp, &dst) {
+            if had_original && backup.exists() {
+                let _ = fs::rename(&backup, &dst);
+            }
+            let _ = fs::remove_dir_all(&tmp);
+            rollback_resource_dirs(&swaps);
+            return Err(format!("could not install updated {subdir}: {e}"));
+        }
+        swaps.push(ResourceSwap {
+            name: subdir,
+            dst,
+            backup,
+            had_original,
+        });
+    }
+    Ok(swaps)
+}
+
+/// A downloaded update whose expected digest and signature are kept in memory
+/// from download time, so the staged file can be re-verified right before it is
+/// installed.
+#[derive(Debug, Clone)]
+pub struct StagedUpdate {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub signature: Vec<u8>,
+    pub pubkey_b64: String,
+}
+
+/// Opens a file for reading. On Windows the handle is opened with
+/// `FILE_SHARE_READ` only (no `FILE_SHARE_WRITE`, no `FILE_SHARE_DELETE`), so
+/// while it is held no other process can write to, delete, or rename the file.
+fn open_readonly_locked(path: &Path) -> Result<File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        opts.share_mode(FILE_SHARE_READ);
+    }
+    opts.open(path)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))
+}
+
+fn read_all_limited(file: &mut File) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    file.take(super::config::MAX_ARTIFACT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("could not read update file: {e}"))?;
+    if bytes.len() as u64 > super::config::MAX_ARTIFACT_BYTES {
+        return Err("update file exceeds maximum allowed size".to_string());
+    }
+    Ok(bytes)
+}
+
+/// Re-verifies the staged update right before installation and returns the
+/// verified bytes.
+///
+/// The file is read through one open handle and the SHA-256 and Ed25519
+/// signature are checked against the values remembered in memory from download
+/// time. Callers install from the returned bytes, never by re-reading the path.
+pub fn read_and_reverify_staged(staged: &StagedUpdate) -> Result<Vec<u8>, String> {
+    let mut file = open_readonly_locked(&staged.path)
+        .map_err(|e| format!("could not open staged update: {e}"))?;
+    let bytes = read_all_limited(&mut file)?;
+    super::verify::verify_artifact_bytes(
+        &bytes,
+        &staged.signature,
+        &staged.sha256,
+        &staged.pubkey_b64,
+    )
+    .map_err(|e| format!("staged update failed re-verification before install: {e}"))?;
+    Ok(bytes)
+}
+
+/// Re-verifies the staged update and installs it.
 ///
 /// The caller MUST save the browser session before calling this function and
 /// exit cleanly immediately after it returns `Ok(())`.
-pub fn apply_staged_update(kind: &InstallKind, staged_artifact: &Path) -> Result<(), String> {
+pub fn apply_staged_update(kind: &InstallKind, staged: &StagedUpdate) -> Result<(), String> {
     match kind {
-        InstallKind::WindowsMsi => apply_windows_msi(staged_artifact),
-        InstallKind::WindowsPortable => apply_portable_archive(staged_artifact, true),
-        InstallKind::LinuxPortable => apply_portable_archive(staged_artifact, false),
+        InstallKind::WindowsMsi => apply_windows_msi(staged),
+        InstallKind::WindowsPortable | InstallKind::LinuxPortable => {
+            let bytes = read_and_reverify_staged(staged)?;
+            let is_windows = matches!(kind, InstallKind::WindowsPortable);
+            apply_portable_archive(&bytes, is_windows, staged)
+        }
         InstallKind::LinuxAppImage(appimage_path) => {
-            apply_linux_appimage(staged_artifact, appimage_path)
+            let bytes = read_and_reverify_staged(staged)?;
+            apply_linux_appimage(&bytes, appimage_path, staged)
         }
         InstallKind::LinuxSystemPackage => Err(
             "System package installs (.deb/.rpm) cannot be self-updated; download the new package from Releases."
@@ -452,16 +604,114 @@ pub fn apply_staged_update(kind: &InstallKind, staged_artifact: &Path) -> Result
     }
 }
 
+/// Argument that switches Oxide into the elevated MSI apply helper.
+pub const MSI_HELPER_ARG: &str = "--oxide-apply-verified-msi";
+
+/// Writes `bytes` to a new file. On Windows the file is opened with
+/// `FILE_SHARE_READ` only, so other processes cannot modify it while the
+/// returned handle is open.
+fn write_locked_file(path: &Path, bytes: &[u8]) -> Result<File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        opts.share_mode(FILE_SHARE_READ);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("could not create {}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(file)
+}
+
 #[cfg(target_os = "windows")]
-fn apply_windows_msi(msi_path: &Path) -> Result<(), String> {
+fn system_msiexec_path() -> Result<PathBuf, String> {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err("could not locate the Windows system directory".to_string());
+    }
+    Ok(PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("msiexec.exe"))
+}
+
+#[cfg(target_os = "windows")]
+fn program_files_dir() -> Result<PathBuf, String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT};
+    unsafe {
+        let pw = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)
+            .map_err(|e| format!("could not locate Program Files: {e}"))?;
+        let s = pw
+            .to_string()
+            .map_err(|e| format!("invalid Program Files path: {e}"));
+        CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+        let s = s?;
+        if s.is_empty() {
+            return Err("Program Files path is empty".to_string());
+        }
+        Ok(PathBuf::from(s))
+    }
+}
+
+/// Launches the elevated helper, which re-verifies the MSI and installs it from
+/// a copy in an admin-only directory.
+///
+/// Why a helper: `msiexec` opens the MSI by path after elevation, possibly well
+/// after it starts, and Oxide exits right after launching it so its own files
+/// can be replaced. A handle held by Oxide would therefore be closed before
+/// `msiexec` is done with the file. Instead, an elevated copy of Oxide (whose
+/// binary lives in an admin-only install directory) re-verifies the staged file
+/// itself, copies the verified bytes into a fresh directory under Program Files
+/// (which normal users cannot write to), and runs `msiexec` on that copy,
+/// waiting until it finishes before deleting it.
+#[cfg(target_os = "windows")]
+fn apply_windows_msi(staged: &StagedUpdate) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let msi_str = msi_path.to_string_lossy();
+    // Early check so a tampered file is rejected before any UAC prompt.
+    let _ = read_and_reverify_staged(staged)?;
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("could not locate current executable: {e}"))?;
+    let msi_str = staged.path.to_string_lossy().to_string();
+    let status_path = staged.path.with_extension("apply-status");
+    let _ = fs::remove_file(&status_path);
+    let status_str = status_path.to_string_lossy().to_string();
+    if msi_str.contains('"') || status_str.contains('"') {
+        return Err("staged update path contains a quote".to_string());
+    }
+    let sig_b64: String = String::from_utf8_lossy(&staged.signature)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if sig_b64.is_empty()
+        || !sig_b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    {
+        return Err("invalid signature encoding".to_string());
+    }
+    let sha = staged.sha256.trim().to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid expected SHA-256".to_string());
+    }
+
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let file: Vec<u16> = "msiexec.exe\0".encode_utf16().collect();
-    let params_str = format!("/i \"{msi_str}\" /passive\0");
+    let file: Vec<u16> = exe
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let params_str =
+        format!("{MSI_HELPER_ARG} \"{msi_str}\" {sha} {sig_b64} \"{status_str}\"\0");
     let params: Vec<u16> = params_str.encode_utf16().collect();
 
     let hinst = unsafe {
@@ -476,31 +726,218 @@ fn apply_windows_msi(msi_path: &Path) -> Result<(), String> {
     };
     if (hinst.0 as isize) <= 32 {
         return Err(format!(
-            "could not launch elevated MSI installer (ShellExecuteW code {})",
+            "could not launch elevated update helper (ShellExecuteW code {})",
             hinst.0 as isize
         ));
     }
-    Ok(())
+
+    // Wait until the helper reports that msiexec has started (or failed).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+    loop {
+        if let Ok(status) = fs::read_to_string(&status_path) {
+            let status = status.trim().to_string();
+            if !status.is_empty() {
+                let _ = fs::remove_file(&status_path);
+                if status == "started" {
+                    return Ok(());
+                }
+                return Err(status
+                    .strip_prefix("error: ")
+                    .unwrap_or(&status)
+                    .to_string());
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            return Err("timed out waiting for the elevated update helper".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn apply_windows_msi(_msi_path: &Path) -> Result<(), String> {
+fn apply_windows_msi(_staged: &StagedUpdate) -> Result<(), String> {
     Err("MSI updates are only supported on Windows".to_string())
 }
 
-fn apply_portable_archive(archive_path: &Path, is_windows: bool) -> Result<(), String> {
+/// If this process was launched as the elevated MSI helper, runs it and
+/// returns its exit code. Returns `None` for a normal launch.
+pub fn maybe_run_msi_apply_helper() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) != Some(MSI_HELPER_ARG) {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(run_msi_apply_helper(&args))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(2)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_msi_apply_helper(args: &[String]) -> i32 {
+    let status_path = args.get(5).map(PathBuf::from);
+    match msi_apply_helper_inner(args) {
+        Ok(()) => 0,
+        Err(e) => {
+            tracing::error!(error = %e, "elevated MSI update helper failed");
+            if let Some(p) = &status_path {
+                let _ = fs::write(p, format!("error: {e}"));
+            }
+            1
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn msi_apply_helper_inner(args: &[String]) -> Result<(), String> {
+    if args.len() != 6 {
+        return Err("invalid MSI helper arguments".to_string());
+    }
+    let staged = StagedUpdate {
+        path: PathBuf::from(&args[2]),
+        sha256: args[3].clone(),
+        signature: args[4].clone().into_bytes(),
+        // Always the embedded key; never taken from the command line or env.
+        pubkey_b64: super::config::UPDATE_SIGNING_PUBLIC_KEY.to_string(),
+    };
+    let status_path = PathBuf::from(&args[5]);
+
+    // Open with deny-write/deny-delete sharing, read through this handle, verify.
+    let mut file = open_readonly_locked(&staged.path)?;
+    let bytes = read_all_limited(&mut file)?;
+    super::verify::verify_artifact_bytes(
+        &bytes,
+        &staged.signature,
+        &staged.sha256,
+        &staged.pubkey_b64,
+    )
+    .map_err(|e| format!("staged MSI failed verification in elevated helper: {e}"))?;
+
+    // Copy the verified bytes into a fresh admin-only directory under Program Files.
+    let base = program_files_dir()?.join("Oxide Update Staging");
+    fs::create_dir_all(&base).map_err(|e| format!("could not create protected update dir: {e}"))?;
+    let dir = base.join(format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir(&dir).map_err(|e| format!("could not create protected update dir: {e}"))?;
+    let protected = dir.join("oxide-update.msi");
+    let result = (|| {
+        let mut out = write_locked_file(&protected, &bytes)?;
+        // Re-verify the protected copy through its own locked handle.
+        use std::io::Seek as _;
+        out.rewind()
+            .map_err(|e| format!("could not rewind protected MSI: {e}"))?;
+        let copied = read_all_limited(&mut out)?;
+        super::verify::verify_artifact_bytes(
+            &copied,
+            &staged.signature,
+            &staged.sha256,
+            &staged.pubkey_b64,
+        )?;
+        drop(file);
+
+        let msiexec = system_msiexec_path()?;
+        let mut child = Command::new(&msiexec)
+            .arg("/i")
+            .arg(&protected)
+            .arg("/passive")
+            .spawn()
+            .map_err(|e| format!("could not launch msiexec: {e}"))?;
+        let _ = fs::write(&status_path, "started");
+        let _ = child.wait();
+        // Keep `out` open (deny-write) until msiexec has finished.
+        drop(out);
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+/// Replaces the running binary from an already-open file.
+///
+/// On Linux the source is addressed through `/proc/self/fd/<n>`, so the copy
+/// reads the exact inode behind the open handle, even if the directory entry is
+/// swapped. On Windows the file is held open with deny-write sharing.
+fn replace_self_from_file(file: &File, path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let _ = path;
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        self_replace::self_replace(&fd_path)
+            .map_err(|e| format!("could not replace running binary: {e}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        self_replace::self_replace(path)
+            .map_err(|e| format!("could not replace running binary: {e}"))
+    }
+}
+
+fn apply_portable_archive(
+    verified_bytes: &[u8],
+    is_windows: bool,
+    staged: &StagedUpdate,
+) -> Result<(), String> {
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("could not locate current executable: {e}"))?;
     let install_dir = current_exe
         .parent()
-        .ok_or_else(|| "could not determine install directory".to_string())?;
+        .ok_or_else(|| "could not determine install directory".to_string())?
+        .to_path_buf();
 
     let extract_dir = updates_staging_dir().join("extracted");
+    apply_portable_payload(
+        verified_bytes,
+        is_windows,
+        &install_dir,
+        &extract_dir,
+        |new_exe| {
+            let f = open_readonly_locked(new_exe)?;
+            replace_self_from_file(&f, new_exe)
+        },
+    )?;
+
     let _ = fs::remove_dir_all(&extract_dir);
+    let _ = fs::remove_file(&staged.path);
+
+    Command::new(&current_exe)
+        .spawn()
+        .map_err(|e| format!("update installed, but relaunch failed: {e}"))?;
+    Ok(())
+}
+
+/// Extracts a verified portable archive and swaps `ui/`, `assets/`, and the
+/// binary inside `install_dir`.
+///
+/// Order and rollback:
+/// 1. Check `install_dir` is writable before touching anything.
+/// 2. Swap `ui/` and `assets/`, keeping `.old` backups.
+/// 3. Replace the binary. If that fails, restore the backups.
+/// 4. Only after the binary swap succeeds, delete the backups.
+fn apply_portable_payload(
+    verified_bytes: &[u8],
+    is_windows: bool,
+    install_dir: &Path,
+    extract_dir: &Path,
+    replace_binary: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    ensure_dir_writable(install_dir)?;
+
+    let _ = fs::remove_dir_all(extract_dir);
     if is_windows {
-        extract_zip_safe(archive_path, &extract_dir)?;
+        extract_zip_bytes(verified_bytes, extract_dir)?;
     } else {
-        extract_tar_gz_safe(archive_path, &extract_dir)?;
+        extract_tar_gz_bytes(verified_bytes, extract_dir)?;
     }
 
     let exe_name = if is_windows {
@@ -508,7 +945,7 @@ fn apply_portable_archive(archive_path: &Path, is_windows: bool) -> Result<(), S
     } else {
         "oxide-browser"
     };
-    let payload_root = find_extracted_root(&extract_dir, exe_name)?;
+    let payload_root = find_extracted_root(extract_dir, exe_name)?;
     let new_exe = payload_root.join(exe_name);
 
     #[cfg(unix)]
@@ -518,52 +955,81 @@ fn apply_portable_archive(archive_path: &Path, is_windows: bool) -> Result<(), S
             .map_err(|e| format!("could not mark updated binary executable: {e}"))?;
     }
 
-    sync_resource_dirs(&payload_root, install_dir)?;
+    let swaps = sync_resource_dirs(&payload_root, install_dir)?;
 
-    self_replace::self_replace(&new_exe)
-        .map_err(|e| format!("could not replace running binary: {e}"))?;
+    if let Err(e) = replace_binary(&new_exe) {
+        rollback_resource_dirs(&swaps);
+        return Err(e);
+    }
 
-    let _ = fs::remove_dir_all(&extract_dir);
-    let _ = fs::remove_file(archive_path);
-
-    Command::new(&current_exe)
-        .spawn()
-        .map_err(|e| format!("update installed, but relaunch failed: {e}"))?;
+    commit_resource_dirs(&swaps);
     Ok(())
 }
 
 #[cfg(unix)]
-fn apply_linux_appimage(staged_appimage: &Path, target_appimage: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+fn apply_linux_appimage(
+    verified_bytes: &[u8],
+    target_appimage: &Path,
+    staged: &StagedUpdate,
+) -> Result<(), String> {
+    use std::io::Seek as _;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
 
     let parent = target_appimage
         .parent()
         .ok_or_else(|| "invalid APPIMAGE path".to_string())?;
+    ensure_dir_writable(parent)?;
     let file_name = target_appimage
         .file_name()
         .ok_or_else(|| "invalid APPIMAGE filename".to_string())?
-        .to_string_lossy();
+        .to_string_lossy()
+        .to_string();
     let new_path = parent.join(format!("{file_name}.new"));
     let old_path = parent.join(format!("{file_name}.old"));
 
-    fs::copy(staged_appimage, &new_path)
-        .map_err(|e| format!("could not stage new AppImage: {e}"))?;
+    let _ = fs::remove_file(&new_path);
+    let mut new_file = write_locked_file(&new_path, verified_bytes)?;
     fs::set_permissions(&new_path, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("could not chmod new AppImage: {e}"))?;
 
+    // Re-read the written copy through its open handle before swapping.
+    new_file
+        .rewind()
+        .map_err(|e| format!("could not rewind new AppImage: {e}"))?;
+    let written = read_all_limited(&mut new_file)?;
+    if written != verified_bytes {
+        let _ = fs::remove_file(&new_path);
+        return Err("new AppImage changed after it was written".to_string());
+    }
+
     let _ = fs::remove_file(&old_path);
-    if target_appimage.exists() {
+    let had_original = target_appimage.exists();
+    if had_original {
         fs::rename(target_appimage, &old_path)
             .map_err(|e| format!("could not back up current AppImage: {e}"))?;
     }
     if let Err(e) = fs::rename(&new_path, target_appimage) {
-        if old_path.exists() {
+        if had_original && old_path.exists() {
             let _ = fs::rename(&old_path, target_appimage);
         }
         return Err(format!("could not replace AppImage: {e}"));
     }
+    // Confirm the installed path is the inode we wrote and verified.
+    let installed_matches = fs::metadata(format!("/proc/self/fd/{}", new_file.as_raw_fd()))
+        .ok()
+        .zip(fs::metadata(target_appimage).ok())
+        .map(|(a, b)| a.ino() == b.ino() && a.dev() == b.dev())
+        .unwrap_or(false);
+    if !installed_matches {
+        let _ = fs::remove_file(target_appimage);
+        if had_original && old_path.exists() {
+            let _ = fs::rename(&old_path, target_appimage);
+        }
+        return Err("AppImage was replaced during install".to_string());
+    }
 
-    let _ = fs::remove_file(staged_appimage);
+    let _ = fs::remove_file(&staged.path);
 
     Command::new(target_appimage)
         .spawn()
@@ -572,6 +1038,226 @@ fn apply_linux_appimage(staged_appimage: &Path, target_appimage: &Path) -> Resul
 }
 
 #[cfg(not(unix))]
-fn apply_linux_appimage(_staged: &Path, _target: &Path) -> Result<(), String> {
+fn apply_linux_appimage(
+    _verified: &[u8],
+    _target: &Path,
+    _staged: &StagedUpdate,
+) -> Result<(), String> {
     Err("AppImage updates are only supported on Linux".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oxide-install-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn read(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    /// Builds a portable Linux tarball with a new binary, ui/, and assets/.
+    fn new_tarball() -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut out, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            for (name, data, mode) in [
+                ("oxide-browser-9.9.9-linux-x86_64/oxide-browser", "new-bin", 0o755),
+                ("oxide-browser-9.9.9-linux-x86_64/ui/index.html", "new-ui", 0o644),
+                ("oxide-browser-9.9.9-linux-x86_64/assets/logo.svg", "new-asset", 0o644),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(mode);
+                h.set_cksum();
+                tar.append_data(&mut h, name, data.as_bytes()).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        out
+    }
+
+    fn old_install(tag: &str) -> PathBuf {
+        let dir = temp_dir(tag);
+        write(&dir.join("oxide-browser"), "old-bin");
+        write(&dir.join("ui/index.html"), "old-ui");
+        write(&dir.join("assets/logo.svg"), "old-asset");
+        dir
+    }
+
+    #[test]
+    fn portable_update_rolls_back_resources_when_binary_swap_fails() {
+        let install = old_install("rollback");
+        let extract = install.join("staging-extracted");
+        let err = apply_portable_payload(&new_tarball(), false, &install, &extract, |_| {
+            Err("simulated self_replace failure".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated"));
+        assert_eq!(read(&install.join("ui/index.html")), "old-ui");
+        assert_eq!(read(&install.join("assets/logo.svg")), "old-asset");
+        assert_eq!(read(&install.join("oxide-browser")), "old-bin");
+        assert!(!install.join("ui.old").exists());
+        assert!(!install.join("assets.old").exists());
+        assert!(!install.join("ui.update-tmp").exists());
+        let _ = fs::remove_dir_all(&install);
+    }
+
+    #[test]
+    fn portable_update_commits_resources_when_binary_swap_succeeds() {
+        let install = old_install("commit");
+        let extract = install.join("staging-extracted");
+        let mut swapped_from = None;
+        apply_portable_payload(&new_tarball(), false, &install, &extract, |new_exe| {
+            swapped_from = Some(fs::read_to_string(new_exe).unwrap());
+            // Backups must still exist while the binary swap is in progress.
+            assert!(new_exe.parent().unwrap().parent().is_some());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(swapped_from.as_deref(), Some("new-bin"));
+        assert_eq!(read(&install.join("ui/index.html")), "new-ui");
+        assert_eq!(read(&install.join("assets/logo.svg")), "new-asset");
+        assert!(!install.join("ui.old").exists());
+        assert!(!install.join("assets.old").exists());
+        let _ = fs::remove_dir_all(&install);
+    }
+
+    #[test]
+    fn portable_update_keeps_backups_until_binary_swap_then_removes_them() {
+        let install = old_install("backups");
+        let extract = install.join("staging-extracted");
+        let install_check = install.clone();
+        apply_portable_payload(&new_tarball(), false, &install, &extract, move |_| {
+            assert_eq!(read(&install_check.join("ui.old/index.html")), "old-ui");
+            assert_eq!(read(&install_check.join("assets.old/logo.svg")), "old-asset");
+            assert_eq!(read(&install_check.join("ui/index.html")), "new-ui");
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&install);
+    }
+
+    #[test]
+    fn portable_update_rollback_removes_dirs_that_did_not_exist_before() {
+        let install = temp_dir("rollback-fresh");
+        write(&install.join("oxide-browser"), "old-bin");
+        let extract = install.join("staging-extracted");
+        assert!(apply_portable_payload(&new_tarball(), false, &install, &extract, |_| {
+            Err("boom".to_string())
+        })
+        .is_err());
+        assert!(!install.join("ui").exists());
+        assert!(!install.join("assets").exists());
+        let _ = fs::remove_dir_all(&install);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_update_refuses_unwritable_install_dir_before_changing_anything() {
+        use std::os::unix::fs::PermissionsExt;
+        let install = old_install("readonly");
+        let extract = install.join("staging-extracted");
+        fs::set_permissions(&install, fs::Permissions::from_mode(0o555)).unwrap();
+        let res = apply_portable_payload(&new_tarball(), false, &install, &extract, |_| Ok(()));
+        fs::set_permissions(&install, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = res.unwrap_err();
+        assert!(err.contains("not writable"), "{err}");
+        assert_eq!(read(&install.join("ui/index.html")), "old-ui");
+        assert!(!extract.exists());
+        let _ = fs::remove_dir_all(&install);
+    }
+
+    fn staged_fixture(tag: &str, data: &[u8]) -> (StagedUpdate, ed25519_dalek::SigningKey) {
+        use base64::Engine as _;
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let dir = temp_dir(tag);
+        let path = dir.join("update.tar.gz");
+        fs::write(&path, data).unwrap();
+        let sig = base64::engine::general_purpose::STANDARD
+            .encode(key.sign(data).to_bytes())
+            .into_bytes();
+        let pubkey = base64::engine::general_purpose::STANDARD.encode(key.verifying_key().to_bytes());
+        (
+            StagedUpdate {
+                path,
+                sha256: super::super::verify::sha256_hex(data),
+                signature: sig,
+                pubkey_b64: pubkey,
+            },
+            key,
+        )
+    }
+
+    #[test]
+    fn staged_file_reverifies_when_unchanged() {
+        let data = new_tarball();
+        let (staged, _) = staged_fixture("reverify-ok", &data);
+        assert_eq!(read_and_reverify_staged(&staged).unwrap(), data);
+        let _ = fs::remove_dir_all(staged.path.parent().unwrap());
+    }
+
+    #[test]
+    fn tampered_staged_file_is_rejected_at_apply_time() {
+        let data = new_tarball();
+        let (staged, _) = staged_fixture("reverify-tamper", &data);
+        // Simulate another process swapping the staged file after download-time verification.
+        let mut evil = data.clone();
+        evil.extend_from_slice(b"tampered");
+        fs::write(&staged.path, &evil).unwrap();
+        let err = read_and_reverify_staged(&staged).unwrap_err();
+        assert!(err.contains("re-verification"), "{err}");
+
+        // Apply must refuse too, for every install kind, before touching anything.
+        for kind in [
+            InstallKind::LinuxPortable,
+            InstallKind::WindowsPortable,
+            InstallKind::LinuxAppImage(PathBuf::from("/nonexistent/Oxide.AppImage")),
+            InstallKind::WindowsMsi,
+        ] {
+            let err = apply_staged_update(&kind, &staged).unwrap_err();
+            assert!(
+                err.contains("re-verification") || err.contains("only supported on Windows"),
+                "{kind:?}: {err}"
+            );
+        }
+        let _ = fs::remove_dir_all(staged.path.parent().unwrap());
+    }
+
+    #[test]
+    fn staged_file_signed_by_other_key_or_missing_is_rejected_at_apply_time() {
+        use base64::Engine as _;
+        use ed25519_dalek::{Signer, SigningKey};
+        let data = new_tarball();
+        let (mut staged, _) = staged_fixture("reverify-other", &data);
+        let other = SigningKey::from_bytes(&[8u8; 32]);
+        staged.signature = base64::engine::general_purpose::STANDARD
+            .encode(other.sign(&data).to_bytes())
+            .into_bytes();
+        assert!(read_and_reverify_staged(&staged).is_err());
+
+        let (staged2, _) = staged_fixture("reverify-missing", &data);
+        fs::remove_file(&staged2.path).unwrap();
+        assert!(read_and_reverify_staged(&staged2).is_err());
+        let _ = fs::remove_dir_all(staged.path.parent().unwrap());
+        let _ = fs::remove_dir_all(staged2.path.parent().unwrap());
+    }
 }

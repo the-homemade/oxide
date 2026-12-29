@@ -23,6 +23,25 @@ pub const UPDATE_RELEASES_PAGE_URL: &str =
 /// and every downloaded release artifact.
 pub const UPDATE_SIGNING_PUBLIC_KEY: &str = "HIPZ4b407PuFPTXd2TyyGobC3MyKnc32xU4YsBoDzro=";
 
+/// Identifier of the current update signing key, written into every signed
+/// manifest as `key_id` so signing keys can be rotated later.
+pub const UPDATE_SIGNING_KEY_ID: &str = "oxide-2026-1";
+
+/// Known update signing keys as `(key_id, base64 public key)`.
+///
+/// To rotate, add the new key here in a release signed by the old key, then
+/// remove the old key in a later release.
+pub const UPDATE_SIGNING_KEYS: &[(&str, &str)] =
+    &[(UPDATE_SIGNING_KEY_ID, UPDATE_SIGNING_PUBLIC_KEY)];
+
+/// Returns the public key for `key_id`, or `None` if the id is unknown.
+pub fn public_key_for_id(key_id: &str) -> Option<&'static str> {
+    UPDATE_SIGNING_KEYS
+        .iter()
+        .find(|(id, _)| *id == key_id)
+        .map(|(_, key)| *key)
+}
+
 /// Delay after startup before running the first automatic update check.
 pub const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(15);
 

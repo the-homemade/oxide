@@ -11,7 +11,6 @@ pub mod manifest;
 pub mod verify;
 
 use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -85,7 +84,7 @@ struct UpdaterCore {
     dismissed: bool,
     last_checked: Option<String>,
     pending: Option<PendingRelease>,
-    staged_artifact: Option<PathBuf>,
+    staged_artifact: Option<install::StagedUpdate>,
     busy: bool,
 }
 
@@ -414,11 +413,13 @@ impl UpdaterHandle {
             if g.status != UpdateStatus::Ready {
                 return Err("no verified update is ready to install".to_string());
             }
-            let Some(path) = g.staged_artifact.clone() else {
+            let Some(staged) = g.staged_artifact.clone() else {
                 return Err("staged update file is missing".to_string());
             };
-            (g.install_kind.clone(), path)
+            (g.install_kind.clone(), staged)
         };
+        // apply_staged_update re-verifies the staged file against the digest and
+        // signature kept in memory before installing from the verified bytes.
         install::apply_staged_update(&kind, &staged)
     }
 }
@@ -554,10 +555,14 @@ async fn check_once_async(
     )
     .await?;
 
-    // Verify Ed25519 signature over update-manifest.json before parsing/trusting it.
-    verify::verify_signature(&manifest_bytes, &manifest_sig, pubkey_b64)?;
+    // Pick the verification key by the manifest's key_id (rotation support), then
+    // verify the Ed25519 signature over update-manifest.json before trusting it.
+    let key_id = manifest::unverified_key_id(&manifest_bytes)?;
+    let manifest_key = manifest_verification_key(&key_id, pubkey_b64)?;
+    verify::verify_signature(&manifest_bytes, &manifest_sig, &manifest_key)?;
 
-    let manifest = parse_and_validate_manifest(&manifest_bytes, current, &ver)?;
+    let manifest =
+        parse_and_validate_manifest(&manifest_bytes, current, &ver, channel, Utc::now())?;
     let asset = resolve_asset_for_target(
         &manifest,
         release,
@@ -572,10 +577,11 @@ async fn check_once_async(
         .map(|u| u.to_string())
         .unwrap_or_else(|| UPDATE_RELEASES_PAGE_URL.to_string());
 
+    // Only signed notes from the manifest are shown. The GitHub release body is
+    // not signed, so it is never used as a fallback.
     let notes = manifest
         .notes
         .clone()
-        .or_else(|| release.body.clone())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
@@ -585,7 +591,8 @@ async fn check_once_async(
         notes,
         asset,
         allow_localhost_http,
-        pubkey_b64: pubkey_b64.to_string(),
+        // Artifacts are signed by the same key as the manifest.
+        pubkey_b64: manifest_key,
     }))
 }
 
@@ -596,7 +603,7 @@ fn run_download_and_verify(
     allow_localhost_http: bool,
     on_progress: impl Fn(u64, Option<u64>),
     on_verifying: impl Fn(),
-) -> Result<PathBuf, String> {
+) -> Result<install::StagedUpdate, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -618,7 +625,7 @@ async fn download_and_verify_async(
     allow_localhost_http: bool,
     on_progress: impl Fn(u64, Option<u64>),
     on_verifying: impl Fn(),
-) -> Result<PathBuf, String> {
+) -> Result<install::StagedUpdate, String> {
     use tokio::io::AsyncWriteExt;
 
     let client = build_http_client()?;
@@ -703,7 +710,24 @@ async fn download_and_verify_async(
     }
     fs::rename(&part_path, &final_path)
         .map_err(|e| format!("could not finalize verified update: {e}"))?;
-    Ok(final_path)
+    // Keep the expected digest and signature in memory for re-verification at install.
+    Ok(install::StagedUpdate {
+        path: final_path,
+        sha256: asset.sha256.clone(),
+        signature: sig_bytes,
+        pubkey_b64: pubkey_b64.to_string(),
+    })
+}
+
+/// Resolves the public key used to verify a manifest with the given `key_id`.
+///
+/// In debug/test builds, an `OXIDE_UPDATE_PUBLIC_KEY` override replaces the key
+/// material, but the key id must still be a known one.
+fn manifest_verification_key(key_id: &str, effective_key: &str) -> Result<String, String> {
+    if config::public_key_for_id(key_id).is_none() {
+        return Err(format!("unknown update signing key id: {key_id}"));
+    }
+    Ok(effective_key.to_string())
 }
 
 #[cfg(test)]
@@ -875,6 +899,9 @@ mod tests {
         );
         let manifest = UpdateManifest {
             version: "0.1.6".to_string(),
+            key_id: config::UPDATE_SIGNING_KEY_ID.to_string(),
+            channel: "stable".to_string(),
+            expires: "2099-01-01T00:00:00Z".to_string(),
             pub_date: Some("2026-12-28T00:00:00Z".to_string()),
             notes: Some("Bug fixes".to_string()),
             assets,
@@ -883,18 +910,18 @@ mod tests {
         let cur = Version::parse("0.1.5").unwrap();
         let expected = Version::parse("0.1.6").unwrap();
 
-        let parsed = parse_and_validate_manifest(&json, &cur, &expected).unwrap();
+        let parsed = parse_and_validate_manifest(&json, &cur, &expected, UpdateChannel::Beta, Utc::now()).unwrap();
         assert_eq!(parsed.version, "0.1.6");
 
         // Reject downgrade when current is already 0.1.6 or higher.
-        assert!(parse_and_validate_manifest(&json, &expected, &expected).is_err());
+        assert!(parse_and_validate_manifest(&json, &expected, &expected, UpdateChannel::Beta, Utc::now()).is_err());
         assert!(
-            parse_and_validate_manifest(&json, &Version::parse("0.2.0").unwrap(), &expected)
+            parse_and_validate_manifest(&json, &Version::parse("0.2.0").unwrap(), &expected, UpdateChannel::Beta, Utc::now())
                 .is_err()
         );
         // Reject mismatch between release version and manifest version.
         assert!(
-            parse_and_validate_manifest(&json, &cur, &Version::parse("0.1.7").unwrap()).is_err()
+            parse_and_validate_manifest(&json, &cur, &Version::parse("0.1.7").unwrap(), UpdateChannel::Beta, Utc::now()).is_err()
         );
     }
 
@@ -969,6 +996,9 @@ mod tests {
         }
         let manifest = UpdateManifest {
             version: "0.1.6".to_string(),
+            key_id: config::UPDATE_SIGNING_KEY_ID.to_string(),
+            channel: "stable".to_string(),
+            expires: "2099-01-01T00:00:00Z".to_string(),
             pub_date: None,
             notes: None,
             assets,
@@ -1014,6 +1044,9 @@ mod tests {
         );
         let bad_manifest = UpdateManifest {
             version: "0.1.6".to_string(),
+            key_id: config::UPDATE_SIGNING_KEY_ID.to_string(),
+            channel: "stable".to_string(),
+            expires: "2099-01-01T00:00:00Z".to_string(),
             pub_date: None,
             notes: None,
             assets: bad_assets,
@@ -1097,6 +1130,9 @@ mod tests {
         );
         let manifest = UpdateManifest {
             version: "0.9.0".to_string(),
+            key_id: config::UPDATE_SIGNING_KEY_ID.to_string(),
+            channel: "stable".to_string(),
+            expires: "2099-01-01T00:00:00Z".to_string(),
             pub_date: Some("2026-12-28T00:00:00Z".to_string()),
             notes: Some("Local E2E test release".to_string()),
             assets: manifest_assets,
@@ -1201,7 +1237,8 @@ mod tests {
                 || {},
             ))
             .expect("download + signature + sha256 verification should succeed");
-        assert!(staged.is_file());
+        assert!(staged.path.is_file());
+        let staged = staged.path;
 
         // Extract the verified tarball and check the new binary + ui files.
         let extract_dir = tmp_dir.join("extracted");
@@ -1216,5 +1253,112 @@ mod tests {
         server_handle.join().unwrap();
         let _ = fs::remove_file(&staged);
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn manifest_with(version: &str, channel: &str, expires: &str, key_id: &str) -> UpdateManifest {
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            "linux-x86_64-tarball".to_string(),
+            ManifestAsset {
+                name: format!("oxide-browser-{version}-linux-x86_64.tar.gz"),
+                sha256: "c".repeat(64),
+            },
+        );
+        UpdateManifest {
+            version: version.to_string(),
+            key_id: key_id.to_string(),
+            channel: channel.to_string(),
+            expires: expires.to_string(),
+            pub_date: None,
+            notes: Some("signed notes".to_string()),
+            assets,
+        }
+    }
+
+    #[test]
+    fn signed_channel_is_enforced() {
+        let cur = Version::parse("0.1.0").unwrap();
+        let now = Utc::now();
+        let kid = config::UPDATE_SIGNING_KEY_ID;
+
+        // Beta manifest with a prerelease id is fine on the beta channel...
+        let beta = serde_json::to_vec(&manifest_with("0.9.0-beta.1", "beta", "2099-01-01T00:00:00Z", kid)).unwrap();
+        let exp = Version::parse("0.9.0-beta.1").unwrap();
+        parse_and_validate_manifest(&beta, &cur, &exp, UpdateChannel::Beta, now).unwrap();
+        // ...but rejected on the stable channel even if GitHub did not flag it prerelease.
+        assert!(parse_and_validate_manifest(&beta, &cur, &exp, UpdateChannel::Stable, now).is_err());
+
+        // Beta channel requires a prerelease identifier.
+        let bad_beta = serde_json::to_vec(&manifest_with("0.9.0", "beta", "2099-01-01T00:00:00Z", kid)).unwrap();
+        let exp = Version::parse("0.9.0").unwrap();
+        assert!(parse_and_validate_manifest(&bad_beta, &cur, &exp, UpdateChannel::Beta, now).is_err());
+
+        // Stable channel must not carry a prerelease identifier.
+        let bad_stable = serde_json::to_vec(&manifest_with("0.9.0-beta.1", "stable", "2099-01-01T00:00:00Z", kid)).unwrap();
+        let exp = Version::parse("0.9.0-beta.1").unwrap();
+        assert!(parse_and_validate_manifest(&bad_stable, &cur, &exp, UpdateChannel::Beta, now).is_err());
+
+        // Unknown or missing channel is rejected.
+        let unknown = serde_json::to_vec(&manifest_with("0.9.0", "nightly", "2099-01-01T00:00:00Z", kid)).unwrap();
+        let exp = Version::parse("0.9.0").unwrap();
+        assert!(parse_and_validate_manifest(&unknown, &cur, &exp, UpdateChannel::Beta, now).is_err());
+        let mut v: serde_json::Value = serde_json::from_slice(&unknown).unwrap();
+        v.as_object_mut().unwrap().remove("channel");
+        assert!(parse_and_validate_manifest(&serde_json::to_vec(&v).unwrap(), &cur, &exp, UpdateChannel::Beta, now).is_err());
+    }
+
+    #[test]
+    fn expired_or_invalid_manifest_expiry_is_rejected() {
+        let cur = Version::parse("0.1.0").unwrap();
+        let exp = Version::parse("0.9.0").unwrap();
+        let kid = config::UPDATE_SIGNING_KEY_ID;
+        let now = Utc::now();
+
+        let expired = serde_json::to_vec(&manifest_with("0.9.0", "stable", "2020-01-01T00:00:00Z", kid)).unwrap();
+        let err = parse_and_validate_manifest(&expired, &cur, &exp, UpdateChannel::Stable, now).unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+
+        let bad = serde_json::to_vec(&manifest_with("0.9.0", "stable", "soon", kid)).unwrap();
+        assert!(parse_and_validate_manifest(&bad, &cur, &exp, UpdateChannel::Stable, now).is_err());
+
+        let mut v: serde_json::Value = serde_json::from_slice(&expired).unwrap();
+        v.as_object_mut().unwrap().remove("expires");
+        assert!(parse_and_validate_manifest(&serde_json::to_vec(&v).unwrap(), &cur, &exp, UpdateChannel::Stable, now).is_err());
+
+        let ok = serde_json::to_vec(&manifest_with("0.9.0", "stable", "2099-01-01T00:00:00Z", kid)).unwrap();
+        parse_and_validate_manifest(&ok, &cur, &exp, UpdateChannel::Stable, now).unwrap();
+    }
+
+    #[test]
+    fn key_id_selects_known_signing_key() {
+        let kid = config::UPDATE_SIGNING_KEY_ID;
+        assert_eq!(config::public_key_for_id(kid), Some(config::UPDATE_SIGNING_PUBLIC_KEY));
+        assert!(config::public_key_for_id("unknown-key").is_none());
+        assert!(manifest_verification_key("unknown-key", "whatever").is_err());
+        assert_eq!(manifest_verification_key(kid, "effective").unwrap(), "effective");
+
+        let m = serde_json::to_vec(&manifest_with("0.9.0", "stable", "2099-01-01T00:00:00Z", kid)).unwrap();
+        assert_eq!(manifest::unverified_key_id(&m).unwrap(), kid);
+        let mut v: serde_json::Value = serde_json::from_slice(&m).unwrap();
+        v.as_object_mut().unwrap().remove("key_id");
+        assert!(manifest::unverified_key_id(&serde_json::to_vec(&v).unwrap()).is_err());
+    }
+
+    #[test]
+    fn build_metadata_is_ignored_in_version_ordering() {
+        use manifest::is_newer_version;
+        let v = |s: &str| Version::parse(s).unwrap();
+        assert!(!is_newer_version(&v("0.2.0"), &v("0.2.0+build")));
+        assert!(!is_newer_version(&v("0.2.0+1"), &v("0.2.0+2")));
+        assert!(!is_newer_version(&v("0.2.0+build"), &v("0.2.0")));
+        assert!(is_newer_version(&v("0.2.0+9"), &v("0.2.1+1")));
+
+        let cur = v("0.2.0");
+        let releases = vec![make_release("v0.2.0+build", false, false)];
+        assert!(select_release(&releases, &cur, UpdateChannel::Beta).is_none());
+
+        // Manifest version comparison ignores build metadata too.
+        let m = serde_json::to_vec(&manifest_with("0.9.0+abc", "stable", "2099-01-01T00:00:00Z", config::UPDATE_SIGNING_KEY_ID)).unwrap();
+        parse_and_validate_manifest(&m, &v("0.1.0"), &v("0.9.0"), UpdateChannel::Beta, Utc::now()).unwrap();
     }
 }

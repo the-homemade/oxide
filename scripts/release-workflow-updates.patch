@@ -1,8 +1,17 @@
-diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
-index 7b8ac4c..09c5f60 100644
 --- a/.github/workflows/release.yml
 +++ b/.github/workflows/release.yml
-@@ -188,20 +188,112 @@ jobs:
+@@ -176,6 +176,10 @@
+     permissions:
+       contents: write
+     steps:
++      - uses: actions/checkout@v4
++        with:
++          fetch-depth: 0
++
+       - name: Download Windows artifacts
+         uses: actions/download-artifact@v4
+         with:
+@@ -188,20 +192,123 @@
            name: oxide-browser-linux-x86_64
            path: dist
  
@@ -30,9 +39,16 @@ index 7b8ac4c..09c5f60 100644
  
 +          VERSION="${GITHUB_REF_NAME#v}"
 +          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-+          python3 - "${VERSION}" "${PUB_DATE}" "${ARTIFACTS[@]}" <<'PY'
-+          import hashlib, json, sys
-+          version, pub_date, files = sys.argv[1], sys.argv[2], sys.argv[3:]
++          EXPIRES="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)"
++          # Signed channel: prerelease versions (e.g. 0.2.0-beta.1) are beta.
++          if [[ "${VERSION}" == *-* ]]; then CHANNEL=beta; else CHANNEL=stable; fi
++          # Signed release notes: annotated tag message, falling back to "Oxide <version>".
++          NOTES="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" 2>/dev/null | head -c 8000 || true)"
++          if [ -z "${NOTES//[[:space:]]/}" ]; then NOTES="Oxide ${VERSION}"; fi
++          export NOTES
++          python3 - "${VERSION}" "${PUB_DATE}" "${EXPIRES}" "${CHANNEL}" "${ARTIFACTS[@]}" <<'PY'
++          import hashlib, json, os, sys
++          version, pub_date, expires, channel, files = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
 +          def key_for(name):
 +              if name.endswith("-windows-x86_64.msi"): return "windows-x86_64-msi"
 +              if name.endswith("-windows-x86_64.zip"): return "windows-x86_64-zip"
@@ -53,7 +69,11 @@ index 7b8ac4c..09c5f60 100644
 +              assets[k] = {"name": path, "sha256": h.hexdigest()}
 +          manifest = {
 +              "version": version,
++              "key_id": "oxide-2026-1",
++              "channel": channel,
++              "expires": expires,
 +              "pub_date": pub_date,
++              "notes": os.environ.get("NOTES", "").strip(),
 +              "assets": assets,
 +          }
 +          with open("update-manifest.json", "w", encoding="utf-8") as fh:
@@ -68,8 +88,8 @@ index 7b8ac4c..09c5f60 100644
 +        run: |
 +          set -euo pipefail
 +          if [ -z "${OXIDE_UPDATE_SIGNING_KEY:-}" ]; then
-+            echo "::warning::OXIDE_UPDATE_SIGNING_KEY secret is not set; skipping Ed25519 artifact signing."
-+            exit 0
++            echo "::error::OXIDE_UPDATE_SIGNING_KEY secret is not set; refusing to publish an unsigned release."
++            exit 1
 +          fi
 +          KEY_FILE="$(mktemp)"
 +          trap 'rm -f "${KEY_FILE}"' EXIT

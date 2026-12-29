@@ -44,6 +44,12 @@ pub struct GitHubAsset {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UpdateManifest {
     pub version: String,
+    /// Identifier of the signing key (see `config::UPDATE_SIGNING_KEYS`).
+    pub key_id: String,
+    /// Signed release channel: `stable` or `beta`.
+    pub channel: String,
+    /// Signed expiry timestamp (RFC 3339). Manifests past this time are rejected.
+    pub expires: String,
     #[serde(default)]
     pub pub_date: Option<String>,
     #[serde(default)]
@@ -122,11 +128,19 @@ pub fn parse_version_tag(tag: &str) -> Option<Version> {
     Version::parse(stripped).ok()
 }
 
+/// Returns a copy of `v` with semver build metadata removed, so `1.2.3+build`
+/// compares equal to `1.2.3`.
+pub fn without_build_metadata(v: &Version) -> Version {
+    let mut v = v.clone();
+    v.build = semver::BuildMetadata::EMPTY;
+    v
+}
+
 /// Returns `true` iff `candidate` is strictly newer than `current`.
 ///
-/// Rejects equal versions and downgrades.
+/// Build metadata is ignored. Rejects equal versions and downgrades.
 pub fn is_newer_version(current: &Version, candidate: &Version) -> bool {
-    candidate > current
+    without_build_metadata(candidate) > without_build_metadata(current)
 }
 
 /// Selects the highest eligible release newer than `current` for `channel`.
@@ -154,7 +168,8 @@ pub fn select_release<'a>(
             continue;
         }
         match &best {
-            Some((_, best_ver)) if ver <= *best_ver => {}
+            Some((_, best_ver))
+                if without_build_metadata(&ver) <= without_build_metadata(best_ver) => {}
             _ => best = Some((rel, ver)),
         }
     }
@@ -192,6 +207,8 @@ pub fn parse_and_validate_manifest(
     bytes: &[u8],
     current: &Version,
     expected_version: &Version,
+    client_channel: UpdateChannel,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<UpdateManifest, String> {
     let manifest: UpdateManifest = serde_json::from_slice(bytes)
         .map_err(|e| format!("invalid update-manifest.json: {e}"))?;
@@ -202,12 +219,58 @@ pub fn parse_and_validate_manifest(
             "manifest version {manifest_ver} is not newer than current {current}"
         ));
     }
-    if manifest_ver != *expected_version {
+    if without_build_metadata(&manifest_ver) != without_build_metadata(expected_version) {
         return Err(format!(
             "manifest version {manifest_ver} does not match release version {expected_version}"
         ));
     }
+
+    // Signed channel. Beta releases must carry a prerelease identifier so the
+    // version itself also marks them as prereleases.
+    let manifest_channel = match manifest.channel.trim().to_ascii_lowercase().as_str() {
+        "stable" => UpdateChannel::Stable,
+        "beta" => UpdateChannel::Beta,
+        other => return Err(format!("unknown update channel in manifest: {other}")),
+    };
+    match manifest_channel {
+        UpdateChannel::Beta if manifest_ver.pre.is_empty() => {
+            return Err(format!(
+                "beta manifest version {manifest_ver} has no prerelease identifier"
+            ));
+        }
+        UpdateChannel::Stable if !manifest_ver.pre.is_empty() => {
+            return Err(format!(
+                "stable manifest version {manifest_ver} carries a prerelease identifier"
+            ));
+        }
+        _ => {}
+    }
+    if client_channel == UpdateChannel::Stable && manifest_channel != UpdateChannel::Stable {
+        return Err("manifest is for the beta channel, but this install uses stable".to_string());
+    }
+
+    // Signed expiry (freeze protection).
+    let expires = chrono::DateTime::parse_from_rfc3339(manifest.expires.trim())
+        .map_err(|e| format!("invalid expires timestamp in manifest: {e}"))?;
+    if expires.with_timezone(&chrono::Utc) <= now {
+        return Err(format!("update manifest expired at {}", manifest.expires));
+    }
+
     Ok(manifest)
+}
+
+/// Reads the `key_id` from manifest bytes that have NOT yet been verified.
+///
+/// The id is only used to pick a known public key; the signature check that
+/// follows is what authenticates the manifest.
+pub fn unverified_key_id(bytes: &[u8]) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct KeyIdOnly {
+        key_id: String,
+    }
+    let parsed: KeyIdOnly = serde_json::from_slice(bytes)
+        .map_err(|e| format!("update manifest is missing key_id: {e}"))?;
+    Ok(parsed.key_id)
 }
 
 /// Selects the right asset for `target` from a verified manifest and resolves its

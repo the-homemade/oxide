@@ -124,3 +124,16 @@ fn hex_lower(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// Verifies both the SHA-256 digest and the Ed25519 signature of update
+/// artifact bytes already read into memory.
+pub fn verify_artifact_bytes(
+    bytes: &[u8],
+    sig_bytes: &[u8],
+    expected_sha256: &str,
+    pubkey_b64: &str,
+) -> Result<(), String> {
+    let actual_sha = sha256_hex(bytes);
+    verify_sha256(&actual_sha, expected_sha256)?;
+    verify_signature(bytes, sig_bytes, pubkey_b64)
+}
