@@ -2,7 +2,7 @@ diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
 index 7b8ac4c..09c5f60 100644
 --- a/.github/workflows/release.yml
 +++ b/.github/workflows/release.yml
-@@ -188,20 +188,149 @@ jobs:
+@@ -188,20 +188,112 @@ jobs:
            name: oxide-browser-linux-x86_64
            path: dist
  
@@ -124,40 +124,3 @@ index 7b8ac4c..09c5f60 100644
 +            dist/SHA256SUMS.txt
 +          )
 +          gh release create "${GITHUB_REF_NAME}"             "${UPLOAD_FILES[@]}"             --repo "${GITHUB_REPOSITORY}"             --title "${GITHUB_REF_NAME}"             --generate-notes
-+
-+      - name: Mirror release to public oxide-releases repo
-+        env:
-+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
-+        run: |
-+          set -euo pipefail
-+          if [ -z "${GH_TOKEN:-}" ]; then
-+            echo "::warning::RELEASES_REPO_TOKEN secret is not set; skipping mirror to the-homemade/oxide-releases. Run scripts/mirror-release.sh ${GITHUB_REF_NAME} manually to publish."
-+            exit 0
-+          fi
-+          shopt -s nullglob
-+          UPLOAD_FILES=(
-+            dist/oxide-browser-*-windows-x86_64.msi
-+            dist/oxide-browser-*-windows-x86_64.msi.sig
-+            dist/oxide-browser-*-windows-x86_64.zip
-+            dist/oxide-browser-*-windows-x86_64.zip.sig
-+            dist/oxide-browser-*-linux-x86_64.tar.gz
-+            dist/oxide-browser-*-linux-x86_64.tar.gz.sig
-+            dist/oxide-browser-*-linux-x86_64.AppImage
-+            dist/oxide-browser-*-linux-x86_64.AppImage.sig
-+            dist/oxide-browser-*-linux-x86_64.deb
-+            dist/oxide-browser-*-linux-x86_64.deb.sig
-+            dist/oxide-browser-*-linux-x86_64.rpm
-+            dist/oxide-browser-*-linux-x86_64.rpm.sig
-+            dist/update-manifest.json
-+            dist/update-manifest.json.sig
-+            dist/SHA256SUMS.txt
-+          )
-+          PRERELEASE_FLAG=()
-+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
-+            PRERELEASE_FLAG=(--prerelease)
-+          fi
-+          if gh release view "${GITHUB_REF_NAME}" --repo "the-homemade/oxide-releases" >/dev/null 2>&1; then
-+            gh release upload "${GITHUB_REF_NAME}" "${UPLOAD_FILES[@]}"               --repo "the-homemade/oxide-releases"               --clobber
-+          else
-+            gh release create "${GITHUB_REF_NAME}"               "${UPLOAD_FILES[@]}"               --repo "the-homemade/oxide-releases"               --title "${GITHUB_REF_NAME}"               --notes "Signed release artifacts for Oxide ${GITHUB_REF_NAME}."               "${PRERELEASE_FLAG[@]}"
-+          fi

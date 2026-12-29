@@ -12,12 +12,12 @@ use url::Url;
 ///
 /// Switching to another public repository is a one-line change here.
 pub const UPDATE_FEED_URL: &str =
-    "https://api.github.com/repos/the-homemade/oxide-releases/releases";
+    "https://api.github.com/repos/the-homemade/oxide/releases";
 
 /// Public GitHub Releases page used for release notes links and package-manager
 /// update notifications.
 pub const UPDATE_RELEASES_PAGE_URL: &str =
-    "https://github.com/the-homemade/oxide-releases/releases";
+    "https://github.com/the-homemade/oxide/releases";
 
 /// Base64-encoded 32-byte Ed25519 public key used to verify `update-manifest.json`
 /// and every downloaded release artifact.
@@ -148,13 +148,13 @@ pub fn validate_update_url(raw: &str, allow_localhost_http: bool) -> Result<Url,
 
 /// Validates a release notes URL before opening it in a browser tab.
 ///
-/// Only HTTPS links to the configured releases host (`github.com/the-homemade/oxide-releases`)
+/// Only HTTPS links to the configured releases host (`github.com/the-homemade/oxide`)
 /// are accepted.
 pub fn validate_release_notes_url(raw: &str) -> Result<Url, String> {
     let parsed = Url::parse(raw.trim()).map_err(|e| format!("invalid release notes URL: {e}"))?;
     if parsed.scheme() == "https"
         && parsed.host_str() == Some("github.com")
-        && parsed.path().starts_with("/the-homemade/oxide-releases/")
+        && parsed.path().starts_with("/the-homemade/oxide/")
     {
         return Ok(parsed);
     }

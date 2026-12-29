@@ -737,27 +737,27 @@ mod tests {
             draft,
             prerelease,
             html_url: Some(format!(
-                "https://github.com/the-homemade/oxide-releases/releases/tag/{tag}"
+                "https://github.com/the-homemade/oxide/releases/tag/{tag}"
             )),
             assets: vec![
                 GitHubAsset {
                     name: "update-manifest.json".to_string(),
                     browser_download_url: format!(
-                        "https://github.com/the-homemade/oxide-releases/releases/download/{tag}/update-manifest.json"
+                        "https://github.com/the-homemade/oxide/releases/download/{tag}/update-manifest.json"
                     ),
                     size: 512,
                 },
                 GitHubAsset {
                     name: "update-manifest.json.sig".to_string(),
                     browser_download_url: format!(
-                        "https://github.com/the-homemade/oxide-releases/releases/download/{tag}/update-manifest.json.sig"
+                        "https://github.com/the-homemade/oxide/releases/download/{tag}/update-manifest.json.sig"
                     ),
                     size: 88,
                 },
                 GitHubAsset {
                     name: format!("oxide-browser-{}-windows-x86_64.msi", tag.trim_start_matches('v')),
                     browser_download_url: format!(
-                        "https://github.com/the-homemade/oxide-releases/releases/download/{tag}/oxide-browser-{}-windows-x86_64.msi",
+                        "https://github.com/the-homemade/oxide/releases/download/{tag}/oxide-browser-{}-windows-x86_64.msi",
                         tag.trim_start_matches('v')
                     ),
                     size: 1000,
@@ -765,7 +765,7 @@ mod tests {
                 GitHubAsset {
                     name: format!("oxide-browser-{}-windows-x86_64.msi.sig", tag.trim_start_matches('v')),
                     browser_download_url: format!(
-                        "https://github.com/the-homemade/oxide-releases/releases/download/{tag}/oxide-browser-{}-windows-x86_64.msi.sig",
+                        "https://github.com/the-homemade/oxide/releases/download/{tag}/oxide-browser-{}-windows-x86_64.msi.sig",
                         tag.trim_start_matches('v')
                     ),
                     size: 88,
@@ -773,7 +773,7 @@ mod tests {
                 GitHubAsset {
                     name: format!("oxide-browser-{}-windows-x86_64.zip", tag.trim_start_matches('v')),
                     browser_download_url: format!(
-                        "https://github.com/the-homemade/oxide-releases/releases/download/{tag}/oxide-browser-{}-windows-x86_64.zip",
+                        "https://github.com/the-homemade/oxide/releases/download/{tag}/oxide-browser-{}-windows-x86_64.zip",
                         tag.trim_start_matches('v')
                     ),
                     size: 1000,
@@ -781,7 +781,7 @@ mod tests {
                 GitHubAsset {
                     name: format!("oxide-browser-{}-windows-x86_64.zip.sig", tag.trim_start_matches('v')),
                     browser_download_url: format!(
-                        "https://github.com/the-homemade/oxide-releases/releases/download/{tag}/oxide-browser-{}-windows-x86_64.zip.sig",
+                        "https://github.com/the-homemade/oxide/releases/download/{tag}/oxide-browser-{}-windows-x86_64.zip.sig",
                         tag.trim_start_matches('v')
                     ),
                     size: 88,
@@ -789,7 +789,7 @@ mod tests {
                 GitHubAsset {
                     name: format!("oxide-browser-{}-linux-x86_64.tar.gz", tag.trim_start_matches('v')),
                     browser_download_url: format!(
-                        "https://github.com/the-homemade/oxide-releases/releases/download/{tag}/oxide-browser-{}-linux-x86_64.tar.gz",
+                        "https://github.com/the-homemade/oxide/releases/download/{tag}/oxide-browser-{}-linux-x86_64.tar.gz",
                         tag.trim_start_matches('v')
                     ),
                     size: 1000,
@@ -797,7 +797,7 @@ mod tests {
                 GitHubAsset {
                     name: format!("oxide-browser-{}-linux-x86_64.tar.gz.sig", tag.trim_start_matches('v')),
                     browser_download_url: format!(
-                        "https://github.com/the-homemade/oxide-releases/releases/download/{tag}/oxide-browser-{}-linux-x86_64.tar.gz.sig",
+                        "https://github.com/the-homemade/oxide/releases/download/{tag}/oxide-browser-{}-linux-x86_64.tar.gz.sig",
                         tag.trim_start_matches('v')
                     ),
                     size: 88,
@@ -805,7 +805,7 @@ mod tests {
                 GitHubAsset {
                     name: format!("oxide-browser-{}-linux-x86_64.AppImage", tag.trim_start_matches('v')),
                     browser_download_url: format!(
-                        "https://github.com/the-homemade/oxide-releases/releases/download/{tag}/oxide-browser-{}-linux-x86_64.AppImage",
+                        "https://github.com/the-homemade/oxide/releases/download/{tag}/oxide-browser-{}-linux-x86_64.AppImage",
                         tag.trim_start_matches('v')
                     ),
                     size: 1000,
@@ -813,7 +813,7 @@ mod tests {
                 GitHubAsset {
                     name: format!("oxide-browser-{}-linux-x86_64.AppImage.sig", tag.trim_start_matches('v')),
                     browser_download_url: format!(
-                        "https://github.com/the-homemade/oxide-releases/releases/download/{tag}/oxide-browser-{}-linux-x86_64.AppImage.sig",
+                        "https://github.com/the-homemade/oxide/releases/download/{tag}/oxide-browser-{}-linux-x86_64.AppImage.sig",
                         tag.trim_start_matches('v')
                     ),
                     size: 88,
@@ -935,14 +935,14 @@ mod tests {
 
     #[test]
     fn https_only_and_release_notes_url_validation() {
-        assert!(config::validate_update_url("https://api.github.com/repos/the-homemade/oxide-releases/releases", false).is_ok());
+        assert!(config::validate_update_url("https://api.github.com/repos/the-homemade/oxide/releases", false).is_ok());
         assert!(config::validate_update_url("http://example.com/releases", false).is_err());
         assert!(config::validate_update_url("file:///etc/passwd", false).is_err());
         assert!(config::validate_update_url("http://127.0.0.1:8080/releases", false).is_err());
         assert!(config::validate_update_url("http://127.0.0.1:8080/releases", true).is_ok());
 
         assert!(config::validate_release_notes_url(
-            "https://github.com/the-homemade/oxide-releases/releases/tag/v0.1.6"
+            "https://github.com/the-homemade/oxide/releases/tag/v0.1.6"
         )
         .is_ok());
         assert!(config::validate_release_notes_url("https://evil.example/tag/v0.1.6").is_err());

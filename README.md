@@ -154,7 +154,7 @@ Oxide includes a built-in updater so you can upgrade to new releases without rei
 
 ### How it works
 
-1. **Checking for updates.** Oxide checks the public release feed (`the-homemade/oxide-releases`) shortly after startup and roughly every 6 hours while running. You can also check on demand in `oxide://settings` under **General > Updates**.
+1. **Checking for updates.** Oxide checks the public release feed (`the-homemade/oxide`) shortly after startup and roughly every 6 hours while running. You can also check on demand in `oxide://settings` under **General > Updates**.
 2. **Release channels.** Choose between **Beta** (default while Oxide is in beta; includes prereleases) and **Stable** (stable releases only). Downgrades and equal versions are always rejected.
 3. **Cryptographic verification.** Every release includes an `update-manifest.json` and detached Ed25519 `.sig` files. Before installing anything, Oxide verifies the Ed25519 signature of `update-manifest.json` against the public key embedded in the binary, downloads the matching platform artifact over HTTPS only, and verifies both its SHA-256 checksum and its Ed25519 signature.
 4. **In-place installation.**
@@ -165,7 +165,7 @@ Oxide includes a built-in updater so you can upgrade to new releases without rei
 
 ### Privacy
 
-The only network request made by the updater is to GitHub's public releases endpoint (`https://api.github.com/repos/the-homemade/oxide-releases/releases`) and the signed release assets hosted there. Oxide sends only a plain `User-Agent: Oxide/<version>` header with no device IDs, cookies, tokens, or telemetry.
+The only network request made by the updater is to GitHub's public releases endpoint (`https://api.github.com/repos/the-homemade/oxide/releases`) and the signed release assets hosted there. Oxide sends only a plain `User-Agent: Oxide/<version>` header with no device IDs, cookies, tokens, or telemetry.
 
 ### Turning automatic checks off
 

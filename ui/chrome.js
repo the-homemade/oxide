@@ -2357,7 +2357,7 @@
         '<option value="beta"' + ((s.updateChannel || "beta") === "beta" ? " selected" : "") + ">Beta (includes prereleases)</option>" +
         '<option value="stable"' + (s.updateChannel === "stable" ? " selected" : "") + ">Stable</option>" +
         "</select>") +
-      '<p class="update-disclosure">Privacy note: the only network request made by the updater is to GitHub&#39;s public releases endpoint (the-homemade/oxide-releases) with a plain Oxide/&lt;version&gt; User-Agent and no identifiers or telemetry. Every update is verified against an embedded Ed25519 public key and SHA-256 checksum before installing.</p>' +
+      '<p class="update-disclosure">Privacy note: the only network request made by the updater is to GitHub&#39;s public releases endpoint (the-homemade/oxide) with a plain Oxide/&lt;version&gt; User-Agent and no identifiers or telemetry. Every update is verified against an embedded Ed25519 public key and SHA-256 checksum before installing.</p>' +
       "</div>";
   }
   function renderUpdateUi() {
