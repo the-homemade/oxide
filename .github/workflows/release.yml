@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -11,6 +13,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned WiX Toolset version used to build the Windows .msi.
+  WIX_VERSION: "5.0.2"
 
 jobs:
   build-windows:
@@ -78,18 +82,75 @@ jobs:
           $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
           "$zipHash  $name.zip" | Set-Content -Path (Join-Path "dist" "SHA256SUMS-windows-x86_64.txt") -Encoding ascii
 
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          wix extension add --global WixToolset.UI.wixext/$env:WIX_VERSION
+          wix --version
+
+      - name: Build MSI installer
+        shell: pwsh
+        run: |
+          $name = "oxide-browser-$env:VERSION-windows-x86_64"
+          $stage = Join-Path "dist" "msi-stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "target/${{ matrix.target }}/release/oxide-browser.exe" $stage
+          Copy-Item "README.md" $stage
+          Copy-Item "LICENSE" $stage
+          Copy-Item -Recurse "ui" (Join-Path $stage "ui")
+          Copy-Item -Recurse "assets" (Join-Path $stage "assets")
+
+          # MSI ProductVersion is numeric (major.minor.build); drop any pre-release suffix.
+          $msiVersion = ($env:VERSION -split '[-+]')[0]
+          if ($msiVersion -notmatch '^\d+(\.\d+){0,3}$') { throw "Version '$env:VERSION' is not usable as an MSI version" }
+
+          if (-not (Test-Path (Join-Path $stage "oxide-browser.exe"))) { throw "MSI staging folder is missing oxide-browser.exe" }
+          # WiX resolves a relative Files Include against the .wxs folder, not the
+          # working directory, so pass the staging folder as an absolute path.
+          $stageAbs = (Resolve-Path $stage).Path
+
+          $msi = Join-Path "dist" "$name.msi"
+          # -wx turns warnings (such as WIX8601, a missing harvest folder) into errors.
+          wix build packaging/windows/oxide.wxs `
+            -arch x64 `
+            -ext WixToolset.UI.wixext `
+            -wx `
+            -d "Version=$msiVersion" `
+            -d "StageDir=$stageAbs" `
+            -o $msi
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+
+          # The MSI must carry the whole staged payload. WiX only warns when the
+          # harvest folder is missing, which would ship an installer with no files.
+          $staged = @(Get-ChildItem -Path $stage -Recurse -File)
+          $stagedBytes = ($staged | Measure-Object -Property Length -Sum).Sum
+          $msiBytes = (Get-Item $msi).Length
+          Write-Host "Staged $($staged.Count) files ($stagedBytes bytes); MSI is $msiBytes bytes"
+          if ($staged.Count -lt 1 -or $msiBytes -lt ($stagedBytes * 0.2)) {
+            throw "MSI looks incomplete: $msiBytes bytes for $stagedBytes bytes of staged files"
+          }
+
+          $msiHash = (Get-FileHash -Algorithm SHA256 -Path $msi).Hash.ToLowerInvariant()
+          Add-Content -Path (Join-Path "dist" "SHA256SUMS-windows-x86_64.txt") -Value "$msiHash  $name.msi" -Encoding ascii
+          Get-Item $msi | Format-List Name, Length
+          Get-Content (Join-Path "dist" "SHA256SUMS-windows-x86_64.txt")
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: oxide-browser-windows-x86_64
           path: |
             dist/oxide-browser-*-windows-x86_64.zip
+            dist/oxide-browser-*-windows-x86_64.msi
             dist/SHA256SUMS-windows-x86_64.txt
           if-no-files-found: error
 
   build-linux:
     name: Linux release (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     strategy:
       matrix:
         include:
@@ -106,7 +167,8 @@ jobs:
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
             libsoup-3.0-dev \
-            libjavascriptcoregtk-4.1-dev
+            libjavascriptcoregtk-4.1-dev \
+            dpkg-dev
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -159,18 +221,63 @@ jobs:
             sha256sum "${name}.tar.gz" > SHA256SUMS-linux-x86_64.txt
           )
 
+      - name: Install cargo-deb and cargo-generate-rpm
+        run: |
+          cargo install cargo-deb --locked --version 3.8.0
+          cargo install cargo-generate-rpm --locked --version 0.21.1
+
+      - name: Build deb and rpm packages
+        run: |
+          name="oxide-browser-${VERSION}-linux-x86_64"
+          mkdir -p dist
+
+          cargo deb --no-build --locked --target ${{ matrix.target }} \
+            --output "dist/${name}.deb"
+          cargo generate-rpm --target ${{ matrix.target }} \
+            --output "dist/${name}.rpm"
+
+          dpkg-deb --info "dist/${name}.deb"
+          dpkg-deb --contents "dist/${name}.deb"
+
+          (
+            cd dist
+            sha256sum "${name}.deb" "${name}.rpm" >> SHA256SUMS-linux-x86_64.txt
+            cat SHA256SUMS-linux-x86_64.txt
+          )
+
+      - name: Smoke test the deb package
+        run: |
+          name="oxide-browser-${VERSION}-linux-x86_64"
+          sudo apt-get install -y "./dist/${name}.deb" xvfb desktop-file-utils
+          test -x /usr/bin/oxide-browser
+          test -f /opt/oxide-browser/ui/index.html
+          desktop-file-validate /usr/share/applications/oxide-browser.desktop
+          # Start the installed browser from an unrelated directory and make sure
+          # it finds its UI instead of warning that ui/index.html is missing.
+          cd /tmp
+          OXIDE_LOG=debug timeout 20 xvfb-run -a oxide-browser > /tmp/oxide-smoke.log 2>&1 || true
+          cat /tmp/oxide-smoke.log
+          if grep -q "ui/index.html not found" /tmp/oxide-smoke.log; then
+            echo "Installed browser could not find its UI files" >&2
+            exit 1
+          fi
+          grep -q "starting" /tmp/oxide-smoke.log
+          sudo apt-get remove -y oxide-browser
+
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
           name: oxide-browser-linux-x86_64
           path: |
             dist/oxide-browser-*-linux-x86_64.tar.gz
+            dist/oxide-browser-*-linux-x86_64.deb
+            dist/oxide-browser-*-linux-x86_64.rpm
             dist/SHA256SUMS-linux-x86_64.txt
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     permissions:
@@ -191,17 +298,65 @@ jobs:
       - name: Write combined checksums
         run: |
           cd dist
-          sha256sum oxide-browser-*-windows-x86_64.zip oxide-browser-*-linux-x86_64.tar.gz > SHA256SUMS.txt
+          ls -la
+          sha256sum \
+            oxide-browser-*-windows-x86_64.zip \
+            oxide-browser-*-windows-x86_64.msi \
+            oxide-browser-*-linux-x86_64.tar.gz \
+            oxide-browser-*-linux-x86_64.deb \
+            oxide-browser-*-linux-x86_64.rpm \
+            > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Decide whether this is a prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          prerelease=false
+          reason="stable release"
+
+          # A semver prerelease id in the tag, e.g. v0.2.0-beta.1.
+          if [[ "${version}" == *-* ]]; then
+            prerelease=true
+            reason="tag ${tag} has a prerelease id"
+          fi
+
+          # Betas so far are tagged vX.Y.Z with no prerelease id, but the
+          # annotated tag message says "(Beta)", e.g. "Oxide Browser v0.1.6 (Beta)".
+          message=""
+          obj_type="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.type')"
+          if [[ "${obj_type}" == "tag" ]]; then
+            obj_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.sha')"
+            message="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}" --jq '.message')"
+          fi
+          echo "Tag ${tag} is a ${obj_type} object"
+          if grep -qi 'beta' <<< "${message}"; then
+            prerelease=true
+            reason="annotated tag message mentions beta"
+          fi
+
+          echo "PRERELEASE=${prerelease}" >> "${GITHUB_ENV}"
+          echo "Prerelease: ${prerelease} (${reason})"
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          flags=()
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            # Betas are published as prereleases and must never become Latest.
+            flags+=(--prerelease --latest=false)
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             dist/oxide-browser-*-windows-x86_64.zip \
+            dist/oxide-browser-*-windows-x86_64.msi \
             dist/oxide-browser-*-linux-x86_64.tar.gz \
+            dist/oxide-browser-*-linux-x86_64.deb \
+            dist/oxide-browser-*-linux-x86_64.rpm \
             dist/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
-            --generate-notes
+            --generate-notes \
+            "${flags[@]}"

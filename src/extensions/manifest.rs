@@ -123,11 +123,28 @@ impl ExtensionManifest {
         out
     }
 
-    pub fn icon_path(&self) -> Option<&str> {
-        if let Some((_, path)) = self.icons.iter().max_by_key(|(s, _)| *s) {
-            return Some(path.as_str());
+    /// Icon paths for a display size, starting with the smallest icon that is
+    /// at least twice that size. Remaining icons are fallbacks.
+    pub fn icon_candidates(&self, display_size: u32) -> Vec<String> {
+        let mut icons = self.icons.clone();
+        if icons.is_empty() {
+            let action = self.raw.get("action")
+                .or_else(|| self.raw.get("browser_action"))
+                .or_else(|| self.raw.get("page_action"));
+            icons = parse_icons(action.and_then(|a| a.get("default_icon")));
+            if icons.is_empty() {
+                return self.action_default_icon.iter().cloned().collect();
+            }
         }
-        self.action_default_icon.as_deref()
+        let target = display_size.saturating_mul(2);
+        icons.sort_by_key(|(size, _)| {
+            if *size >= target {
+                (false, *size)
+            } else {
+                (true, u32::MAX - *size)
+            }
+        });
+        icons.into_iter().map(|(_, path)| path).collect()
     }
 }
 
@@ -566,6 +583,32 @@ mod tests {
             assert!(parse_manifest_str(&json, &dir).is_err(), "{bad} should be rejected");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selects_smallest_icon_at_twice_display_size() {
+        let dir = temp_dir("icon-selection");
+        let parse = |json: &str| parse_manifest_str(json, &dir).unwrap();
+        let m = parse(r#"{"manifest_version":3,"name":"Icons","version":"1",
+            "icons":{"128":"128.png","48":"48.png","16":"16.png","32":"32.png"}}"#);
+        assert_eq!(m.icon_candidates(16)[0], "32.png");
+        assert_eq!(m.icon_candidates(20), vec!["48.png", "128.png", "32.png", "16.png"]);
+        assert_eq!(m.icon_candidates(32)[0], "128.png");
+
+        let small = parse(r#"{"manifest_version":3,"name":"Icons","version":"1",
+            "icons":{"16":"16.png","48":"48.png"}}"#);
+        assert_eq!(small.icon_candidates(32)[0], "48.png");
+
+        let action = parse(r#"{"manifest_version":2,"name":"Icons","version":"1",
+            "browser_action":{"default_icon":{"19":"/19.png","48":"/48.png","128":"/128.png"}}}"#);
+        assert_eq!(action.icon_candidates(20)[0], "48.png");
+        assert_eq!(action.icon_candidates(32)[0], "128.png");
+
+        let single = parse(r#"{"manifest_version":3,"name":"Icons","version":"1",
+            "action":{"default_icon":"icon.svg"}}"#);
+        assert_eq!(single.icon_candidates(20), vec!["icon.svg"]);
+        let none = parse(r#"{"manifest_version":3,"name":"Icons","version":"1"}"#);
+        assert!(none.icon_candidates(20).is_empty());
     }
 
     #[test]

@@ -292,18 +292,39 @@ input:focus, input:focus-visible { outline: none; }
 .shield-btn.off { color: var(--muted); }
 .ext-pinned { display: flex; align-items: center; gap: 2px; }
 .ext-pinned .tool-btn { width: 30px; height: 30px; }
-.ext-pinned img, .ext-icon img, .ext-card-icon img { width: 18px; height: 18px; border-radius: 4px; }
+.extension-icon-img, .extension-icon-fallback {
+  display: block; width: 20px; height: 20px; max-width: 100%; max-height: 100%;
+  object-fit: contain; flex: none;
+}
+.extension-icon-img { border-radius: 4px; }
+.ext-pinned .extension-icon-img, .ext-pinned .extension-icon-fallback,
+.ext-icon .extension-icon-img, .ext-icon .extension-icon-fallback { width: 18px; height: 18px; }
 .ext-pinned .badge, .ext-icon .badge {
   position: absolute; top: 0; right: -2px; min-width: 14px; height: 14px; padding: 0 3px;
   border-radius: 7px; background: var(--accent); color: #1E1510; font-size: 9px; font-weight: 700; line-height: 14px; text-align: center;
 }
-.ext-pop-row { display: flex; align-items: center; gap: 8px; padding: 8px 6px; border-radius: 8px; }
+/* The floating popup copies this panel under data-panel rather than its original id. */
+#extensions-pop, #popup-root .popover[data-panel="extensions-pop"] {
+  width: 320px; max-width: 100%; max-height: 520px;
+  overflow: hidden;
+}
+#extensions-pop-body {
+  max-height: 400px;
+  overflow-x: hidden; overflow-y: auto;
+}
+.ext-pop-row { display: flex; align-items: center; gap: 8px; padding: 8px 6px; border-radius: 8px; overflow: hidden; }
+.ext-pop-row .tool-btn {
+  flex: none; grid-template-columns: minmax(0, 1fr); overflow: hidden;
+}
+.ext-pop-row .extension-icon-img, .ext-pop-row .extension-icon-fallback { width: 20px; height: 20px; }
+
 .ext-pop-row:hover { background: var(--hover); }
-.ext-pop-row .ext-name { flex: 1; min-width: 0; font-size: 13px; }
+.ext-pop-row .ext-name { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; overflow-wrap: anywhere; }
+.ext-card-head > div:last-child { min-width: 0; overflow-wrap: anywhere; }
 .ext-card { display: flex; flex-direction: column; gap: 10px; }
 .ext-card-head { display: flex; align-items: flex-start; gap: 12px; }
 .ext-card-icon { width: 36px; height: 36px; border-radius: 10px; background: var(--surface-2); display: grid; place-items: center; flex: none; }
-.ext-card-icon img { width: 24px; height: 24px; }
+.ext-card-icon .extension-icon-img, .ext-card-icon .extension-icon-fallback { width: 32px; height: 32px; }
 .ext-card-title { font-weight: 600; }
 .ext-card-meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .ext-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
