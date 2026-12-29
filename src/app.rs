@@ -336,6 +336,8 @@ pub struct App {
     /// download was still running. It replaces the earlier one, whose result
     /// is dropped, and starts when that download finishes.
     store_install_queued: Option<(WindowId, u64, String, &'static str)>,
+    /// The in-flight store download was cancelled explicitly by the user.
+    store_install_cancelled: bool,
     adblock_persist: bool,
     /// Monotonic token for custom page context menus.
     page_menu_token: u64,
@@ -364,6 +366,27 @@ struct PendingPageMenu {
 /// navigation generation is now `current`.
 fn page_menu_document_unchanged(opened: u64, current: u64) -> bool {
     opened == current
+}
+
+/// Chrome renders page menus asynchronously. A refresh that was sent before
+/// chrome learned that navigation dismissed the menu must not reopen it.
+fn page_menu_popup_allowed(payload: &Value, current: Option<u64>) -> bool {
+    if let Some(token) = payload.get("page_menu_token") {
+        return token.as_u64().is_some_and(|t| Some(t) == current);
+    }
+    // A page-menu panel without a token cannot be tied to a live menu.
+    let has_page_menu = payload
+        .get("panels")
+        .and_then(Value::as_array)
+        .is_some_and(|panels| {
+            panels.iter().any(|p| {
+                p.get("id").and_then(Value::as_str) == Some("ctx-menu")
+                    && p.get("className")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.split_whitespace().any(|c| c == "page-ctx"))
+            })
+        });
+    !has_page_menu
 }
 
 /// A "View page source" request waiting for the page HTML.
@@ -661,6 +684,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
         store_install_generation: 0,
         store_download_origin: None,
         store_install_queued: None,
+        store_install_cancelled: false,
         adblock_persist: !start_private,
     };
 
@@ -783,6 +807,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
                             }
                         }
                         WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                            app.reposition_toast_popup(window_id);
                             app.dismiss_toolbar_popup(window_id);
                             if let Some(w) = app.windows.get(&window_id) {
                                 let cfg = w.config(&app.shared.config).clone();
@@ -790,6 +815,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
                             }
                         }
                         WindowEvent::Moved(_) => {
+                            app.reposition_toast_popup(window_id);
                             app.dismiss_toolbar_popup(window_id);
                         }
                         WindowEvent::Focused(false) => {
@@ -1397,13 +1423,13 @@ impl App {
             .windows
             .get(&wid)
             .and_then(|w| w.popup.as_ref())
-            .map(|p| p.visible)
+            .map(|p| p.visible && !p.toast)
             .unwrap_or(false);
         if let Some(w) = self.windows.get_mut(&wid) {
             w.overlay = false;
             w.overlay_full = false;
             w.overlay_opened_at = None;
-            if let Some(popup) = w.popup.as_mut() {
+            if let Some(popup) = w.popup.as_mut().filter(|p| !p.is_toast_visible()) {
                 popup.hide();
                 popup.eval(&popup::popup_event_script(&json!({"event":"PopupClear"})));
             }
@@ -1867,6 +1893,9 @@ impl App {
             }
             HostEvent::ExtIpc { window, ext_id, body } => {
                 self.on_ext_ipc(target, window, &ext_id, &body);
+            }
+            HostEvent::PageNavigation { window, tab } => {
+                self.note_tab_navigation(window, tab);
             }
             HostEvent::PageLoad { window, tab, started, url } => {
                 let Some(w) = self.windows.get_mut(&window) else { return };
@@ -2651,8 +2680,15 @@ impl App {
                     self.show_internal(wid, tab, page, true);
                 }
             }
-            IpcCommand::SetChromeOverlay { open, height, full } => {
+            IpcCommand::SetChromeOverlay { open, height, full, page_menu_token } => {
                 if let Some(w) = self.windows.get_mut(&wid) {
+                    if open {
+                        if let Some(token) = page_menu_token {
+                            if w.page_menu.as_ref().map(|m| m.token) != Some(token) {
+                                return;
+                            }
+                        }
+                    }
                     let was_open = w.overlay;
                     w.overlay = open;
                     if open {
@@ -2666,7 +2702,7 @@ impl App {
                     } else {
                         w.overlay_full = false;
                         w.overlay_opened_at = None;
-                        if let Some(popup) = w.popup.as_mut() {
+                        if let Some(popup) = w.popup.as_mut().filter(|p| !p.is_toast_visible()) {
                             popup.hide();
                             popup.eval(&popup::popup_event_script(&json!({"event":"PopupClear"})));
                         }
@@ -4525,6 +4561,14 @@ impl App {
         }
     }
 
+    fn install_error(&mut self, wid: WindowId, reason: &str) {
+        let message = extension_install_error_message(reason);
+        tracing::warn!(%message, "extension install failed");
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ChromeEvent::ExtensionInstallError { message });
+        }
+    }
+
     fn send_extensions(&mut self, wid: WindowId) {
         let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
         let mut extensions = self.shared.extensions.ui_list();
@@ -4729,7 +4773,7 @@ impl App {
     ) {
         let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(true);
         if private {
-            self.toast(wid, "Extensions cannot be installed from a private window");
+            self.install_error(wid, "Extensions cannot be installed from a private window");
             return;
         }
         let prepared = if sentinel_store.is_some() {
@@ -4769,8 +4813,24 @@ impl App {
                         sentinel_store,
                     ));
                 }
+                let detail = report
+                    .findings
+                    .iter()
+                    .find(|f| f.severity == crate::extensions::scanner::ScanSeverity::Blocked)
+                    .map(|f| {
+                        if f.detail.is_empty() {
+                            f.rule.clone()
+                        } else {
+                            format!("{} ({})", f.rule, f.detail)
+                        }
+                    })
+                    .unwrap_or_else(|| "the security scan rejected this extension".to_string());
+                self.install_error(
+                    wid,
+                    &format!("Security scan blocked this extension: {detail}"),
+                );
             }
-            Err(e) => self.toast(wid, &e),
+            Err(e) => self.install_error(wid, &e),
         }
     }
 
@@ -4820,7 +4880,20 @@ impl App {
                 tracing::debug!("ignored store install sentinel");
             }
             StoreInstallRequest::RejectedPrivate => {
-                self.toast(wid, "Extensions cannot be installed from a private window");
+                self.install_error(wid, "Extensions cannot be installed from a private window");
+            }
+            StoreInstallRequest::Duplicate => {
+                if self.extension_store_downloading.load(Ordering::Acquire)
+                    || self.store_install_queued.is_some()
+                    || self.shared.extensions.has_pending_install()
+                {
+                    self.toast(wid, "An install is already in progress");
+                } else {
+                    self.toast(
+                        wid,
+                        "Please wait a moment before trying to install this extension again",
+                    );
+                }
             }
             StoreInstallRequest::Install { url, store } => {
                 if self.install_extension_from_store(wid, &url, Some(store), Some(tab)) {
@@ -4850,6 +4923,7 @@ impl App {
         }
         if sentinel_store.is_some() && self.shared.extensions.has_pending_install() {
             tracing::debug!("ignored store install sentinel while a review is open");
+            self.toast(wid, "An install is already in progress");
             return false;
         }
         let target = match crate::extensions::store::parse_store_url(url) {
@@ -4875,14 +4949,16 @@ impl App {
             ) {
                 self.store_install_generation =
                     self.store_install_generation.wrapping_add(1);
+                self.store_install_cancelled = false;
                 self.store_install_queued = Some((wid, tab, url.to_string(), store));
                 self.show_install_checking(wid, store);
                 return true;
             }
-            self.toast(wid, "An extension download is already in progress");
+            self.toast(wid, "An install is already in progress");
             return false;
         }
         self.store_install_generation = self.store_install_generation.wrapping_add(1);
+        self.store_install_cancelled = false;
         self.store_install_queued = None;
         self.store_download_origin = sentinel_tab.map(|tab| (tab, url.to_string()));
         self.store_download_sentinel = sentinel_store;
@@ -4923,7 +4999,7 @@ impl App {
             self.extension_store_downloading
                 .store(false, Ordering::Release);
             tracing::warn!(error = %e, "could not start extension download thread");
-            self.toast(wid, "Could not start the extension download");
+            self.install_error(wid, &format!("Could not start the extension download: {e}"));
             self.store_download_sentinel = None;
             self.dismiss_install_checking();
             return false;
@@ -4937,7 +5013,7 @@ impl App {
         // Only the newest request keeps a "Checking…" modal.
         for (id, w) in self.windows.iter_mut() {
             if *id != wid {
-                w.emit(ChromeEvent::ExtensionInstallCheckingDone);
+                w.emit(ChromeEvent::ExtensionInstallSuperseded);
             }
         }
         if let Some(w) = self.windows.get_mut(&wid) {
@@ -4971,6 +5047,7 @@ impl App {
             self.store_download_sentinel,
         ) {
             self.store_install_generation = self.store_install_generation.wrapping_add(1);
+            self.store_install_cancelled = true;
             self.store_install_queued = None;
             self.dismiss_install_checking();
         } else if !downloading {
@@ -5025,6 +5102,7 @@ impl App {
             .store(false, Ordering::Release);
         let sentinel_store = self.store_download_sentinel.take();
         let origin = self.store_download_origin.take();
+        let cancelled = std::mem::take(&mut self.store_install_cancelled);
         if generation != self.store_install_generation {
             // Superseded by a newer install request, or cancelled by the user.
             tracing::debug!("dropped superseded or cancelled store download");
@@ -5032,14 +5110,24 @@ impl App {
                 crate::extensions::store::remove_download(p);
             }
             // A queued request replaces the previous modal with its own.
+            let had_queued = self.store_install_queued.is_some();
+            let queued_window = self.store_install_queued.as_ref().map(|q| q.0);
             if !self.start_queued_store_install() {
                 self.dismiss_install_checking();
+                if !cancelled {
+                    let reason = if had_queued {
+                        "The queued extension install could not start. Try adding the extension again."
+                    } else {
+                        "The extension install stopped because this download is no longer current. Try adding the extension again."
+                    };
+                    let target = queued_window.unwrap_or(wid);
+                    self.install_error(target, reason);
+                }
             }
             return;
         }
         self.store_install_queued = None;
-        if let (Some(store), Some((tab, url))) = (sentinel_store, origin.as_ref()) {
-            let _ = store;
+        if let (Some(_store), Some((tab, url))) = (sentinel_store, origin.as_ref()) {
             if self.windows.contains_key(&wid)
                 && !self.store_download_origin_still_current(wid, *tab, url)
             {
@@ -5048,6 +5136,32 @@ impl App {
                     crate::extensions::store::remove_download(p);
                 }
                 self.dismiss_install_checking();
+                let reason = match &result {
+                    Err(e) => format!(
+                        "{e}. The tab also left the store page or started navigating; return to the extension and try again."
+                    ),
+                    Ok(_) => {
+                        let reason = if self
+                            .windows
+                            .get(&wid)
+                            .and_then(|w| w.tabs.get(*tab))
+                            .is_none()
+                        {
+                            "The tab was closed while the extension was downloading."
+                        } else if self
+                            .windows
+                            .get(&wid)
+                            .and_then(|w| w.tabs.get(*tab))
+                            .is_some_and(|t| t.sentinel_committed_url().is_none())
+                        {
+                            "The tab started navigating while the extension was downloading. Return to the store page and try again."
+                        } else {
+                            "The tab left this extension's store page while it was downloading. Return to the store page and try again."
+                        };
+                        reason.to_string()
+                    }
+                };
+                self.install_error(wid, &reason);
                 return;
             }
         }
@@ -5055,9 +5169,7 @@ impl App {
             Ok(p) => p,
             Err(e) => {
                 self.dismiss_install_checking();
-                if self.windows.contains_key(&wid) {
-                    self.toast(wid, &e);
-                }
+                self.install_error(wid, &e);
                 return;
             }
         };
@@ -5067,6 +5179,10 @@ impl App {
             // A review opened while this sentinel download ran; never replace it.
             tracing::debug!("dropped sentinel store download while a review is open");
             self.dismiss_install_checking();
+            self.install_error(
+                wid,
+                "Another extension is waiting for review. Finish or cancel that review, then try again.",
+            );
         } else if target_ok {
             // Close "Checking…" before the review (or result) is delivered.
             self.dismiss_install_checking();
@@ -5074,7 +5190,7 @@ impl App {
         } else {
             self.dismiss_install_checking();
             if self.windows.contains_key(&wid) {
-                self.toast(wid, "Extensions cannot be installed from a private window");
+                self.install_error(wid, "Extensions cannot be installed from a private window");
             }
         }
         // prepare_install stages its own copy, so the temp download is no
@@ -5105,7 +5221,13 @@ impl App {
                 self.toast(wid, "Extension installed");
             }
             Ok(None) => {}
-            Err(e) => self.toast(wid, &e),
+            Err(e) => {
+                if accept {
+                    self.install_error(wid, &e);
+                } else {
+                    self.toast(wid, &e);
+                }
+            }
         }
     }
 
@@ -5435,6 +5557,18 @@ impl App {
         }
     }
 
+    /// Hide a native toast when its parent moves; chrome restores it at the new position.
+    fn reposition_toast_popup(&mut self, wid: WindowId) {
+        if let Some(w) = self.windows.get_mut(&wid) {
+            if w.popup.as_ref().is_some_and(|p| p.is_toast_visible()) {
+                if let Some(popup) = w.popup.as_mut() {
+                    popup.hide();
+                }
+                w.emit(ChromeEvent::ChromeToastRefresh);
+            }
+        }
+    }
+
     fn parent_for_popup(&self, id: WindowId) -> Option<WindowId> {
         self.windows.iter().find_map(|(wid, w)| {
             w.popup
@@ -5528,10 +5662,39 @@ impl App {
     ) {
         let mut parsed: Value = serde_json::from_str(payload).unwrap_or(json!({}));
         if let Some(w) = self.windows.get_mut(&wid) {
-            w.overlay = true;
-            w.overlay_full = false;
-            if w.overlay_opened_at.is_none() {
-                w.overlay_opened_at = Some(Instant::now());
+            let toast = parsed
+                .get("toast")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if toast {
+                // A menu owns the shared popup. Full overlays render the toast in chrome.
+                if w.overlay {
+                    return;
+                }
+                if w.popup.is_none() {
+                    w.emit(ChromeEvent::ChromeToastFallback);
+                    return;
+                }
+                if w.host.window.is_minimized() {
+                    return;
+                }
+            }
+            let current = w.page_menu.as_ref().and_then(|m| {
+                w.tabs
+                    .get(m.tab)
+                    .filter(|t| page_menu_document_unchanged(m.nav_generation, t.nav_generation))
+                    .map(|_| m.token)
+            });
+            if !page_menu_popup_allowed(&parsed, current) {
+                tracing::debug!("ignored stale page context menu popup");
+                return;
+            }
+            if !toast {
+                w.overlay = true;
+                w.overlay_full = false;
+                if w.overlay_opened_at.is_none() {
+                    w.overlay_opened_at = Some(Instant::now());
+                }
             }
             if let Some(d) = parsed.get("dpr").and_then(|v| v.as_f64()).filter(|d| d.is_finite() && *d > 0.0 && *d <= 16.0) {
                 w.chrome_dpr = Some(d);
@@ -5586,10 +5749,12 @@ impl App {
                 "payload": parsed,
             }));
             if let Some(popup) = w.popup.as_mut() {
-                popup.show_screen(placed.screen, scale, script);
+                popup.show_screen_with_mode(placed.screen, scale, script, toast);
             }
-            let cfg = w.config(&self.shared.config).clone();
-            w.relayout(&cfg);
+            if !toast {
+                let cfg = w.config(&self.shared.config).clone();
+                w.relayout(&cfg);
+            }
         }
     }
 
@@ -5601,6 +5766,21 @@ impl App {
                     if let Some(popup) = w.popup.as_mut() {
                         popup.mark_ready();
                     }
+                }
+            }
+            PopupIpcCommand::PopupDismiss
+                if self
+                    .windows
+                    .get(&wid)
+                    .and_then(|w| w.popup.as_ref())
+                    .is_some_and(|p| p.is_toast_visible()) =>
+            {
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    if let Some(popup) = w.popup.as_mut() {
+                        popup.hide();
+                        popup.eval(&popup::popup_event_script(&json!({"event":"PopupClear"})));
+                    }
+                    w.emit(ChromeEvent::ChromeToastDismissed);
                 }
             }
             PopupIpcCommand::PopupDismiss => self.dismiss_chrome_overlays(wid),
@@ -5619,6 +5799,15 @@ fn parse_script_json(result: &str) -> Value {
         Ok(Value::String(s)) => serde_json::from_str(&s).unwrap_or(json!({})),
         Ok(v) => v,
         Err(_) => json!({}),
+    }
+}
+
+fn extension_install_error_message(reason: &str) -> String {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        "Could not install the extension: an unknown error occurred. Try again.".to_string()
+    } else {
+        format!("Could not install the extension: {reason}")
     }
 }
 
@@ -5838,6 +6027,45 @@ mod tests {
         assert!(page_menu_document_unchanged(3, 3));
         // Any navigation start/commit or browser-initiated load bumps it.
         assert!(!page_menu_document_unchanged(3, 4));
+    }
+
+    #[test]
+    fn stale_page_menu_popups_are_rejected() {
+        let menu = json!({
+            "page_menu_token": 4,
+            "panels": [{"id": "ctx-menu", "className": "popover menu ctx page-ctx"}]
+        });
+        assert!(page_menu_popup_allowed(&menu, Some(4)));
+        assert!(!page_menu_popup_allowed(&menu, None));
+        assert!(!page_menu_popup_allowed(&menu, Some(5)));
+        let untagged = json!({
+            "panels": [{"id": "ctx-menu", "className": "popover menu ctx page-ctx"}]
+        });
+        assert!(!page_menu_popup_allowed(&untagged, Some(4)));
+        let toolbar = json!({"panels": [{"id": "menu-pop", "className": "popover"}]});
+        assert!(page_menu_popup_allowed(&toolbar, None));
+        let tab_menu = json!({
+            "panels": [{"id": "ctx-menu", "className": "popover menu ctx"}]
+        });
+        assert!(page_menu_popup_allowed(&tab_menu, None));
+
+        let src = include_str!("../ui/chrome.js");
+        assert!(src.contains("page_menu_token: pageMenuToken"));
+        assert!(src.contains("msg.page_menu_token = p.page_menu_token"));
+    }
+
+    #[test]
+    fn every_top_level_navigation_invalidates_page_menus() {
+        let src = include_str!("app.rs");
+        let start = src.find("HostEvent::PageNavigation { window, tab } =>").unwrap();
+        let end = src[start..].find("HostEvent::TitleChanged").unwrap() + start;
+        let block = &src[start..end];
+        assert!(block.contains("self.note_tab_navigation(window, tab);"));
+        assert!(block.contains("HostEvent::PageLoad { window, tab, started, url }"));
+        assert!(block.contains("t.bump_nav_generation();"));
+        assert!(block.contains("self.dismiss_page_menu_for_navigation(window, tab);"));
+        let web = include_str!("webview.rs");
+        assert!(web.contains("platform::attach_tab_navigation(&view, window_id, tab, sink.clone());"));
     }
 
     #[test]

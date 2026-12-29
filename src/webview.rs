@@ -440,6 +440,10 @@ pub enum HostEvent {
     /// IPC from an isolated extension action popup. `ext_id` is bound in Rust.
     ExtIpc { window: WindowId, ext_id: String, body: String },
     PageLoad { window: WindowId, tab: u64, started: bool, url: String },
+    /// A top-level navigation began or changed the top-level URL without
+    /// loading a new document. Native signal only; tabs remain zero-IPC.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+    PageNavigation { window: WindowId, tab: u64 },
     TitleChanged { window: WindowId, tab: u64, title: String },
     Favicon { window: WindowId, tab: u64, href: String },
     /// A page asked to open a new window (target=_blank / window.open).
@@ -877,6 +881,7 @@ fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
         platform::attach_shortcuts(&view, window_id);
         platform::attach_tab_focus(&view, window_id, tab, sink.clone());
         platform::install_request_blocking(&view, tab, window_id, sink.clone(), hooks);
+        platform::attach_tab_navigation(&view, window_id, tab, sink.clone());
         platform::attach_tab_context_menu(&view, window_id, tab, sink);
         Ok(view)
     }
@@ -1305,12 +1310,39 @@ mod platform {
         // wry exposes no per-request hook on WebKitGTK; cosmetic filtering is applied after load.
     }
 
+    /// Reports native top-level navigations as soon as they start. wry's
+    /// page-load events only arrive when the new document commits.
+    pub fn attach_tab_navigation(view: &WebView, window: WindowId, tab: u64, sink: Arc<EventSink>) {
+        use webkit2gtk::{LoadEvent, WebViewExt};
+        let widget = view.webview();
+        let load_sink = sink.clone();
+        widget.connect_load_changed(move |_, event| {
+            if matches!(event, LoadEvent::Started | LoadEvent::Redirected) {
+                load_sink(HostEvent::PageNavigation { window, tab });
+            }
+        });
+        // Same-document navigations (History API and fragments) change only
+        // the URI and do not emit load-changed.
+        widget.connect_uri_notify(move |_| {
+            sink(HostEvent::PageNavigation { window, tab });
+        });
+    }
+
     /// Replaces the stock WebKitGTK context menu with the Oxide menu.
     pub fn attach_tab_context_menu(view: &WebView, window: WindowId, tab: u64, sink: Arc<EventSink>) {
         use webkit2gtk::{HitTestResultExt, WebViewExt};
         let widget = view.webview();
         let menu_widget = widget.clone();
         let menu_sink = sink.clone();
+        // Invalidate an asynchronous selection probe if the document navigates
+        // before the probe returns, so a menu from the old page cannot open.
+        let menu_epoch = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let epoch_for_load = menu_epoch.clone();
+        widget.connect_load_changed(move |_, event| {
+            if matches!(event, webkit2gtk::LoadEvent::Started | webkit2gtk::LoadEvent::Committed) {
+                epoch_for_load.set(epoch_for_load.get().wrapping_add(1));
+            }
+        });
         widget.connect_context_menu(move |wv, _menu, event, hit| {
             use javascriptcore::ValueExt;
             let (ox, oy) = menu_widget
@@ -1333,7 +1365,12 @@ mod platform {
             let x = ox as f64 + cx;
             let y = oy as f64 + cy;
             let probe_sink = menu_sink.clone();
+            let opened_epoch = menu_epoch.get();
+            let current_epoch = menu_epoch.clone();
             let emit = move |selection: String, probe_editable: bool| {
+                if current_epoch.get() != opened_epoch {
+                    return;
+                }
                 probe_sink(HostEvent::PageContextMenu {
                     window,
                     tab,
@@ -1630,6 +1667,41 @@ mod platform {
         }
     }
 
+    /// Reports native top-level navigations as soon as they start.
+    pub fn attach_tab_navigation(view: &WebView, window: WindowId, tab: u64, sink: Arc<EventSink>) {
+        use webview2_com::{NavigationStartingEventHandler, SourceChangedEventHandler};
+        let core = view.webview();
+        let nav_sink = sink.clone();
+        let starting = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut uri = windows::core::PWSTR::null();
+                // SAFETY: the event arguments are valid during this callback.
+                if unsafe { args.Uri(&mut uri) }.is_ok() {
+                    let uri = webview2_com::CoTaskMemPWSTR::from(uri).to_string();
+                    // The cancelled store-install sentinel is not a navigation.
+                    if crate::extensions::store::is_store_install_sentinel(&uri) {
+                        return Ok(());
+                    }
+                }
+            }
+            nav_sink(HostEvent::PageNavigation { window, tab });
+            Ok(())
+        }));
+        let changed = SourceChangedEventHandler::create(Box::new(move |_, _| {
+            sink(HostEvent::PageNavigation { window, tab });
+            Ok(())
+        }));
+        let mut token = 0i64;
+        // SAFETY: registering callbacks on the live WebView2 control on its UI thread.
+        if let Err(e) = unsafe { core.add_NavigationStarting(&starting, &mut token) } {
+            tracing::warn!(error = %e, "could not observe navigation starts");
+        }
+        // SAFETY: as above.
+        if let Err(e) = unsafe { core.add_SourceChanged(&changed, &mut token) } {
+            tracing::warn!(error = %e, "could not observe URL changes");
+        }
+    }
+
     /// Replaces the stock WebView2 (Edge) context menu with the Oxide menu.
     pub fn attach_tab_context_menu(view: &WebView, window: WindowId, tab: u64, sink: Arc<EventSink>) {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -1816,6 +1888,8 @@ mod platform {
     }
 
     pub fn attach_tab_context_menu(_view: &WebView, _window: WindowId, _tab: u64, _sink: Arc<EventSink>) {}
+
+    pub fn attach_tab_navigation(_view: &WebView, _window: WindowId, _tab: u64, _sink: Arc<EventSink>) {}
 }
 
 /// True when requests can be blocked before they load on this platform.

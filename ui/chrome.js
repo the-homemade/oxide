@@ -262,6 +262,7 @@
       case "chrome.layout": return sendCmd("SetChromeLayout", { top_height: p.height, sidebar_width: p.sidebarWidth || 0, dpr: window.devicePixelRatio || 1 });
       case "chrome.overlay": {
         const msg = { open: !!p.open };
+        if (p.open && p.page_menu_token != null) msg.page_menu_token = p.page_menu_token;
         if (p.open && p.full) msg.full = true;
         else if (p.open) {
           msg.full = false;
@@ -838,6 +839,7 @@
         return;
       case "OverlayClosed":
         closeChromeOverlays(false);
+        presentFloatingPopup();
         return;
       case "PopupUi":
         handlePopupUi(ev.payload || ev);
@@ -848,12 +850,14 @@
         renderExtensionsUi();
         break;
       case "ExtensionInstallReview":
+        clearInstallResultTimer();
         ui.storeInstallBusy = false;
         renderStoreInstallPill();
         installCheckingOpen = false;
         showExtensionInstallReview(ev);
         return;
       case "ExtensionInstallChecking":
+        clearInstallResultTimer();
         showInstallChecking(ev.store || "", Number(ev.generation) || 0);
         return;
       case "ExtensionInstallCheckingDone": {
@@ -862,17 +866,59 @@
         if (checking) {
           modalOnClose.finished = true;
           closeModal();
+          clearInstallResultTimer();
+          installResultTimer = setTimeout(() => {
+            installResultTimer = null;
+            installErrorToast("Could not install the extension: the check ended without a review or a result. Try again.");
+          }, 500);
         }
         return;
       }
+      case "ExtensionInstallSuperseded": {
+        const checking = modalOpen() && modalOnClose && modalOnClose.installChecking;
+        if (checking) {
+          modalOnClose.finished = true;
+          closeModal();
+          installErrorToast("Could not install the extension: a newer install started in another window.");
+        }
+        return;
+      }
+      case "ExtensionInstallError":
+        installErrorToast(ev.message);
+        return;
+      case "ChromeToastFallback":
+        toastFloatingUnavailable = true;
+        if (!$("#toast").hidden && $("#toast").classList.contains("toast-error") && !modalOpen()) {
+          const message = $("#toast").textContent;
+          hideToast();
+          openModal({
+            title: "Could not install the extension",
+            body: "<p>" + esc(message) + "</p>",
+            actions: [{ label: "Close", kind: "primary" }]
+          });
+        } else {
+          presentFloatingPopup();
+        }
+        return;
+      case "ChromeToastDismissed":
+        clearTimeout(toastTimer);
+        $("#toast").hidden = true;
+        lastPopupKey = "hidden";
+        return;
+      case "ChromeToastRefresh":
+        lastPopupKey = null;
+        presentFloatingPopup();
+        return;
       case "Toast":
-        if (ui.storeInstallBusy && !/^Downloading from /.test(ev.message || "")) { ui.storeInstallBusy = false; renderStoreInstallPill(); }
+        if (ev.message === "Extension installed") clearInstallResultTimer();
+        if (ui.storeInstallBusy && !/^Downloading from /.test(ev.message || "") && ev.message !== "An install is already in progress") { ui.storeInstallBusy = false; renderStoreInstallPill(); }
         toast(ev.message || "");
         return;
       case "Error":
+        clearInstallResultTimer();
         ui.themeSavePending = false;
         if (ui.storeInstallBusy) { ui.storeInstallBusy = false; renderStoreInstallPill(); }
-        toast(ev.message || "Something went wrong");
+        toast(ev.message || "Something went wrong", true);
         return;
       default: console.warn("[oxide] unknown event", name); return;
     }
@@ -1123,7 +1169,7 @@
     url = String(url || "").trim();
     if (!url) { toast("Paste a Chrome Web Store or Firefox Add-ons URL"); return; }
     if (state.private || !state.extensionsCanInstall) { toast("Extensions cannot be installed from a private window"); return; }
-    if (ui.storeInstallBusy) { toast("An extension download is already in progress"); return; }
+    if (ui.storeInstallBusy) { toast("An install is already in progress"); return; }
     ui.storeInstallBusy = true;
     renderStoreInstallPill();
     sendCmd("InstallExtensionFromStore", { url: url });
@@ -1460,6 +1506,10 @@
     const full = modalOpen() || ui.paletteOpen || ui.themeEditorOpen;
     const pop = popoverOpen();
     const open = full || pop;
+    const pageMenu = $("#ctx-menu");
+    if (!full && pageMenu && !pageMenu.hidden && pageMenu.classList.contains("page-ctx")) {
+      return { open, full, height: 0, page_menu_token: pageMenuToken };
+    }
     return { open, full, height: 0 };
   }
   function unionRect(a, b) {
@@ -1501,7 +1551,52 @@
     const theme = currentTheme();
     return {
       x, y, width, height,
-      payload: JSON.stringify({ theme: theme, panels: panels, inputs: inputs, dpr: window.devicePixelRatio || 1 })
+      payload: JSON.stringify(Object.assign(
+        { theme: theme, panels: panels, inputs: inputs, dpr: window.devicePixelRatio || 1 },
+        nodes.some((el) => el.id === "ctx-menu" && el.classList.contains("page-ctx"))
+          ? { page_menu_token: pageMenuToken } : {}
+      ))
+    };
+  }
+  let toastFloatingUnavailable = false;
+  function floatingToastSnapshot() {
+    const t = $("#toast");
+    if (!t || t.hidden) return null;
+    // Measure independently of the chrome toast's centered position.
+    const measure = document.createElement("div");
+    measure.className = "toast";
+    measure.style.cssText = "position:fixed;left:0;top:0;bottom:auto;transform:none;visibility:hidden;pointer-events:none;animation:none;width:auto;max-width:none;white-space:nowrap;";
+    measure.textContent = t.textContent;
+    document.body.appendChild(measure);
+    const natural = Math.ceil(measure.getBoundingClientRect().width) + 2;
+    const width = Math.max(32, Math.min(natural, 560, window.innerWidth - 40));
+    measure.style.width = width + "px";
+    measure.style.whiteSpace = "normal";
+    const height = Math.max(32, Math.ceil(measure.getBoundingClientRect().height) + 2);
+    measure.remove();
+    const pad = 0;
+    const left = sidebarWidth();
+    const available = Math.max(0, window.innerWidth - left);
+    return {
+      x: left + Math.max(8, (available - width) / 2) - pad,
+      y: chromeHeight() + 12 - pad,
+      width: width + pad * 2,
+      height: height + pad * 2,
+      payload: JSON.stringify({
+        toast: true,
+        theme: currentTheme(),
+        dpr: window.devicePixelRatio || 1,
+        panels: [{
+          id: "toast",
+          className: "toast floating-toast" + (t.classList.contains("toast-error") ? " toast-error" : ""),
+          html: esc(t.textContent),
+          left: pad,
+          top: pad,
+          width: width,
+          role: "status"
+        }],
+        inputs: []
+      })
     };
   }
   function presentFloatingPopup() {
@@ -1510,8 +1605,27 @@
       return;
     }
     const full = modalOpen() || ui.paletteOpen || ui.themeEditorOpen;
-    if (full || !popoverOpen()) {
+    const t = $("#toast");
+    const tab = activeTab();
+    const overWeb = !!(state.split || (tab && !isInternal(tab.url) && !(state.reader && state.reader.active)));
+    const toastOpen = !!(t && !t.hidden);
+    const menu = popoverOpen();
+    if (t) {
+      const inToolbar = toastOpen && !full && overWeb && (menu || toastFloatingUnavailable);
+      t.classList.remove("toast-toolbar");
+      if (inToolbar) t.classList.add("toast-toolbar");
+    }
+    if (full || !menu) {
       document.documentElement.classList.remove("popup-proxy");
+      if (!full && toastOpen && overWeb && !toastFloatingUnavailable) {
+        const snap = floatingToastSnapshot();
+        const key = snap.x + ":" + snap.y + ":" + snap.width + ":" + snap.height + ":" + snap.payload;
+        if (key !== lastPopupKey) {
+          lastPopupKey = key;
+          sendIpc("chrome.popup", snap);
+        }
+        return;
+      }
       if (lastPopupKey !== "hidden") {
         lastPopupKey = "hidden";
         sendIpc("chrome.popupHide", {});
@@ -3026,7 +3140,11 @@
     installCheckingOpen = !!opts.installChecking;
     if (previous && previous.installChecking) {
       // Replacing this modal with another dialog does not cancel the install.
+      const unfinished = !previous.finished;
       previous.finished = true;
+      if (unfinished && !opts.installChecking && !opts.installReview) {
+        setTimeout(() => toast("The extension check dialog was replaced by another dialog. The extension is still being checked.", true), 0);
+      }
     }
     const first = $("#modal-body input, #modal-body select");
     if (first) { first.focus(); if (first.select) first.select(); }
@@ -3091,8 +3209,13 @@
         }
       },
       onClose: () => {
+        const unfinished = !opts.finished;
         opts.finished = true;
         if (!modalOnClose || !modalOnClose.installChecking) installCheckingOpen = false;
+        if (unfinished) {
+          // Overlay dismissal hides the dialog but the download may still finish.
+          setTimeout(() => toast("The extension check dialog was closed. The extension is still being checked; its result will still be shown.", true), 0);
+        }
       },
       enterSafe: true,
     };
@@ -3240,12 +3363,31 @@
   }
 
   let toastTimer = null;
-  function toast(msg) {
+  let installResultTimer = null;
+  function clearInstallResultTimer() {
+    clearTimeout(installResultTimer);
+    installResultTimer = null;
+  }
+  function hideToast() {
+    clearTimeout(toastTimer);
+    $("#toast").hidden = true;
+    presentFloatingPopup();
+  }
+  function toast(msg, isError) {
     if (!msg) return;
     const t = $("#toast");
     t.textContent = msg; t.hidden = false;
+    t.classList.toggle("toast-error", !!isError);
+    t.setAttribute("role", isError ? "alert" : "status");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => (t.hidden = true), 1800);
+    toastTimer = setTimeout(hideToast, isError ? 7000 : 1800);
+    presentFloatingPopup();
+  }
+  function installErrorToast(msg) {
+    clearInstallResultTimer();
+    ui.storeInstallBusy = false;
+    renderStoreInstallPill();
+    toast(msg || "Could not install the extension: an unknown error occurred.", true);
   }
 
   // ======================================================================

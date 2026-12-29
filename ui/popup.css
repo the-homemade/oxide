@@ -16,3 +16,17 @@ html, body {
   position: absolute;
   animation: pop .14s var(--ease);
 }
+
+#popup-root .toast.floating-toast {
+  position: absolute;
+  transform: none;
+  bottom: auto;
+  animation: none;
+  max-width: none;
+  white-space: normal;
+  cursor: pointer;
+}
+
+#popup-root .toast.floating-toast {
+  border-radius: 6px;
+}

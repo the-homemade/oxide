@@ -794,7 +794,7 @@ fn source_from_path(path: &Path) -> Result<ExtensionSource, String> {
 fn read_archive(path: &Path) -> Result<Vec<u8>, String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > MAX_ARCHIVE_BYTES {
-        return Err("archive is larger than 50 MB".into());
+        return Err("archive is larger than 100 MB".into());
     }
     fs::read(path).map_err(|e| e.to_string())
 }
@@ -1267,5 +1267,42 @@ mod tests {
             InstallOutcome::Installed { .. }
         ));
         let _ = fs::remove_dir_all(&data);
+    }
+}
+
+#[cfg(test)]
+mod live_store_tests {
+    use super::*;
+
+    /// Run manually: uses the real Chrome Web Store and isolated HOME directories.
+    #[test]
+    #[ignore]
+    fn live_cat_gatekeeper_downloads_parses_and_scans() {
+        let id = "elbikiflgfhjdjmficnigpeegjbhdidh";
+        let started = std::time::Instant::now();
+        let target = crate::extensions::store::parse_store_url(&format!(
+            "https://chromewebstore.google.com/detail/cat-gatekeeper/{id}"
+        ))
+        .unwrap();
+        let downloaded = crate::extensions::store::download_store_package(&target).unwrap();
+        eprintln!("downloaded in {:?}", started.elapsed());
+        let bytes = fs::read(&downloaded.path).unwrap();
+        let info = parse_crx(&bytes).unwrap();
+        assert_eq!(info.version, 3);
+        let dir = std::env::temp_dir().join(format!("oxide-live-cat-{}", std::process::id()));
+        {
+            let mut mgr = ExtensionManager::open(Some(dir.clone()), true);
+            let outcome = mgr
+                .prepare_install_requiring_confirm(&downloaded.path, false, false)
+                .unwrap();
+            eprintln!("prepared in {:?}: {:?}", started.elapsed(), outcome);
+            match outcome {
+                InstallOutcome::NeedsConfirm { .. } => {}
+                other => panic!("expected a review, got {other:?}"),
+            }
+            mgr.discard_pending();
+        }
+        crate::extensions::store::remove_download(&downloaded.path);
+        let _ = fs::remove_dir_all(dir);
     }
 }

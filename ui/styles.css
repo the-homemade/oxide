@@ -775,13 +775,21 @@ kbd, .keys kbd {
 
 /* toast */
 .toast {
-  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 70;
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 90;
+  width: max-content; max-width: min(560px, calc(100vw - 32px));
+  overflow-wrap: anywhere;
   padding: 9px 14px; border-radius: 9px;
   background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
   box-shadow: 0 10px 30px rgba(0,0,0,.4); font-size: 12.5px;
   animation: pop .15s var(--ease);
 }
 
+.toast.toast-error { border-color: var(--danger, #e0644f); }
+.toast.toast-toolbar {
+  top: calc(var(--chrome-h, 48px) - 44px); bottom: auto;
+  max-height: 44px; overflow: auto; padding: 4px 12px;
+  animation: none;
+}
 /* ---------------------------- Vertical tabs ---------------------------- */
 html.vertical-tabs #tabstrip { display: none; }
 html.vertical-tabs #vtab-sidebar {

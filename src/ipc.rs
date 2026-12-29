@@ -195,6 +195,9 @@ pub enum IpcCommand {
         /// keep the live page visible and stationary under a floating popup.
         #[serde(default)]
         full: Option<bool>,
+        /// Token of the page context menu that opened this overlay, if any.
+        #[serde(default)]
+        page_menu_token: Option<u64>,
     },
     /// Show or refresh the floating popup that paints toolbar popovers over the live page.
     ShowChromePopup {
@@ -1001,6 +1004,9 @@ pub enum ChromeEvent {
     Error {
         message: String,
     },
+    ChromeToastFallback,
+    ChromeToastDismissed,
+    ChromeToastRefresh,
     VaultState {
         state: crate::vault::VaultStatus,
         private: bool,
@@ -1083,6 +1089,12 @@ pub enum ChromeEvent {
     },
     /// The pending store install ended without a review modal.
     ExtensionInstallCheckingDone,
+    /// An extension install failed; show a visible error explaining why.
+    ExtensionInstallError {
+        message: String,
+    },
+    /// Another window started an install. Tell this window only if it was checking one.
+    ExtensionInstallSuperseded,
     /// Custom Oxide right-click menu for a tab page. `items` come from
     /// `context_menu::build_menu`; labels may contain untrusted page text and
     /// must be rendered with `textContent`.
@@ -1292,15 +1304,15 @@ mod tests {
         ));
         assert!(matches!(
             parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true}"#),
-            Ok(IpcCommand::SetChromeOverlay { open: true, height: None, full: None })
+            Ok(IpcCommand::SetChromeOverlay { open: true, height: None, full: None, page_menu_token: None })
         ));
         assert!(matches!(
             parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true,"full":false,"height":248}"#),
-            Ok(IpcCommand::SetChromeOverlay { open: true, height: Some(248), full: Some(false) })
+            Ok(IpcCommand::SetChromeOverlay { open: true, height: Some(248), full: Some(false), page_menu_token: None })
         ));
         assert!(matches!(
             parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true,"full":true}"#),
-            Ok(IpcCommand::SetChromeOverlay { open: true, height: None, full: Some(true) })
+            Ok(IpcCommand::SetChromeOverlay { open: true, height: None, full: Some(true), page_menu_token: None })
         ));
         assert!(parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true,"height":10001}"#).is_err());
         assert!(parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true,"extra":1}"#).is_err());
