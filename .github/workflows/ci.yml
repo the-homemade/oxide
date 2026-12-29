@@ -22,6 +22,8 @@ jobs:
         run: node --check ui/chrome.js
       - name: Check popup.js syntax
         run: node --check ui/popup.js
+      - name: Test extensions popover
+        run: node --test tests/extensions-popover.test.cjs
 
   linux:
     name: Linux build & tests
