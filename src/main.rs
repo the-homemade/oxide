@@ -18,12 +18,18 @@ mod reader;
 mod storage;
 mod themes;
 mod tabs;
+mod updater;
 mod url;
 mod vault;
 mod webview;
 
 fn main() {
     init_tracing();
+    // Non-elevated MSI lock waiter (Windows): hold the update file locked until
+    // msiexec finishes, then exit.
+    if let Some(code) = updater::install::maybe_run_msi_lock_waiter() {
+        std::process::exit(code);
+    }
     let started = std::time::Instant::now();
     let private = std::env::args().skip(1).any(|a| a == "--private");
     tracing::info!(brand = brand::BRAND_NAME, version = env!("CARGO_PKG_VERSION"), "starting");

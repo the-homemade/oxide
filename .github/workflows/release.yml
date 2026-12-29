@@ -283,6 +283,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
@@ -340,6 +342,111 @@ jobs:
           echo "PRERELEASE=${prerelease}" >> "${GITHUB_ENV}"
           echo "Prerelease: ${prerelease} (${reason})"
 
+      - name: Write signed update-manifest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          ARTIFACTS=(
+            oxide-browser-*-windows-x86_64.msi
+            oxide-browser-*-windows-x86_64.zip
+            oxide-browser-*-linux-x86_64.tar.gz
+            oxide-browser-*-linux-x86_64.deb
+            oxide-browser-*-linux-x86_64.rpm
+          )
+          if [ "${#ARTIFACTS[@]}" -eq 0 ]; then
+            echo "No release artifacts found in dist/" >&2
+            exit 1
+          fi
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          EXPIRES="$(date -u -d '+180 days' +%Y-%m-%dT%H:%M:%SZ)"
+
+          # Signed channel uses the same beta rule as the prerelease decision
+          # above: a prerelease id in the tag, or "beta" in the annotated tag
+          # message (scripts/release-channel.sh).
+          tag="${GITHUB_REF_NAME}"
+          message=""
+          obj_type="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.type')"
+          if [[ "${obj_type}" == "tag" ]]; then
+            obj_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.sha')"
+            message="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}" --jq '.message')"
+          fi
+          CHANNEL="$(bash ../scripts/release-channel.sh "${tag}" "${message}")"
+          NOTES="${message}"
+          if [ -z "${NOTES//[[:space:]]/}" ]; then NOTES="Oxide ${VERSION}"; fi
+          export NOTES
+          echo "Update channel: ${CHANNEL}"
+
+          python3 - "${VERSION}" "${PUB_DATE}" "${EXPIRES}" "${CHANNEL}" "${ARTIFACTS[@]}" <<'PY'
+          import hashlib, json, os, sys
+          version, pub_date, expires, channel, files = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
+          def key_for(name):
+              if name.endswith("-windows-x86_64.msi"): return "windows-x86_64-msi"
+              if name.endswith("-windows-x86_64.zip"): return "windows-x86_64-zip"
+              if name.endswith("-linux-x86_64.tar.gz"): return "linux-x86_64-tarball"
+              if name.endswith("-linux-x86_64.AppImage"): return "linux-x86_64-appimage"
+              if name.endswith("-linux-x86_64.deb"): return "linux-x86_64-deb"
+              if name.endswith("-linux-x86_64.rpm"): return "linux-x86_64-rpm"
+              return None
+          assets = {}
+          for path in files:
+              k = key_for(path)
+              if not k:
+                  continue
+              h = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              assets[k] = {"name": path, "sha256": h.hexdigest()}
+          manifest = {
+              "version": version,
+              "key_id": "oxide-2026-1",
+              "channel": channel,
+              "expires": expires,
+              "pub_date": pub_date,
+              "notes": os.environ.get("NOTES", "").strip()[:8000],
+              "assets": assets,
+          }
+          with open("update-manifest.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+          PY
+          cat update-manifest.json
+
+      - name: Sign release artifacts and update-manifest.json
+        env:
+          OXIDE_UPDATE_SIGNING_KEY: ${{ secrets.OXIDE_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OXIDE_UPDATE_SIGNING_KEY:-}" ]; then
+            echo "::error::OXIDE_UPDATE_SIGNING_KEY secret is not set; refusing to publish an unsigned release."
+            exit 1
+          fi
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "${KEY_FILE}"' EXIT
+          chmod 600 "${KEY_FILE}"
+          printf '%s\n' "${OXIDE_UPDATE_SIGNING_KEY}" > "${KEY_FILE}"
+
+          cd dist
+          shopt -s nullglob
+          TO_SIGN=(
+            update-manifest.json
+            oxide-browser-*-windows-x86_64.msi
+            oxide-browser-*-windows-x86_64.zip
+            oxide-browser-*-linux-x86_64.tar.gz
+            oxide-browser-*-linux-x86_64.deb
+            oxide-browser-*-linux-x86_64.rpm
+          )
+          for f in "${TO_SIGN[@]}"; do
+            openssl pkeyutl -sign -inkey "${KEY_FILE}" -rawin -in "${f}" | base64 -w0 > "${f}.sig"
+            printf '\n' >> "${f}.sig"
+            echo "Signed ${f} -> ${f}.sig"
+          done
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -355,6 +462,13 @@ jobs:
             dist/oxide-browser-*-linux-x86_64.tar.gz \
             dist/oxide-browser-*-linux-x86_64.deb \
             dist/oxide-browser-*-linux-x86_64.rpm \
+            dist/oxide-browser-*-windows-x86_64.msi.sig \
+            dist/oxide-browser-*-windows-x86_64.zip.sig \
+            dist/oxide-browser-*-linux-x86_64.tar.gz.sig \
+            dist/oxide-browser-*-linux-x86_64.deb.sig \
+            dist/oxide-browser-*-linux-x86_64.rpm.sig \
+            dist/update-manifest.json \
+            dist/update-manifest.json.sig \
             dist/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \

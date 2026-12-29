@@ -98,6 +98,8 @@ pub enum UserEvent {
         generation: u64,
         result: Result<PathBuf, String>,
     },
+    /// Background updater state changed.
+    UpdateState(crate::updater::UpdateSnapshot),
 }
 
 /// Shared state used by every window.
@@ -113,6 +115,7 @@ pub struct Shared {
     pub vault: Vault,
     pub themes: ThemeStore,
     pub extensions: ExtensionManager,
+    pub updater: crate::updater::UpdaterHandle,
 }
 
 struct BrowserWindow {
@@ -569,6 +572,17 @@ pub fn run(start_private: bool) -> Result<(), String> {
         let _ = sc_proxy.send_event(UserEvent::Shortcut { window, shortcut });
     });
 
+    crate::updater::cleanup_old_binaries();
+    let upd_proxy = proxy.clone();
+    let updater = crate::updater::UpdaterHandle::new(
+        config.auto_check_updates,
+        config.update_channel,
+        move |snap| {
+            let _ = upd_proxy.send_event(UserEvent::UpdateState(snap));
+        },
+    );
+    updater.start_background_loop();
+
     // Filter list updates run in the background so startup is not delayed.
     // Skip the disk-writing updater when launching with `--private` until a normal window exists.
     let filter_stop = Arc::new(AtomicBool::new(false));
@@ -623,6 +637,7 @@ pub fn run(start_private: bool) -> Result<(), String> {
             } else {
                 ExtensionManager::open(config::data_dir(), true)
             },
+            updater,
         },
         windows: HashMap::new(),
         normal_context,
@@ -688,6 +703,9 @@ pub fn run(start_private: bool) -> Result<(), String> {
                 result,
             }) => {
                 app.on_extension_store_download_done(window, generation, result);
+            }
+            Event::UserEvent(UserEvent::UpdateState(snap)) => {
+                app.broadcast_update_state(snap);
             }
             Event::UserEvent(UserEvent::PageSourceCaptured { token, payload }) => {
                 app.on_page_source_captured(token, &payload);
@@ -1036,6 +1054,7 @@ impl App {
         self.shared.extensions.discard_pending();
         self.shared.vault.lock();
         self.filter_stop.store(true, Ordering::Relaxed);
+        self.shared.updater.shutdown();
         self.save_session();
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         for id in ids {
@@ -1588,6 +1607,14 @@ impl App {
                 }
             }
             Err(e) => self.theme_error(wid, e),
+        }
+    }
+
+    fn broadcast_update_state(&mut self, update: crate::updater::UpdateSnapshot) {
+        for w in self.windows.values_mut() {
+            w.emit(ChromeEvent::UpdateState {
+                update: update.clone(),
+            });
         }
     }
 
@@ -2184,6 +2211,10 @@ impl App {
                     }
                 }
                 self.send_settings(wid);
+                let update = self.shared.updater.snapshot();
+                if let Some(w) = self.windows.get_mut(&wid) {
+                    w.emit(ChromeEvent::UpdateState { update });
+                }
                 self.send_bookmarks(wid);
                 self.send_new_tab_data(wid);
                 self.sync_tabs(wid);
@@ -2461,6 +2492,14 @@ impl App {
                         }
                         if !private {
                             self.shared.vault.set_auto_lock_minutes(new.vault_auto_lock_minutes);
+                        }
+                        if !private
+                            && (current.auto_check_updates != new.auto_check_updates
+                                || current.update_channel != new.update_channel)
+                        {
+                            self.shared
+                                .updater
+                                .apply_settings(new.auto_check_updates, new.update_channel);
                         }
                         self.apply_adblock_for(wid);
                         if private {
@@ -2893,6 +2932,31 @@ impl App {
             }
             IpcCommand::PageContextMenuAction { token, action } => {
                 self.on_page_context_menu_action(wid, token, &action);
+            }
+            IpcCommand::UpdateCheck => {
+                self.shared.updater.check_now(true);
+            }
+            IpcCommand::UpdateDownload => {
+                self.shared.updater.download_now();
+            }
+            IpcCommand::UpdateDismiss => {
+                self.shared.updater.dismiss();
+            }
+            IpcCommand::UpdateOpenReleaseNotes => {
+                let url = self.shared.updater.release_notes_url();
+                self.on_command(target, wid, IpcCommand::NewTab { url: Some(url) });
+            }
+            IpcCommand::UpdateInstall => {
+                self.save_session();
+                match self.shared.updater.apply_ready_update() {
+                    Ok(()) => {
+                        self.exit_requested = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not apply update");
+                        self.toast(wid, &format!("Update failed: {e}"));
+                    }
+                }
             }
             IpcCommand::ExtensionSetEnabled { id, enabled } => {
                 if self.reject_private_extension_mutation(wid) {

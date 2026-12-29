@@ -186,6 +186,29 @@ Downloads go to the system Downloads folder.
 
 **About downloads on Linux:** Oxide points native downloads at `~/Downloads` through `wry`'s `with_download_started_handler`. That callback may not fire on Linux/WebKitGTK, so a browser-initiated download can be written to the process working directory and never show up in `~/Downloads` or on `oxide://downloads`. Windows WebView2 remains the primary target, and download handling is verified there.
 
+## Updates
+
+Oxide includes a built-in updater so you can upgrade to new releases without reinstalling manually.
+
+### How it works
+
+1. **Checking for updates.** Oxide checks the public release feed (`the-homemade/oxide`) shortly after startup and roughly every 6 hours while running. You can also check on demand in `oxide://settings` under **General > Updates**.
+2. **Release channels.** Choose between **Beta** (default while Oxide is in beta; includes prereleases) and **Stable** (stable releases only). Downgrades and equal versions are always rejected.
+3. **Cryptographic verification.** Every release includes an `update-manifest.json` and detached Ed25519 `.sig` files. Before installing anything, Oxide verifies the Ed25519 signature of `update-manifest.json` against the public key embedded in the binary, downloads the matching platform artifact over HTTPS only, and verifies both its SHA-256 checksum and its Ed25519 signature.
+4. **In-place installation.**
+   - **Windows MSI:** Downloads and verifies the new `.msi`, saves your open session, and launches `msiexec /i <file> /passive` with UAC elevation so Windows Installer upgrades in place.
+   - **Windows portable zip / Linux portable tarball:** Extracts the verified archive to a staging folder, swaps the binary and UI assets safely, cleans up `.old` files on next launch, and restarts with your session restored.
+   - **Linux AppImage:** Atomically replaces the `$APPIMAGE` file in place and relaunches.
+   - **Linux `.deb` / `.rpm` packages:** Never self-modifies system files; notifies you and links to the public Releases page so you can update through your package manager.
+
+### Privacy
+
+The only network request made by the updater is to GitHub's public releases endpoint (`https://api.github.com/repos/the-homemade/oxide/releases`) and the signed release assets hosted there. Oxide sends only a plain `User-Agent: Oxide/<version>` header with no device IDs, cookies, tokens, or telemetry.
+
+### Turning automatic checks off
+
+Open `oxide://settings`, go to **General > Updates**, and switch **Automatically check for updates** off, or set `auto_check_updates = false` in `config.toml`. You can still trigger manual checks whenever you like.
+
 ## CI & Releases
 
 GitHub Actions runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on pushes to `main` and on pull requests that target `main`. CI checks `ui/chrome.js` with `node --check`, then installs stable Rust (the crate requires 1.89 or newer) and runs `cargo test` plus a build on Ubuntu with GTK3 and WebKitGTK 4.1, and on Windows with a `--release` build to confirm the WebView2 target compiles.
