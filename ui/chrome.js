@@ -2826,10 +2826,8 @@
     modalOnClose = opts;
     installCheckingOpen = !!opts.installChecking;
     if (previous && previous.installChecking) {
-      // A newer checking request or the review replaces it without cancelling.
-      // Any other dialog replacing it cancels the hidden install.
-      if (opts.installChecking || opts.installReview) previous.finished = true;
-      else previous.onClose();
+      // Replacing this modal with another dialog does not cancel the install.
+      previous.finished = true;
     }
     const first = $("#modal-body input, #modal-body select");
     if (first) { first.focus(); if (first.select) first.select(); }
@@ -2849,6 +2847,13 @@
     ui.pwEditPending = null;
     ui.pwEditReady = false;
     syncOverlay();
+  }
+  // Only an explicit Cancel, Esc or backdrop click cancels a checking install.
+  function dismissModalByUser() {
+    if (modalOpen() && modalOnClose && modalOnClose.installChecking && !modalOnClose.finished) {
+      modalOnClose.cancelInstall();
+    }
+    closeModal();
   }
   function modalOpen() { return !$("#modal-backdrop").hidden; }
 
@@ -2877,15 +2882,18 @@
     const opts = {
       title: "Checking extension…",
       body: '<div class="ext-scan"><p class="ext-scan-summary">Downloading and scanning the extension' + (store ? " from " + esc(store) : "") + "…</p></div>",
-      actions: [{ label: "Cancel", kind: "primary" }],
+      actions: [{ label: "Cancel", kind: "primary", onClick: () => { opts.cancelInstall(); } }],
       installChecking: true,
       generation: generation,
-      onClose: () => {
-        if (!modalOnClose || !modalOnClose.installChecking) installCheckingOpen = false;
+      cancelInstall: () => {
         if (!opts.finished) {
           opts.finished = true;
           if (generation > 0) sendCmd("ExtensionInstallCancel", { generation: generation });
         }
+      },
+      onClose: () => {
+        opts.finished = true;
+        if (!modalOnClose || !modalOnClose.installChecking) installCheckingOpen = false;
       },
       enterSafe: true,
     };
@@ -3543,7 +3551,7 @@
     document.addEventListener("pointerdown", (e) => {
       if (openPop && !e.target.closest(".popover") && !e.target.closest("#ctx-submenu") && !e.target.closest("#shield-btn") && !e.target.closest("#menu-btn") && !e.target.closest("#password-btn") && !e.target.closest("#extensions-btn") && !e.target.closest("#ext-pinned")) closePopovers();
     }, true);
-    $("#modal-backdrop").addEventListener("pointerdown", (e) => { if (e.target === $("#modal-backdrop")) closeModal(); });
+    $("#modal-backdrop").addEventListener("pointerdown", (e) => { if (e.target === $("#modal-backdrop")) dismissModalByUser(); });
     $("#modal-body").addEventListener("keydown", (e) => {
       if (e.key === "Enter" && modalOnClose) {
         e.preventDefault();
@@ -3617,7 +3625,7 @@
       if (key === "Escape") {
         if (ui.paletteOpen) { closePalette(); return; }
         if (ui.themeEditorOpen) { closeThemeEditor(true); return; }
-        if (modalOpen()) { closeModal(); return; }
+        if (modalOpen()) { dismissModalByUser(); return; }
         if (openPop) { closePopovers(); return; }
         if (ui.findOpen) { closeFind(); return; }
         const t = activeTab();
