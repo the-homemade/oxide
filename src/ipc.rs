@@ -213,6 +213,9 @@ pub enum IpcCommand {
         /// Left sidebar width when vertical tabs are on (0 in horizontal layout).
         #[serde(default)]
         sidebar_width: Option<f64>,
+        /// Chrome `devicePixelRatio` (physical pixels per CSS pixel).
+        #[serde(default)]
+        dpr: Option<f64>,
     },
     ToggleTabLayout,
     SetTabLayout {
@@ -383,6 +386,10 @@ pub enum IpcCommand {
     ExtensionInstallConfirm {
         token: String,
         accept: bool,
+    },
+    /// Cancel the store-page install shown in the "Checking…" modal.
+    ExtensionInstallCancel {
+        generation: u64,
     },
     ExtensionSetEnabled {
         id: String,
@@ -614,7 +621,7 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
             }
             Ok(())
         }
-        IpcCommand::SetChromeLayout { top_height, sidebar_width } => {
+        IpcCommand::SetChromeLayout { top_height, sidebar_width, dpr } => {
             if !top_height.is_finite() || *top_height < 0.0 || *top_height > 2000.0 {
                 Err(IpcError::Validation("invalid top_height".into()))
             } else if sidebar_width
@@ -622,6 +629,11 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
                 .unwrap_or(false)
             {
                 Err(IpcError::Validation("invalid sidebar_width".into()))
+            } else if dpr
+                .map(|d| !d.is_finite() || d <= 0.0 || d > 16.0)
+                .unwrap_or(false)
+            {
+                Err(IpcError::Validation("invalid dpr".into()))
             } else {
                 Ok(())
             }
@@ -789,6 +801,13 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
             }
         }
         IpcCommand::ExtensionInstallConfirm { token, .. } => check_extension_token(token),
+        IpcCommand::ExtensionInstallCancel { generation } => {
+            if *generation == 0 {
+                Err(IpcError::Validation("invalid install generation".into()))
+            } else {
+                Ok(())
+            }
+        }
         IpcCommand::InstallExtensionFromStore { url } => {
             check_len("store url", url, MAX_STORE_URL_INPUT_LEN)?;
             if url.contains('\0') {
@@ -1045,6 +1064,15 @@ pub enum ChromeEvent {
         more: usize,
         files_scanned: usize,
     },
+    /// A store-page install button was clicked: show a "Checking…" modal
+    /// until the review (or an error / drop) arrives.
+    ExtensionInstallChecking {
+        store: String,
+        /// Identifies this request so a cancel only stops this install.
+        generation: u64,
+    },
+    /// The pending store install ended without a review modal.
+    ExtensionInstallCheckingDone,
     /// Custom Oxide right-click menu for a tab page. `items` come from
     /// `context_menu::build_menu`; labels may contain untrusted page text and
     /// must be rendered with `textContent`.
@@ -1246,7 +1274,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_ipc(r#"{"cmd":"SetChromeLayout","top_height":92,"sidebar_width":232}"#),
-            Ok(IpcCommand::SetChromeLayout { top_height: 92.0, sidebar_width: Some(232.0) })
+            Ok(IpcCommand::SetChromeLayout { top_height: 92.0, sidebar_width: Some(232.0), dpr: None })
         ));
         assert!(matches!(
             parse_ipc(r#"{"cmd":"SetChromeOverlay","open":true}"#),
