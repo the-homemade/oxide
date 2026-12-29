@@ -107,14 +107,31 @@ jobs:
           $msiVersion = ($env:VERSION -split '[-+]')[0]
           if ($msiVersion -notmatch '^\d+(\.\d+){0,3}$') { throw "Version '$env:VERSION' is not usable as an MSI version" }
 
+          if (-not (Test-Path (Join-Path $stage "oxide-browser.exe"))) { throw "MSI staging folder is missing oxide-browser.exe" }
+          # WiX resolves a relative Files Include against the .wxs folder, not the
+          # working directory, so pass the staging folder as an absolute path.
+          $stageAbs = (Resolve-Path $stage).Path
+
           $msi = Join-Path "dist" "$name.msi"
+          # -wx turns warnings (such as WIX8601, a missing harvest folder) into errors.
           wix build packaging/windows/oxide.wxs `
             -arch x64 `
             -ext WixToolset.UI.wixext `
+            -wx `
             -d "Version=$msiVersion" `
-            -d "StageDir=$stage" `
+            -d "StageDir=$stageAbs" `
             -o $msi
           if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+
+          # The MSI must carry the whole staged payload. WiX only warns when the
+          # harvest folder is missing, which would ship an installer with no files.
+          $staged = @(Get-ChildItem -Path $stage -Recurse -File)
+          $stagedBytes = ($staged | Measure-Object -Property Length -Sum).Sum
+          $msiBytes = (Get-Item $msi).Length
+          Write-Host "Staged $($staged.Count) files ($stagedBytes bytes); MSI is $msiBytes bytes"
+          if ($staged.Count -lt 1 -or $msiBytes -lt ($stagedBytes * 0.2)) {
+            throw "MSI looks incomplete: $msiBytes bytes for $stagedBytes bytes of staged files"
+          }
 
           $msiHash = (Get-FileHash -Algorithm SHA256 -Path $msi).Hash.ToLowerInvariant()
           Add-Content -Path (Join-Path "dist" "SHA256SUMS-windows-x86_64.txt") -Value "$msiHash  $name.msi" -Encoding ascii
@@ -291,10 +308,47 @@ jobs:
             > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Decide whether this is a prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          prerelease=false
+          reason="stable release"
+
+          # A semver prerelease id in the tag, e.g. v0.2.0-beta.1.
+          if [[ "${version}" == *-* ]]; then
+            prerelease=true
+            reason="tag ${tag} has a prerelease id"
+          fi
+
+          # Betas so far are tagged vX.Y.Z with no prerelease id, but the
+          # annotated tag message says "(Beta)", e.g. "Oxide Browser v0.1.6 (Beta)".
+          message=""
+          obj_type="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.type')"
+          if [[ "${obj_type}" == "tag" ]]; then
+            obj_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.sha')"
+            message="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}" --jq '.message')"
+          fi
+          echo "Tag ${tag} is a ${obj_type} object"
+          if grep -qi 'beta' <<< "${message}"; then
+            prerelease=true
+            reason="annotated tag message mentions beta"
+          fi
+
+          echo "PRERELEASE=${prerelease}" >> "${GITHUB_ENV}"
+          echo "Prerelease: ${prerelease} (${reason})"
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          flags=()
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            # Betas are published as prereleases and must never become Latest.
+            flags+=(--prerelease --latest=false)
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             dist/oxide-browser-*-windows-x86_64.zip \
             dist/oxide-browser-*-windows-x86_64.msi \
@@ -304,4 +358,5 @@ jobs:
             dist/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
-            --generate-notes
+            --generate-notes \
+            "${flags[@]}"
