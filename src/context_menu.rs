@@ -39,6 +39,7 @@ pub enum MenuAction {
     CopyLink,
     OpenImageNewTab,
     CopyImage,
+    SaveImage,
     Cut,
     Copy,
     Paste,
@@ -60,6 +61,7 @@ impl MenuAction {
             MenuAction::CopyLink => "copy-link",
             MenuAction::OpenImageNewTab => "open-image-new-tab",
             MenuAction::CopyImage => "copy-image",
+            MenuAction::SaveImage => "save-image",
             MenuAction::Cut => "cut",
             MenuAction::Copy => "copy",
             MenuAction::Paste => "paste",
@@ -81,6 +83,7 @@ impl MenuAction {
             "copy-link" => MenuAction::CopyLink,
             "open-image-new-tab" => MenuAction::OpenImageNewTab,
             "copy-image" => MenuAction::CopyImage,
+            "save-image" => MenuAction::SaveImage,
             "cut" => MenuAction::Cut,
             "copy" => MenuAction::Copy,
             "paste" => MenuAction::Paste,
@@ -225,6 +228,10 @@ pub fn build_menu(ctx: &PageContext) -> Vec<MenuEntry> {
         }
         if is_copyable_url(image) {
             out.push(item(MenuAction::CopyImage, "Copy image address", "", true));
+            any = true;
+        }
+        if is_web_url(image) {
+            out.push(item(MenuAction::SaveImage, "Save image as…", "", true));
             any = true;
         }
         if any {
@@ -631,6 +638,7 @@ mod tests {
                 "|",
                 "open-image-new-tab",
                 "copy-image",
+                "save-image",
                 "|",
                 "copy",
                 "search-selection",
