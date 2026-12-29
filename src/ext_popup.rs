@@ -404,6 +404,7 @@ impl ExtensionPopup {
         let view = attach_ext_popup(&window, builder)
             .map_err(|e| format!("could not create extension popup webview: {e}"))?;
         webview::attach_popup_shortcuts(&view, parent_id);
+        webview::disable_default_context_menu(&view);
 
         let mut popup = Self {
             view,

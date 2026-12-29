@@ -6,6 +6,15 @@
 (function () {
   "use strict";
 
+  // Oxide's own UI never shows the engine's stock right-click menu (Edge's on
+  // Windows). Text fields keep it so Cut/Copy/Paste stay available there.
+  document.addEventListener("contextmenu", (e) => {
+    const t = e.target;
+    const editable = t && t.closest && t.closest("input, textarea, [contenteditable=''], [contenteditable='true']");
+    if (!editable) e.preventDefault();
+  }, true);
+
+
   const root = document.getElementById("popup-root");
   let hideSubTimer = null;
 
