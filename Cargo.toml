@@ -1,6 +1,6 @@
 [package]
 name = "oxide-browser"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 rust-version = "1.89"
 description = "Oxide browser MVP: a fast, cozy desktop browser with built-in ad blocking"

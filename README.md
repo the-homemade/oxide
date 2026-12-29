@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/the-homemade/oxide/releases/tag/v0.1.7"><img alt="Release: v0.1.7 beta" src="https://img.shields.io/badge/release-v0.1.7%20beta-EE8434?style=for-the-badge&labelColor=2A1D14"></a>
+  <a href="https://github.com/the-homemade/oxide/releases/tag/v0.1.8"><img alt="Release: v0.1.8 beta" src="https://img.shields.io/badge/release-v0.1.8%20beta-EE8434?style=for-the-badge&labelColor=2A1D14"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-D4A24C?style=for-the-badge&labelColor=2A1D14"></a>
   <img alt="Platforms: Windows 10/11 primary, Linux and macOS secondary" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-8FA84B?style=for-the-badge&labelColor=2A1D14">
   <img alt="Rust 1.89 or newer" src="https://img.shields.io/badge/rust-1.89%2B-BFA98F?style=for-the-badge&labelColor=2A1D14">
@@ -30,17 +30,17 @@ It is built around a dark warm autumn look, with **zero telemetry** and **no AI 
   <img src="assets/brand/newtab.png" alt="Oxide New Tab page with the warm autumn theme, search box and shortcut tiles" width="100%">
 </p>
 
-> **Status:** early MVP, currently the **v0.1.7 beta**. Check the feature list below against what actually builds before relying on any of it.
+> **Status:** early MVP, currently the **v0.1.8 beta**. Check the feature list below against what actually builds before relying on any of it.
 
 ## Download
 
-The latest beta is [**v0.1.7**](https://github.com/the-homemade/oxide/releases/tag/v0.1.7).
+The latest beta is [**v0.1.8**](https://github.com/the-homemade/oxide/releases/tag/v0.1.8).
 
 | Platform | Download |
 |---|---|
-| Windows x86_64 (primary target) | [`oxide-browser-0.1.7-windows-x86_64.zip`](https://github.com/the-homemade/oxide/releases/download/v0.1.7/oxide-browser-0.1.7-windows-x86_64.zip) |
-| Linux x86_64 | [`oxide-browser-0.1.7-linux-x86_64.tar.gz`](https://github.com/the-homemade/oxide/releases/download/v0.1.7/oxide-browser-0.1.7-linux-x86_64.tar.gz) |
-| Checksums | [`SHA256SUMS.txt`](https://github.com/the-homemade/oxide/releases/download/v0.1.7/SHA256SUMS.txt) |
+| Windows x86_64 (primary target) | [`oxide-browser-0.1.8-windows-x86_64.zip`](https://github.com/the-homemade/oxide/releases/download/v0.1.8/oxide-browser-0.1.8-windows-x86_64.zip) |
+| Linux x86_64 | [`oxide-browser-0.1.8-linux-x86_64.tar.gz`](https://github.com/the-homemade/oxide/releases/download/v0.1.8/oxide-browser-0.1.8-linux-x86_64.tar.gz) |
+| Checksums | [`SHA256SUMS.txt`](https://github.com/the-homemade/oxide/releases/download/v0.1.8/SHA256SUMS.txt) |
 
 Each archive contains the binary, `README.md`, `LICENSE`, and the `ui/` and `assets/` files the browser loads at runtime. Unpack it and run `oxide-browser` (Windows needs the WebView2 Runtime). You can also [build from source](#build-from-source).
 
