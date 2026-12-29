@@ -1980,9 +1980,12 @@
   }
 
   function extById(id) { return (state.extensions || []).find((x) => String(x.id) === String(id)); }
-  function extIconHtml(ext) {
-    if (ext && ext.icon) return '<img src="' + esc(ext.icon) + '" alt="">';
-    return '<svg class="icon"><use href="#i-puzzle"/></svg>';
+  function extIconHtml(ext, size) {
+    size = size || 20;
+    const src = ext && ((ext.icon_sources && ext.icon_sources[String(size)]) || ext.icon);
+    const dims = ' width="' + size + '" height="' + size + '"';
+    if (src) return '<img class="extension-icon-img" src="' + esc(src) + '"' + dims + ' alt="" draggable="false">';
+    return '<svg class="icon extension-icon-fallback"' + dims + '><use href="#i-puzzle"/></svg>';
   }
   function renderExtensionsUi() {
     renderPinnedExtensions();
@@ -2000,7 +2003,7 @@
     const pinned = (state.extensions || []).filter((e) => extensionVisibleInWindow(e) && e.pinned).slice(0, 6);
     host.innerHTML = pinned.map((e) => {
       const badge = e.badge_text ? '<span class="badge" data-badge-color="' + esc(e.badge_color || "") + '">' + esc(e.badge_text) + "</span>" : "";
-      return '<button class="tool-btn ext-icon" data-ext-open="' + esc(e.id) + '" title="' + esc(e.name) + '" aria-label="' + esc(e.name) + '">' + extIconHtml(e) + badge + "</button>";
+      return '<button class="tool-btn ext-icon" data-ext-open="' + esc(e.id) + '" title="' + esc(e.name) + '" aria-label="' + esc(e.name) + '">' + extIconHtml(e, 18) + badge + "</button>";
     }).join("");
     host.querySelectorAll("[data-badge-color]").forEach((el) => {
       const color = el.getAttribute("data-badge-color");
@@ -2017,7 +2020,7 @@
     }
     body.innerHTML = list.map((e) =>
       '<div class="ext-pop-row">' +
-        '<button class="tool-btn" data-action="ext-open" data-id="' + esc(e.id) + '" title="' + esc(e.name) + '">' + extIconHtml(e) + "</button>" +
+        '<button class="tool-btn" data-action="ext-open" data-id="' + esc(e.id) + '" title="' + esc(e.name) + '">' + extIconHtml(e, 20) + "</button>" +
         '<button class="ext-name" data-action="ext-open" data-id="' + esc(e.id) + '">' + esc(e.name) + "</button>" +
         '<button class="icon-btn" data-action="ext-pin" data-id="' + esc(e.id) + '" title="' + (e.pinned ? "Unpin" : "Pin") + '"><svg class="icon"><use href="#i-pin"/></svg></button>' +
       "</div>"
@@ -2041,7 +2044,7 @@
     if (!list.length) html += '<div class="card"><p class="card-desc">No extensions installed.</p></div>';
     list.forEach((e) => {
       html += '<div class="card ext-card" data-ext-id="' + esc(e.id) + '">';
-      html += '<div class="ext-card-head"><div class="ext-card-icon">' + extIconHtml(e) + "</div><div>";
+      html += '<div class="ext-card-head"><div class="ext-card-icon">' + extIconHtml(e, 32) + "</div><div>";
       html += '<div class="ext-card-title">' + esc(e.name) + '</div><div class="ext-card-meta">Version ' + esc(e.version || "") + "</div>";
       html += '<div class="ext-chips"><span class="ext-chip">' + esc(e.source_label || e.source) + '</span><span class="ext-chip">MV' + esc(e.manifest_version) + "</span></div>";
       html += "</div></div>";

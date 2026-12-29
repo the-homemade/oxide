@@ -457,6 +457,7 @@ mod tests {
             badge_text: String::new(),
             badge_color: None,
             icon_data_url: None,
+            icon_sources: Default::default(),
         };
         let inj = page_load_injections(std::slice::from_ref(&rec), "https://example.com/x", false);
         assert!(inj.scripts.iter().any(|s| s.contains("data-oxide-ext")));
@@ -509,6 +510,7 @@ mod tests {
             badge_text: String::new(),
             badge_color: None,
             icon_data_url: None,
+            icon_sources: Default::default(),
         };
         let shim = content_api_shim(&rec);
         assert!(!shim.contains("window.browser"));

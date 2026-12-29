@@ -74,6 +74,7 @@ pub struct ExtensionRecord {
     pub badge_text: String,
     pub badge_color: Option<String>,
     pub icon_data_url: Option<String>,
+    pub icon_sources: std::collections::BTreeMap<String, String>,
 }
 
 impl ExtensionRecord {
@@ -109,6 +110,7 @@ impl ExtensionRecord {
             "unsupported_permissions": self.manifest.unsupported_permissions,
             "has_popup": self.manifest.action_popup.is_some(),
             "icon": self.icon_data_url,
+            "icon_sources": self.icon_sources,
             "badge_text": self.badge_text,
             "badge_color": self.badge_color,
             "broad_hosts": self.manifest.has_broad_hosts(),
@@ -285,9 +287,22 @@ impl ExtensionManager {
             .store
             .storage_get(&id, "sync", None, access, false)
             .unwrap_or_default();
-        let icon_data_url = manifest
-            .icon_path()
-            .and_then(|rel| icon_data_url(&install_path, rel));
+        let mut icon_sources = std::collections::BTreeMap::new();
+        let mut loaded: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        // Keep in sync with the extension icon sizes in ui/chrome.js.
+        for size in [18, 20, 32] {
+            let selected = manifest.icon_candidates(size).into_iter().find_map(|rel| {
+                loaded
+                    .entry(rel.clone())
+                    .or_insert_with(|| icon_data_url(&install_path, &rel))
+                    .clone()
+            });
+            if let Some(icon) = selected {
+                icon_sources.insert(size.to_string(), icon);
+            }
+        }
+        let icon_data_url = icon_sources.get("32").cloned();
         Ok(ExtensionRecord {
             id,
             source,
@@ -303,6 +318,7 @@ impl ExtensionManager {
             badge_text: String::new(),
             badge_color: None,
             icon_data_url,
+            icon_sources,
         })
     }
 
