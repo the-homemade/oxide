@@ -535,16 +535,19 @@ pub const STORE_INSTALL_HOOK_SCRIPT: &str = r#"(function () {
         for (var i = 0; i < CWS_LABELS.length; i++) {
           if (label === CWS_LABELS[i]) return ctl;
         }
-        // Localized stores: the install button is the detail page's main
-        // button and names Chrome (e.g. "Zu Chrome hinzufugen"). Only a real
-        // <button> in the header area qualifies; the Rust side still requires
-        // the committed page to be the store and always asks for confirmation.
-        if (
-          ctl.tagName === "BUTTON" &&
-          (/\bchrome\b/.test(label) || /\bedge\b/.test(label)) &&
-          ctl.closest("header, [role='main'], main")
-        ) {
-          return ctl;
+        // Check the visible text and the accessible label separately, so a
+        // button is still caught when its aria-label repeats the same action.
+        var parts = [
+          (ctl.innerText || ctl.textContent || ""),
+          (ctl.getAttribute && ctl.getAttribute("aria-label")) || ""
+        ];
+        for (var k = 0; k < parts.length; k++) {
+          var part = parts[k].replace(/\s+/g, " ").trim().toLowerCase();
+          if (!part) continue;
+          for (var m = 0; m < CWS_LABELS.length; m++) {
+            if (part === CWS_LABELS[m]) return ctl;
+          }
+          if (/^(add to (microsoft edge|chrome|edge|chromium)|install extension)$/.test(part)) return ctl;
         }
         return null;
       }
@@ -587,22 +590,19 @@ pub const STORE_INSTALL_HOOK_SCRIPT: &str = r#"(function () {
 
     // Capture phase on window runs before the store's own delegated handlers.
     window.addEventListener("click", onClick, true);
-    // If the store ever acts on pointerdown, keep that from reaching it too.
-    window.addEventListener(
-      "pointerdown",
-      function (e) {
-        if (e.button !== undefined && e.button !== 0) return;
-        if (!isDetailPage()) return;
-        if (!findControl(e)) return;
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        // preventDefault on pointerdown can suppress the later click, so start
-        // the Oxide install here. send() is debounced if click still arrives.
-        send();
-      },
-      true,
-    );
+    // Keep the press itself from reaching the store's or Edge's handlers.
+    // The Oxide install starts only on click, so pressing and dragging away
+    // does not start an install.
+    function blockPress(e) {
+      if (e.button !== undefined && e.button !== 0) return;
+      if (!isDetailPage()) return;
+      if (!findControl(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+    }
+    window.addEventListener("pointerdown", blockPress, true);
+    window.addEventListener("mousedown", blockPress, true);
   } catch (err) {
     /* never break the page */
   }
@@ -752,11 +752,9 @@ fn url_host(url: &str) -> Option<String> {
 
 /// Picks the store URL a sentinel install should download.
 ///
-/// The `url` parameter is only trusted when the committed URL is a store page
-/// but not an extension detail page (the stale single-page-app case, where the
-/// store moved to a detail page without a full load). When the committed URL
-/// is itself a detail page, the parameter is used only if both resolve to the
-/// same extension id/slug; otherwise the committed URL wins.
+/// The `url` parameter is accepted only when the browser-reported page is an
+/// extension detail page and both resolve to the same extension id/slug.
+/// Otherwise the browser-reported page itself is used.
 pub fn resolve_sentinel_store_url(target: &str, committed_url: &str) -> String {
     let committed = committed_url.trim();
     let Some(param) = store_install_sentinel_target(target) else {
@@ -770,9 +768,10 @@ pub fn resolve_sentinel_store_url(target: &str, committed_url: &str) -> String {
         return committed.to_string();
     }
     match detail_target(committed) {
-        None => param,
         Some(committed_target) if committed_target == param_target => param,
-        Some(_) => committed.to_string(),
+        // Not a detail page, or a different extension: never take the
+        // page-supplied parameter over the browser's own URL.
+        _ => committed.to_string(),
     }
 }
 
@@ -797,6 +796,17 @@ pub fn sentinel_page_url(committed_url: &str, live_url: Option<&str>) -> String 
         return committed.to_string();
     }
     live.to_string()
+}
+
+/// The page a new sentinel install is judged against: the live URL when it is
+/// an extension detail page on the same store, otherwise the committed URL.
+pub fn sentinel_detail_page_url(committed_url: &str, live_url: Option<&str>) -> String {
+    let page = sentinel_page_url(committed_url, live_url);
+    if detail_target(&page).is_some() {
+        page
+    } else {
+        committed_url.trim().to_string()
+    }
 }
 
 /// Decides what a tab navigation to `target` means.
@@ -1169,12 +1179,34 @@ mod sentinel_tests {
             store_install_request("oxide://install-from-store", &on_page(home)),
             install(home, "Chrome Web Store")
         );
-        // SPA navigation: committed URL stale but same store host; param wins.
+        // SPA navigation: the browser's live detail URL decides, never the param alone.
         let s = format!("oxide://install-from-store?url={}", url::form_urlencoded::byte_serialize(CWS.as_bytes()).collect::<String>());
-        assert_eq!(
-            store_install_request(&s, &on_page("https://chromewebstore.google.com/")),
-            install(CWS, "Chrome Web Store")
-        );
+        let home = "https://chromewebstore.google.com/";
+        assert_eq!(store_install_request(&s, &on_page(home)), install(home, "Chrome Web Store"));
+        let page = sentinel_detail_page_url(home, Some(CWS));
+        assert_eq!(store_install_request(&s, &on_page(&page)), install(CWS, "Chrome Web Store"));
+    }
+
+    #[test]
+    fn sentinel_push_state_to_non_detail_page_cannot_choose_another_extension() {
+        let search = "https://chromewebstore.google.com/search/x";
+        let request_b = sentinel_for(CWS_OTHER);
+        let resolved = |committed: &str, live: Option<&str>, req: &str| {
+            let page = sentinel_detail_page_url(committed, live);
+            match store_install_request(req, &on_page(&page)) {
+                StoreInstallRequest::Install { url, .. } => url,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(resolved(CWS, Some(search), &request_b), CWS);
+        let home = "https://chromewebstore.google.com/";
+        assert_eq!(resolved(home, Some(search), &request_b), home);
+        assert_eq!(resolved(home, None, &request_b), home);
+        // Live detail page B: B is accepted, and a param naming A is ignored.
+        assert_eq!(resolved(CWS, Some(CWS_OTHER), &request_b), CWS_OTHER);
+        assert_eq!(resolved(CWS, Some(CWS_OTHER), &sentinel_for(CWS)), CWS_OTHER);
+        // A live URL on another host is ignored.
+        assert_eq!(resolved(CWS, Some("https://evil.test/detail/x"), &request_b), CWS);
     }
 
     #[test]
@@ -1277,9 +1309,14 @@ mod sentinel_tests {
         // AMO: committed ublock-origin, param names another add-on.
         let amo_other = sentinel_for("https://addons.mozilla.org/en-US/firefox/addon/darkreader/");
         assert_eq!(store_install_request(&amo_other, &on_page(AMO)), install(AMO, "Firefox Add-ons"));
-        // AMO stale SPA: committed listing page, param is a detail page.
+        // AMO stale SPA: the live detail page decides; the param alone does not.
+        let amo_home = "https://addons.mozilla.org/en-US/firefox/";
         assert_eq!(
-            store_install_request(&sentinel_for(AMO), &on_page("https://addons.mozilla.org/en-US/firefox/")),
+            store_install_request(&sentinel_for(AMO), &on_page(amo_home)),
+            install(amo_home, "Firefox Add-ons")
+        );
+        assert_eq!(
+            store_install_request(&sentinel_for(AMO), &on_page(&sentinel_detail_page_url(amo_home, Some(AMO)))),
             install(AMO, "Firefox Add-ons")
         );
         // Committed detail page with sub-path still counts as that extension.

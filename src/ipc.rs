@@ -387,6 +387,10 @@ pub enum IpcCommand {
         token: String,
         accept: bool,
     },
+    /// Cancel the store-page install shown in the "Checking…" modal.
+    ExtensionInstallCancel {
+        generation: u64,
+    },
     ExtensionSetEnabled {
         id: String,
         enabled: bool,
@@ -797,6 +801,13 @@ fn validate(cmd: &IpcCommand) -> Result<(), IpcError> {
             }
         }
         IpcCommand::ExtensionInstallConfirm { token, .. } => check_extension_token(token),
+        IpcCommand::ExtensionInstallCancel { generation } => {
+            if *generation == 0 {
+                Err(IpcError::Validation("invalid install generation".into()))
+            } else {
+                Ok(())
+            }
+        }
         IpcCommand::InstallExtensionFromStore { url } => {
             check_len("store url", url, MAX_STORE_URL_INPUT_LEN)?;
             if url.contains('\0') {
@@ -1057,6 +1068,8 @@ pub enum ChromeEvent {
     /// until the review (or an error / drop) arrives.
     ExtensionInstallChecking {
         store: String,
+        /// Identifies this request so a cancel only stops this install.
+        generation: u64,
     },
     /// The pending store install ended without a review modal.
     ExtensionInstallCheckingDone,

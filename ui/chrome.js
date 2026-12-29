@@ -834,14 +834,17 @@
         showExtensionInstallReview(ev);
         return;
       case "ExtensionInstallChecking":
-        showInstallChecking(ev.store || "");
+        showInstallChecking(ev.store || "", Number(ev.generation) || 0);
         return;
-      case "ExtensionInstallCheckingDone":
-        if (installCheckingOpen) {
-          installCheckingOpen = false;
-          if (modalOpen()) closeModal();
+      case "ExtensionInstallCheckingDone": {
+        const checking = modalOpen() && modalOnClose && modalOnClose.installChecking;
+        installCheckingOpen = false;
+        if (checking) {
+          modalOnClose.finished = true;
+          closeModal();
         }
         return;
+      }
       case "Toast":
         if (ui.storeInstallBusy && !/^Downloading from /.test(ev.message || "")) { ui.storeInstallBusy = false; renderStoreInstallPill(); }
         toast(ev.message || "");
@@ -2819,7 +2822,15 @@
     if (opts.leftAction) actions.insertAdjacentHTML("afterbegin", '<button class="btn ' + (opts.leftAction.kind || "danger") + '" data-modal-left="1">' + esc(opts.leftAction.label) + '</button><span class="spacer"></span>');
     $("#modal-backdrop").hidden = false;
     syncOverlay();
+    const previous = modalOnClose;
     modalOnClose = opts;
+    installCheckingOpen = !!opts.installChecking;
+    if (previous && previous.installChecking) {
+      // A newer checking request or the review replaces it without cancelling.
+      // Any other dialog replacing it cancels the hidden install.
+      if (opts.installChecking || opts.installReview) previous.finished = true;
+      else previous.onClose();
+    }
     const first = $("#modal-body input, #modal-body select");
     if (first) { first.focus(); if (first.select) first.select(); }
     $$("[data-modal-action]", actions).forEach((b) => b.addEventListener("click", () => {
@@ -2833,6 +2844,7 @@
     $("#modal-backdrop").hidden = true;
     const closing = modalOnClose;
     modalOnClose = null;
+    installCheckingOpen = false;
     if (closing && typeof closing.onClose === "function") closing.onClose();
     ui.pwEditPending = null;
     ui.pwEditReady = false;
@@ -2855,16 +2867,30 @@
   // of the same review must be ignored instead of cancelling the pending install.
   let pendingInstallReviewId = null;
   let installCheckingOpen = false;
-  function showInstallChecking(store) {
+  function showInstallChecking(store, generation) {
     if (pendingInstallReviewId && modalOpen()) return;
-    installCheckingOpen = true;
-    openModal({
+    // The same event is delivered twice; keep the modal that is already open.
+    if (modalOpen() && modalOnClose && modalOnClose.installChecking && modalOnClose.generation === generation) {
+      installCheckingOpen = true;
+      return;
+    }
+    const opts = {
       title: "Checking extension…",
       body: '<div class="ext-scan"><p class="ext-scan-summary">Downloading and scanning the extension' + (store ? " from " + esc(store) : "") + "…</p></div>",
       actions: [{ label: "Cancel", kind: "primary" }],
-      onClose: () => { installCheckingOpen = false; },
+      installChecking: true,
+      generation: generation,
+      onClose: () => {
+        if (!modalOnClose || !modalOnClose.installChecking) installCheckingOpen = false;
+        if (!opts.finished) {
+          opts.finished = true;
+          if (generation > 0) sendCmd("ExtensionInstallCancel", { generation: generation });
+        }
+      },
       enterSafe: true,
-    });
+    };
+    openModal(opts);
+    installCheckingOpen = true;
   }
   function extensionInstallReviewId(ev) {
     if (typeof ev.token === "string" && ev.token) return "token:" + ev.token;
@@ -2912,7 +2938,7 @@
         } },
       ];
     }
-    openModal({ title: blocked ? "Extension blocked" : clean ? "Install extension?" : "Review extension install", body: body, actions: actions, onClose: () => { pendingInstallReviewId = null; cancelExtensionInstallReview(); }, enterSafe: true });
+    openModal({ installReview: true, title: blocked ? "Extension blocked" : clean ? "Install extension?" : "Review extension install", body: body, actions: actions, onClose: () => { pendingInstallReviewId = null; cancelExtensionInstallReview(); }, enterSafe: true });
     const cancelBtn = $('#modal-actions [data-modal-action="0"]');
     if (cancelBtn) cancelBtn.focus();
   }
