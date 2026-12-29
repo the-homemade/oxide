@@ -499,7 +499,17 @@ pub const STORE_INSTALL_HOOK_SCRIPT: &str = r#"(function () {
     window.__oxideStoreInstallHook = true;
 
     var REMOVE_WORDS = /\b(remove|uninstall|entfernen|supprimer|eliminar|remover|rimuovere|usun|удалить)\b|削除|제거|移除|删除/i;
-    var CWS_LABELS = ["add to chrome", "add to edge", "add extension", "add to chromium"];
+    var CWS_LABELS = [
+      "add to chrome", "add to edge", "add extension", "add to chromium",
+      "add to microsoft edge", "add to microsoftedge",
+      "zu chrome hinzufügen", "zu chrome hinzufugen", "zu microsoft edge hinzufügen",
+      "ajouter à chrome", "ajouter a chrome", "ajouter à microsoft edge",
+      "añadir a chrome", "anadir a chrome", "añadir a microsoft edge",
+      "adicionar ao chrome", "adicionar ao microsoft edge",
+      "aggiungi a chrome", "aggiungi a microsoft edge",
+      "dodaj do chrome", "toevoegen aan chrome",
+      "добавить в chrome", "chrome に追加", "chrome에 추가", "添加至 chrome", "添加到 chrome"
+    ];
     var AMO_LABELS = ["add to firefox", "install theme", "download file"];
     var lastSent = 0;
 
@@ -531,7 +541,7 @@ pub const STORE_INSTALL_HOOK_SCRIPT: &str = r#"(function () {
         // the committed page to be the store and always asks for confirmation.
         if (
           ctl.tagName === "BUTTON" &&
-          /\bchrome\b/.test(label) &&
+          (/\bchrome\b/.test(label) || /\bedge\b/.test(label)) &&
           ctl.closest("header, [role='main'], main")
         ) {
           return ctl;
@@ -584,8 +594,12 @@ pub const STORE_INSTALL_HOOK_SCRIPT: &str = r#"(function () {
         if (e.button !== undefined && e.button !== 0) return;
         if (!isDetailPage()) return;
         if (!findControl(e)) return;
+        e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
+        // preventDefault on pointerdown can suppress the later click, so start
+        // the Oxide install here. send() is debounced if click still arrives.
+        send();
       },
       true,
     );
@@ -760,6 +774,29 @@ pub fn resolve_sentinel_store_url(target: &str, committed_url: &str) -> String {
         Some(committed_target) if committed_target == param_target => param,
         Some(_) => committed.to_string(),
     }
+}
+
+/// Chooses the store page URL a sentinel navigation is judged against.
+///
+/// `committed_url` is the URL of the last full top-level load. Store pages are
+/// single-page apps, so after the user moves between extensions inside the
+/// store it can still name the extension that was loaded first. `live_url` is
+/// the webview's current source URL, which follows those in-page navigations.
+/// The live URL is used only when it is an HTTPS page on the same exact store
+/// host as the committed URL; otherwise the committed URL is kept, so the
+/// committed-host check still decides whether the tab is on a store at all.
+pub fn sentinel_page_url(committed_url: &str, live_url: Option<&str>) -> String {
+    let committed = committed_url.trim();
+    let Some(live) = live_url.map(str::trim).filter(|u| !u.is_empty()) else {
+        return committed.to_string();
+    };
+    if is_store_install_sentinel(live) || !is_store_page_url(committed) || !is_store_page_url(live) {
+        return committed.to_string();
+    }
+    if url_host(live).is_none() || url_host(live) != url_host(committed) {
+        return committed.to_string();
+    }
+    live.to_string()
 }
 
 /// Decides what a tab navigation to `target` means.

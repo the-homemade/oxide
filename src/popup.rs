@@ -313,6 +313,7 @@ impl PopupHost {
         let view = attach_popup(&window, builder)
             .map_err(|e| format!("could not create popup webview: {e}"))?;
         webview::attach_popup_shortcuts(&view, parent_id);
+        webview::disable_default_context_menu(&view);
 
         Ok(Self {
             view,

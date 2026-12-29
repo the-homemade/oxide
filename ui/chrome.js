@@ -47,6 +47,15 @@
 (function () {
   "use strict";
 
+  // Oxide's own UI never shows the engine's stock right-click menu (Edge's on
+  // Windows). Text fields keep it so Cut/Copy/Paste stay available there.
+  document.addEventListener("contextmenu", (e) => {
+    const t = e.target;
+    const editable = t && t.closest && t.closest("input, textarea, [contenteditable=''], [contenteditable='true']");
+    if (!editable) e.preventDefault();
+  }, true);
+
+
   // ======================================================================
   // Utilities
   // ======================================================================
@@ -248,7 +257,7 @@
     p = p || {};
     switch (type) {
       case "chrome.ready": return sendCmd("UiReady");
-      case "chrome.layout": return sendCmd("SetChromeLayout", { top_height: p.height, sidebar_width: p.sidebarWidth || 0 });
+      case "chrome.layout": return sendCmd("SetChromeLayout", { top_height: p.height, sidebar_width: p.sidebarWidth || 0, dpr: window.devicePixelRatio || 1 });
       case "chrome.overlay": {
         const msg = { open: !!p.open };
         if (p.open && p.full) msg.full = true;
@@ -821,7 +830,17 @@
       case "ExtensionInstallReview":
         ui.storeInstallBusy = false;
         renderStoreInstallPill();
+        installCheckingOpen = false;
         showExtensionInstallReview(ev);
+        return;
+      case "ExtensionInstallChecking":
+        showInstallChecking(ev.store || "");
+        return;
+      case "ExtensionInstallCheckingDone":
+        if (installCheckingOpen) {
+          installCheckingOpen = false;
+          if (modalOpen()) closeModal();
+        }
         return;
       case "Toast":
         if (ui.storeInstallBusy && !/^Downloading from /.test(ev.message || "")) { ui.storeInstallBusy = false; renderStoreInstallPill(); }
@@ -1459,7 +1478,7 @@
     const theme = currentTheme();
     return {
       x, y, width, height,
-      payload: JSON.stringify({ theme: theme, panels: panels, inputs: inputs })
+      payload: JSON.stringify({ theme: theme, panels: panels, inputs: inputs, dpr: window.devicePixelRatio || 1 })
     };
   }
   function presentFloatingPopup() {
@@ -2835,6 +2854,18 @@
   // twice (__OXIDE_EVENT__ and the "oxide" CustomEvent), so the second delivery
   // of the same review must be ignored instead of cancelling the pending install.
   let pendingInstallReviewId = null;
+  let installCheckingOpen = false;
+  function showInstallChecking(store) {
+    if (pendingInstallReviewId && modalOpen()) return;
+    installCheckingOpen = true;
+    openModal({
+      title: "Checking extension…",
+      body: '<div class="ext-scan"><p class="ext-scan-summary">Downloading and scanning the extension' + (store ? " from " + esc(store) : "") + "…</p></div>",
+      actions: [{ label: "Cancel", kind: "primary" }],
+      onClose: () => { installCheckingOpen = false; },
+      enterSafe: true,
+    });
+  }
   function extensionInstallReviewId(ev) {
     if (typeof ev.token === "string" && ev.token) return "token:" + ev.token;
     // Blocked reviews carry no token; key them by their content.

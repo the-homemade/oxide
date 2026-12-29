@@ -84,9 +84,18 @@ pub enum UserEvent {
         token: u64,
         path: Option<PathBuf>,
     },
+    /// Save dialog for "Save image as…" closed on its background thread.
+    SaveImageDialogDone {
+        window: WindowId,
+        url: String,
+        path: Option<PathBuf>,
+    },
     /// Store extension download finished on its background thread.
     ExtensionStoreDownloadDone {
         window: WindowId,
+        /// Install generation this download belongs to (see
+        /// `store_install_generation`).
+        generation: u64,
         result: Result<PathBuf, String>,
     },
 }
@@ -140,6 +149,10 @@ struct BrowserWindow {
     reader_generation: u64,
     /// Open custom page right-click menu, if any.
     page_menu: Option<PendingPageMenu>,
+    /// Chrome `devicePixelRatio`: physical pixels per CSS pixel.
+    /// On Linux this can differ from the window scale factor when GDK_DPI_SCALE
+    /// is fractional, so popup sizing uses this when the chrome has reported it.
+    chrome_dpr: Option<f64>,
     /// Session-only badge overrides for a private window.
     private_badges: HashMap<String, (String, Option<String>)>,
 }
@@ -309,6 +322,17 @@ pub struct App {
     /// flight: its result must always be confirmed in the review modal, and
     /// it must not replace a review that is already open.
     store_download_sentinel: Option<&'static str>,
+    /// Bumped for every store install request that starts (or supersedes) a
+    /// download. A finished download whose generation is older is stale and
+    /// its result is dropped.
+    store_install_generation: u64,
+    /// Tab and store page a sentinel-started download belongs to, so the
+    /// result can be dropped if that tab has moved to another page.
+    store_download_origin: Option<(u64, String)>,
+    /// Latest sentinel install request that arrived while an earlier store
+    /// download was still running. It replaces the earlier one, whose result
+    /// is dropped, and starts when that download finishes.
+    store_install_queued: Option<(WindowId, u64, String, &'static str)>,
     adblock_persist: bool,
     /// Monotonic token for custom page context menus.
     page_menu_token: u64,
@@ -619,6 +643,9 @@ pub fn run(start_private: bool) -> Result<(), String> {
         pending_save_page: HashMap::new(),
         view_source_tabs: HashMap::new(),
         store_download_sentinel: None,
+        store_install_generation: 0,
+        store_download_origin: None,
+        store_install_queued: None,
         adblock_persist: !start_private,
     };
 
@@ -655,14 +682,21 @@ pub fn run(start_private: bool) -> Result<(), String> {
             }) => {
                 app.on_extension_picker_done(window, unpacked, path);
             }
-            Event::UserEvent(UserEvent::ExtensionStoreDownloadDone { window, result }) => {
-                app.on_extension_store_download_done(window, result);
+            Event::UserEvent(UserEvent::ExtensionStoreDownloadDone {
+                window,
+                generation,
+                result,
+            }) => {
+                app.on_extension_store_download_done(window, generation, result);
             }
             Event::UserEvent(UserEvent::PageSourceCaptured { token, payload }) => {
                 app.on_page_source_captured(token, &payload);
             }
             Event::UserEvent(UserEvent::SavePageDialogDone { token, path }) => {
                 app.on_save_page_dialog_done(token, path);
+            }
+            Event::UserEvent(UserEvent::SaveImageDialogDone { window, url, path }) => {
+                app.on_save_image_dialog_done(window, url, path);
             }
             Event::UserEvent(UserEvent::ReaderImagesReady { window, tab, article }) => {
                 app.apply_reader_article(window, tab, article);
@@ -898,6 +932,7 @@ impl App {
             reader_pending: HashMap::new(),
             reader_generation: 0,
             page_menu: None,
+            chrome_dpr: None,
             private_badges: HashMap::new(),
         };
         win.chrome_height = win.chrome_height_default(&win_cfg);
@@ -2615,7 +2650,12 @@ impl App {
                     }
                 }
             }
-            IpcCommand::SetChromeLayout { top_height, sidebar_width } => {
+            IpcCommand::SetChromeLayout { top_height, sidebar_width, dpr } => {
+                if let Some(d) = dpr.filter(|d| d.is_finite() && *d > 0.0 && *d <= 16.0) {
+                    if let Some(w) = self.windows.get_mut(&wid) {
+                        w.chrome_dpr = Some(d);
+                    }
+                }
                 if let Some(sw) = sidebar_width {
                     tracing::trace!(sw, "chrome reported sidebar width");
                 }
@@ -2846,7 +2886,7 @@ impl App {
                 self.confirm_extension_install(wid, &token, accept);
             }
             IpcCommand::InstallExtensionFromStore { url } => {
-                self.install_extension_from_store(wid, &url, None);
+                self.install_extension_from_store(wid, &url, None, None);
             }
             IpcCommand::PageContextMenuAction { token, action } => {
                 self.on_page_context_menu_action(wid, token, &action);
@@ -3935,6 +3975,17 @@ impl App {
         let nav_generation = t.nav_generation;
         self.page_menu_token = self.page_menu_token.wrapping_add(1);
         let token = self.page_menu_token;
+        // Linux reports the click in GTK application pixels. Chrome lays the menu
+        // out in CSS pixels, which shrink relative to those pixels when
+        // devicePixelRatio is higher than the integer GDK scale.
+        #[cfg(target_os = "linux")]
+        let (x, y) = {
+            let w = self.windows.get(&wid).unwrap();
+            let window_scale = w.host.window.scale_factor();
+            let dpr = w.chrome_dpr.unwrap_or(window_scale);
+            let factor = if dpr.is_finite() && dpr > 0.0 { window_scale / dpr } else { 1.0 };
+            (x * factor, y * factor)
+        };
         if let Some(w) = self.windows.get_mut(&wid) {
             w.page_menu = Some(PendingPageMenu {
                 token,
@@ -4141,6 +4192,24 @@ impl App {
                 );
                 self.capture_page_source(wid, tab, token);
             }
+            MenuAction::SaveImage => {
+                if let Some(url) = ctx.image_url.as_deref().filter(|u| context_menu::is_web_url(u)) {
+                    let url = url.trim().to_string();
+                    let suggested = suggested_image_filename(&url);
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let path = rfd::FileDialog::new()
+                            .set_title("Save image as")
+                            .set_file_name(&suggested)
+                            .save_file();
+                        let _ = proxy.send_event(UserEvent::SaveImageDialogDone {
+                            window: wid,
+                            url,
+                            path,
+                        });
+                    });
+                }
+            }
             MenuAction::SavePage => {
                 if let Some(v) = self.windows.get(&wid).and_then(|w| w.views.get(&tab)) {
                     if webview::show_native_save_as(v) {
@@ -4282,6 +4351,65 @@ impl App {
             p.html = Some(source);
         }
         self.finish_save_page(token);
+    }
+
+    fn on_save_image_dialog_done(&mut self, wid: WindowId, url: String, path: Option<PathBuf>) {
+        let Some(path) = path else { return };
+        if !crate::context_menu::is_web_url(&url) {
+            return;
+        }
+        let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(false);
+        let id = self.downloads_for(private).start_with_destination(&url, path.clone());
+        let path = self
+            .downloads_for(private)
+            .get(id)
+            .map(|item| item.destination.clone())
+            .unwrap_or(path);
+        let flag = crate::downloads::register_cancel_flag(id);
+        let proxy = self.proxy.clone();
+        std::thread::Builder::new()
+            .name("oxide-save-image".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = proxy.send_event(UserEvent::RetryDownloadDone {
+                            window: wid,
+                            id,
+                            path,
+                            success: false,
+                            error: Some(e.to_string()),
+                        });
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let result = download_url_to_path(&url, &path, id, &flag, &proxy, wid).await;
+                    crate::downloads::clear_cancel_flag(id);
+                    match result {
+                        Ok(()) => {
+                            let _ = proxy.send_event(UserEvent::RetryDownloadDone {
+                                window: wid,
+                                id,
+                                path,
+                                success: true,
+                                error: None,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&path).await;
+                            let _ = proxy.send_event(UserEvent::RetryDownloadDone {
+                                window: wid,
+                                id,
+                                path,
+                                success: false,
+                                error: Some(e),
+                            });
+                        }
+                    }
+                });
+            })
+            .ok();
     }
 
     fn on_save_page_dialog_done(&mut self, token: u64, path: Option<PathBuf>) {
@@ -4591,15 +4719,30 @@ impl App {
         let review_pending = self.shared.extensions.has_pending_install();
         let now = Instant::now();
         let cooldown = crate::extensions::store::SENTINEL_INSTALL_COOLDOWN;
+        // The store is a single-page app: the committed URL is the last full
+        // load, which can be a different extension than the one on screen.
+        // The webview's current source URL follows in-page navigations.
+        let live_url = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.views.get(&tab))
+            .and_then(|v| v.url().ok());
         let decision = {
             let Some(t) = self.windows.get(&wid).and_then(|w| w.tabs.get(tab)) else {
                 return;
             };
+            let page_url = t
+                .sentinel_committed_url()
+                .map(|c| crate::extensions::store::sentinel_page_url(c, live_url.as_deref()));
             let state = SentinelTabState {
-                committed_url: t.sentinel_committed_url(),
+                committed_url: page_url.as_deref(),
                 private,
                 review_pending,
-                cooling_down: t.sentinel_cooling_down(now, cooldown),
+                // The cooldown stops double clicks from reopening a review.
+                // While an earlier store download is still running, a new
+                // click is a newer request that replaces it instead.
+                cooling_down: t.sentinel_cooling_down(now, cooldown)
+                    && !self.extension_store_downloading.load(Ordering::Acquire),
             };
             crate::extensions::store::store_install_request(target, &state)
         };
@@ -4611,7 +4754,7 @@ impl App {
                 self.toast(wid, "Extensions cannot be installed from a private window");
             }
             StoreInstallRequest::Install { url, store } => {
-                if self.install_extension_from_store(wid, &url, Some(store)) {
+                if self.install_extension_from_store(wid, &url, Some(store), Some(tab)) {
                     if let Some(t) = self.windows.get_mut(&wid).and_then(|w| w.tabs.get_mut(tab)) {
                         t.note_sentinel_install(now);
                     }
@@ -4629,6 +4772,7 @@ impl App {
         wid: WindowId,
         url: &str,
         sentinel_store: Option<&'static str>,
+        sentinel_tab: Option<u64>,
     ) -> bool {
         let private = self.windows.get(&wid).map(|w| w.private).unwrap_or(true);
         if private {
@@ -4651,11 +4795,28 @@ impl App {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            // A newer click on a store install button replaces the download
+            // still running: that older result is dropped when it arrives and
+            // this request starts right after.
+            if let (Some(store), Some(tab)) = (sentinel_store, sentinel_tab) {
+                self.store_install_generation =
+                    self.store_install_generation.wrapping_add(1);
+                self.store_install_queued = Some((wid, tab, url.to_string(), store));
+                self.show_install_checking(wid, store);
+                return true;
+            }
             self.toast(wid, "An extension download is already in progress");
             return false;
         }
+        self.store_install_generation = self.store_install_generation.wrapping_add(1);
+        self.store_install_queued = None;
+        self.store_download_origin = sentinel_tab.map(|tab| (tab, url.to_string()));
         self.store_download_sentinel = sentinel_store;
+        if let Some(store) = sentinel_store {
+            self.show_install_checking(wid, store);
+        }
         self.toast(wid, &format!("Downloading from {}…", target.store_name()));
+        let generation = self.store_install_generation;
         let proxy = self.proxy.clone();
         let guard = StoreDownloadFlagGuard(Some(Arc::clone(&self.extension_store_downloading)));
         let spawned = std::thread::Builder::new()
@@ -4676,6 +4837,7 @@ impl App {
                 if proxy
                     .send_event(UserEvent::ExtensionStoreDownloadDone {
                         window: wid,
+                        generation,
                         result,
                     })
                     .is_ok()
@@ -4689,23 +4851,105 @@ impl App {
             tracing::warn!(error = %e, "could not start extension download thread");
             self.toast(wid, "Could not start the extension download");
             self.store_download_sentinel = None;
+            self.dismiss_install_checking(wid);
             return false;
         }
         true
     }
 
+    /// Tells the chrome to show the "Checking…" install modal right away.
+    fn show_install_checking(&mut self, wid: WindowId, store: &str) {
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ChromeEvent::ExtensionInstallChecking {
+                store: store.to_string(),
+            });
+        }
+    }
+
+    /// Closes a "Checking…" modal that will not be replaced by a review.
+    fn dismiss_install_checking(&mut self, wid: WindowId) {
+        if let Some(w) = self.windows.get_mut(&wid) {
+            w.emit(ChromeEvent::ExtensionInstallCheckingDone);
+        }
+    }
+
+    /// Starts the newest sentinel request that arrived while a download ran.
+    /// Returns true when a new download was started.
+    fn start_queued_store_install(&mut self) -> bool {
+        let Some((wid, tab, url, store)) = self.store_install_queued.take() else {
+            return false;
+        };
+        if !self.windows.contains_key(&wid) {
+            return false;
+        }
+        self.install_extension_from_store(wid, &url, Some(store), Some(tab))
+    }
+
+    /// True when the tab a sentinel download was started from still shows the
+    /// same store extension. Uses the webview's live URL (SPA navigations),
+    /// falling back to the committed URL.
+    fn store_download_origin_still_current(&self, wid: WindowId, tab: u64, url: &str) -> bool {
+        use crate::extensions::store;
+        let Some(w) = self.windows.get(&wid) else { return false };
+        let Some(t) = w.tabs.get(tab) else { return false };
+        let Some(committed) = t.sentinel_committed_url() else {
+            return false;
+        };
+        let live = w.views.get(&tab).and_then(|v| v.url().ok());
+        let page = store::sentinel_page_url(committed, live.as_deref());
+        if !store::is_store_page_url(&page) {
+            return false;
+        }
+        match (store::parse_store_url(&page), store::parse_store_url(url)) {
+            // Still on a detail page: it must be the same extension.
+            (Ok(now), Ok(want)) => now == want,
+            // Moved to a store listing page (SPA): the click is no longer
+            // about the page on screen only if the listing is a different
+            // store; otherwise keep the result, the review still asks.
+            _ => store::parse_store_url(url).is_ok(),
+        }
+    }
+
     fn on_extension_store_download_done(
         &mut self,
         wid: WindowId,
+        generation: u64,
         result: Result<PathBuf, String>,
     ) {
         self.extension_store_downloading
             .store(false, Ordering::Release);
         let sentinel_store = self.store_download_sentinel.take();
+        let origin = self.store_download_origin.take();
+        if generation != self.store_install_generation {
+            // Superseded by a newer install request.
+            tracing::debug!("dropped superseded store download");
+            if let Ok(p) = &result {
+                crate::extensions::store::remove_download(p);
+            }
+            if !self.start_queued_store_install() {
+                self.dismiss_install_checking(wid);
+            }
+            return;
+        }
+        self.store_install_queued = None;
+        if let (Some(store), Some((tab, url))) = (sentinel_store, origin.as_ref()) {
+            let _ = store;
+            if self.windows.contains_key(&wid)
+                && !self.store_download_origin_still_current(wid, *tab, url)
+            {
+                tracing::debug!("dropped store download; the tab moved to another page");
+                if let Ok(p) = &result {
+                    crate::extensions::store::remove_download(p);
+                }
+                self.dismiss_install_checking(wid);
+                return;
+            }
+        }
         let path = match result {
             Ok(p) => p,
             Err(e) => {
                 if self.windows.contains_key(&wid) {
+                    self.dismiss_install_checking(wid);
                     self.toast(wid, &e);
                 }
                 return;
@@ -5177,7 +5421,15 @@ impl App {
             if w.overlay_opened_at.is_none() {
                 w.overlay_opened_at = Some(Instant::now());
             }
-            let scale = w.host.window.scale_factor();
+            if let Some(d) = parsed.get("dpr").and_then(|v| v.as_f64()).filter(|d| d.is_finite() && *d > 0.0 && *d <= 16.0) {
+                w.chrome_dpr = Some(d);
+            }
+            let window_scale = w.host.window.scale_factor();
+            // CSS pixels map to physical pixels by devicePixelRatio. On Linux a
+            // fractional GDK_DPI_SCALE changes that ratio without changing the
+            // integer window scale factor, which otherwise sizes the popup in
+            // CSS pixels and clamps it against the wrong viewport.
+            let scale = w.chrome_dpr.unwrap_or(window_scale);
             let inner = w
                 .host
                 .window
@@ -5315,6 +5567,18 @@ pub fn tab_security_state(internal: bool, url: &str) -> crate::url::SecurityStat
     } else {
         crate::url::security_state(url)
     }
+}
+
+fn suggested_image_filename(image_url: &str) -> String {
+    let name = url::Url::parse(image_url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut s| s.next_back().map(str::to_string))
+        })
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "image".into());
+    crate::downloads::sanitize_filename(&name)
 }
 
 fn suggested_page_filename(page_url: &str) -> String {

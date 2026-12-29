@@ -659,6 +659,9 @@ fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
         // opening two tabs), so only shortcuts the UI does not handle are forwarded.
         let builder = Self::disable_webview2_extensions(builder);
         let view = self.attach(builder)?;
+        #[cfg(target_os = "linux")]
+        relax_child_size_request(&view);
+        disable_default_context_menu(&view);
         platform::attach_chrome_shortcuts(&view, window_id);
         Ok(view)
     }
@@ -736,6 +739,22 @@ fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
         initialization_scripts: &[String],
         view_source: bool,
     ) -> wry::Result<WebView> {
+        // The token of this view-source tab's own document, so it can never
+        // navigate to another view-source tab's document.
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+        ))]
+        let view_source_scheme_registered =
+            context.is_custom_protocol_registered(crate::context_menu::VIEW_SOURCE_SCHEME);
+        let own_source_token = if view_source {
+            crate::context_menu::view_source_token_from_url(url)
+        } else {
+            None
+        };
         let s1 = sink.clone();
         let s2 = sink.clone();
         let s3 = sink.clone();
@@ -752,7 +771,9 @@ fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
             .with_navigation_handler(move |target| {
                 if view_source {
                     // A view-source tab only ever shows its own in-memory document.
-                    let allowed = crate::context_menu::is_view_source_url(&target)
+                    let allowed = (crate::context_menu::is_view_source_url(&target)
+                        && own_source_token.is_some()
+                        && crate::context_menu::view_source_token_from_url(&target) == own_source_token)
                         || target.trim().eq_ignore_ascii_case("about:blank");
                     if !allowed {
                         tracing::debug!(url = %target, "blocked navigation in a view-source tab");
@@ -785,10 +806,34 @@ fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
         }
         let mut builder = builder;
         if view_source {
-            builder = builder.with_custom_protocol(
-                crate::context_menu::VIEW_SOURCE_SCHEME.to_string(),
-                move |_id, request| crate::context_menu::handle_view_source_request(&request),
-            );
+            // On Linux wry registers custom schemes on the shared WebContext, so
+            // registering oxide-src again for a second view-source tab fails with
+            // "Duplicate custom protocol" and the tab stays blank. The scheme is
+            // registered once per context there; its handler routes by token.
+            // On Windows the handler is attached per webview, so every
+            // view-source tab registers it.
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+            ))]
+            let register = !view_source_scheme_registered;
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+            )))]
+            let register = true;
+            if register {
+                builder = builder.with_custom_protocol(
+                    crate::context_menu::VIEW_SOURCE_SCHEME.to_string(),
+                    move |_id, request| crate::context_menu::handle_view_source_request(&request),
+                );
+            }
         }
         let builder = builder
             .with_on_page_load_handler(move |ev, url| {
@@ -827,6 +872,8 @@ fn disable_webview2_extensions(builder: WebViewBuilder) -> WebViewBuilder {
             .with_bounds(self.content_rect(DEFAULT_CHROME_HEIGHT));
         let builder = Self::disable_webview2_extensions(builder);
         let view = self.attach(builder)?;
+        #[cfg(target_os = "linux")]
+        relax_child_size_request(&view);
         platform::attach_shortcuts(&view, window_id);
         platform::attach_tab_focus(&view, window_id, tab, sink.clone());
         platform::install_request_blocking(&view, tab, window_id, sink.clone(), hooks);
@@ -1105,7 +1152,38 @@ if(!s){{s=document.createElement('style');s.id='__oxide_cosmetic';\
 static SHORTCUT_SENDER: std::sync::OnceLock<Box<dyn Fn(WindowId, Shortcut) + Send + Sync>> =
     std::sync::OnceLock::new();
 
+/// wry gives each child webview in the gtk::Fixed a size request equal to its
+/// initial bounds. GTK treats that request as the window's minimum, so the
+/// window cannot shrink below its starting size (1280x820, doubled again at
+/// GDK_SCALE=2). Clearing the request lets the 480x320 minimum take effect.
+#[cfg(target_os = "linux")]
+fn relax_child_size_request(view: &WebView) {
+    use gtk::prelude::*;
+    use wry::WebViewExtUnix;
+    view.webview().set_size_request(-1, -1);
+}
+
 /// Captures browser shortcuts inside the floating popup and delivers them to the parent window.
+/// Turns off the engine's stock right-click menu on an Oxide-owned UI webview
+/// (chrome, floating popup). Without this, WebView2 shows Edge's menu inside
+/// Oxide's own dialogs. Text editing still works with keyboard shortcuts.
+pub fn disable_default_context_menu(view: &WebView) {
+    #[cfg(target_os = "windows")]
+    {
+        use wry::WebViewExtWindows;
+        unsafe {
+            let Ok(core) = view.webview().Settings() else { return };
+            if let Err(e) = core.SetAreDefaultContextMenusEnabled(false) {
+                tracing::debug!(error = %e, "could not disable default context menus");
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = view;
+    }
+}
+
 pub fn attach_popup_shortcuts(view: &WebView, parent: WindowId) {
     platform::attach_shortcuts(view, parent);
 }
