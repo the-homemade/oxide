@@ -366,6 +366,27 @@ fn page_menu_document_unchanged(opened: u64, current: u64) -> bool {
     opened == current
 }
 
+/// Chrome renders page menus asynchronously. A refresh that was sent before
+/// chrome learned that navigation dismissed the menu must not reopen it.
+fn page_menu_popup_allowed(payload: &Value, current: Option<u64>) -> bool {
+    if let Some(token) = payload.get("page_menu_token") {
+        return token.as_u64().is_some_and(|t| Some(t) == current);
+    }
+    // A page-menu panel without a token cannot be tied to a live menu.
+    let has_page_menu = payload
+        .get("panels")
+        .and_then(Value::as_array)
+        .is_some_and(|panels| {
+            panels.iter().any(|p| {
+                p.get("id").and_then(Value::as_str) == Some("ctx-menu")
+                    && p.get("className")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.split_whitespace().any(|c| c == "page-ctx"))
+            })
+        });
+    !has_page_menu
+}
+
 /// A "View page source" request waiting for the page HTML.
 #[derive(Debug, Clone)]
 struct PendingViewSource {
@@ -1868,6 +1889,9 @@ impl App {
             HostEvent::ExtIpc { window, ext_id, body } => {
                 self.on_ext_ipc(target, window, &ext_id, &body);
             }
+            HostEvent::PageNavigation { window, tab } => {
+                self.note_tab_navigation(window, tab);
+            }
             HostEvent::PageLoad { window, tab, started, url } => {
                 let Some(w) = self.windows.get_mut(&window) else { return };
                 let Some(t) = w.tabs.get_mut(tab) else { return };
@@ -2651,8 +2675,15 @@ impl App {
                     self.show_internal(wid, tab, page, true);
                 }
             }
-            IpcCommand::SetChromeOverlay { open, height, full } => {
+            IpcCommand::SetChromeOverlay { open, height, full, page_menu_token } => {
                 if let Some(w) = self.windows.get_mut(&wid) {
+                    if open {
+                        if let Some(token) = page_menu_token {
+                            if w.page_menu.as_ref().map(|m| m.token) != Some(token) {
+                                return;
+                            }
+                        }
+                    }
                     let was_open = w.overlay;
                     w.overlay = open;
                     if open {
@@ -4822,6 +4853,14 @@ impl App {
             StoreInstallRequest::RejectedPrivate => {
                 self.toast(wid, "Extensions cannot be installed from a private window");
             }
+            StoreInstallRequest::Duplicate => {
+                if self.extension_store_downloading.load(Ordering::Acquire)
+                    || self.store_install_queued.is_some()
+                    || self.shared.extensions.has_pending_install()
+                {
+                    self.toast(wid, "An install is already in progress");
+                }
+            }
             StoreInstallRequest::Install { url, store } => {
                 if self.install_extension_from_store(wid, &url, Some(store), Some(tab)) {
                     if let Some(t) = self.windows.get_mut(&wid).and_then(|w| w.tabs.get_mut(tab)) {
@@ -4850,6 +4889,7 @@ impl App {
         }
         if sentinel_store.is_some() && self.shared.extensions.has_pending_install() {
             tracing::debug!("ignored store install sentinel while a review is open");
+            self.toast(wid, "An install is already in progress");
             return false;
         }
         let target = match crate::extensions::store::parse_store_url(url) {
@@ -4879,7 +4919,7 @@ impl App {
                 self.show_install_checking(wid, store);
                 return true;
             }
-            self.toast(wid, "An extension download is already in progress");
+            self.toast(wid, "An install is already in progress");
             return false;
         }
         self.store_install_generation = self.store_install_generation.wrapping_add(1);
@@ -5528,6 +5568,16 @@ impl App {
     ) {
         let mut parsed: Value = serde_json::from_str(payload).unwrap_or(json!({}));
         if let Some(w) = self.windows.get_mut(&wid) {
+            let current = w.page_menu.as_ref().and_then(|m| {
+                w.tabs
+                    .get(m.tab)
+                    .filter(|t| page_menu_document_unchanged(m.nav_generation, t.nav_generation))
+                    .map(|_| m.token)
+            });
+            if !page_menu_popup_allowed(&parsed, current) {
+                tracing::debug!("ignored stale page context menu popup");
+                return;
+            }
             w.overlay = true;
             w.overlay_full = false;
             if w.overlay_opened_at.is_none() {
@@ -5838,6 +5888,45 @@ mod tests {
         assert!(page_menu_document_unchanged(3, 3));
         // Any navigation start/commit or browser-initiated load bumps it.
         assert!(!page_menu_document_unchanged(3, 4));
+    }
+
+    #[test]
+    fn stale_page_menu_popups_are_rejected() {
+        let menu = json!({
+            "page_menu_token": 4,
+            "panels": [{"id": "ctx-menu", "className": "popover menu ctx page-ctx"}]
+        });
+        assert!(page_menu_popup_allowed(&menu, Some(4)));
+        assert!(!page_menu_popup_allowed(&menu, None));
+        assert!(!page_menu_popup_allowed(&menu, Some(5)));
+        let untagged = json!({
+            "panels": [{"id": "ctx-menu", "className": "popover menu ctx page-ctx"}]
+        });
+        assert!(!page_menu_popup_allowed(&untagged, Some(4)));
+        let toolbar = json!({"panels": [{"id": "menu-pop", "className": "popover"}]});
+        assert!(page_menu_popup_allowed(&toolbar, None));
+        let tab_menu = json!({
+            "panels": [{"id": "ctx-menu", "className": "popover menu ctx"}]
+        });
+        assert!(page_menu_popup_allowed(&tab_menu, None));
+
+        let src = include_str!("../ui/chrome.js");
+        assert!(src.contains("page_menu_token: pageMenuToken"));
+        assert!(src.contains("msg.page_menu_token = p.page_menu_token"));
+    }
+
+    #[test]
+    fn every_top_level_navigation_invalidates_page_menus() {
+        let src = include_str!("app.rs");
+        let start = src.find("HostEvent::PageNavigation { window, tab } =>").unwrap();
+        let end = src[start..].find("HostEvent::TitleChanged").unwrap() + start;
+        let block = &src[start..end];
+        assert!(block.contains("self.note_tab_navigation(window, tab);"));
+        assert!(block.contains("HostEvent::PageLoad { window, tab, started, url }"));
+        assert!(block.contains("t.bump_nav_generation();"));
+        assert!(block.contains("self.dismiss_page_menu_for_navigation(window, tab);"));
+        let web = include_str!("webview.rs");
+        assert!(web.contains("platform::attach_tab_navigation(&view, window_id, tab, sink.clone());"));
     }
 
     #[test]

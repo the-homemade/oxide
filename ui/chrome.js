@@ -262,6 +262,7 @@
       case "chrome.layout": return sendCmd("SetChromeLayout", { top_height: p.height, sidebar_width: p.sidebarWidth || 0, dpr: window.devicePixelRatio || 1 });
       case "chrome.overlay": {
         const msg = { open: !!p.open };
+        if (p.open && p.page_menu_token != null) msg.page_menu_token = p.page_menu_token;
         if (p.open && p.full) msg.full = true;
         else if (p.open) {
           msg.full = false;
@@ -866,7 +867,7 @@
         return;
       }
       case "Toast":
-        if (ui.storeInstallBusy && !/^Downloading from /.test(ev.message || "")) { ui.storeInstallBusy = false; renderStoreInstallPill(); }
+        if (ui.storeInstallBusy && !/^Downloading from /.test(ev.message || "") && ev.message !== "An install is already in progress") { ui.storeInstallBusy = false; renderStoreInstallPill(); }
         toast(ev.message || "");
         return;
       case "Error":
@@ -1123,7 +1124,7 @@
     url = String(url || "").trim();
     if (!url) { toast("Paste a Chrome Web Store or Firefox Add-ons URL"); return; }
     if (state.private || !state.extensionsCanInstall) { toast("Extensions cannot be installed from a private window"); return; }
-    if (ui.storeInstallBusy) { toast("An extension download is already in progress"); return; }
+    if (ui.storeInstallBusy) { toast("An install is already in progress"); return; }
     ui.storeInstallBusy = true;
     renderStoreInstallPill();
     sendCmd("InstallExtensionFromStore", { url: url });
@@ -1460,6 +1461,10 @@
     const full = modalOpen() || ui.paletteOpen || ui.themeEditorOpen;
     const pop = popoverOpen();
     const open = full || pop;
+    const pageMenu = $("#ctx-menu");
+    if (!full && pageMenu && !pageMenu.hidden && pageMenu.classList.contains("page-ctx")) {
+      return { open, full, height: 0, page_menu_token: pageMenuToken };
+    }
     return { open, full, height: 0 };
   }
   function unionRect(a, b) {
@@ -1501,7 +1506,11 @@
     const theme = currentTheme();
     return {
       x, y, width, height,
-      payload: JSON.stringify({ theme: theme, panels: panels, inputs: inputs, dpr: window.devicePixelRatio || 1 })
+      payload: JSON.stringify(Object.assign(
+        { theme: theme, panels: panels, inputs: inputs, dpr: window.devicePixelRatio || 1 },
+        nodes.some((el) => el.id === "ctx-menu" && el.classList.contains("page-ctx"))
+          ? { page_menu_token: pageMenuToken } : {}
+      ))
     };
   }
   function presentFloatingPopup() {

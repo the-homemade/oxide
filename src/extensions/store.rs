@@ -512,6 +512,7 @@ pub const STORE_INSTALL_HOOK_SCRIPT: &str = r#"(function () {
     ];
     var AMO_LABELS = ["add to firefox", "install theme", "download file"];
     var lastSent = 0;
+    var duplicateSent = false;
 
     function labelOf(el) {
       var t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
@@ -573,8 +574,17 @@ pub const STORE_INSTALL_HOOK_SCRIPT: &str = r#"(function () {
 
     function send() {
       var now = Date.now();
-      if (now - lastSent < 1500) return;
+      if (now - lastSent < 1500) {
+        // Ask the browser to report the active install, without starting or
+        // replacing one. Send this notification only once per interval.
+        if (!duplicateSent) {
+          duplicateSent = true;
+          location.href = "https://oxide.localhost/install-from-store?duplicate=1&url=" + encodeURIComponent(location.href);
+        }
+        return;
+      }
       lastSent = now;
+      duplicateSent = false;
       location.href = "https://oxide.localhost/install-from-store?url=" + encodeURIComponent(location.href);
     }
 
@@ -715,6 +725,8 @@ pub enum StoreInstallRequest {
     Rejected,
     /// Sentinel from a store page in a private window: ignore, tell the user.
     RejectedPrivate,
+    /// Repeated request from a store page. Never starts an install.
+    Duplicate,
     /// Start the store install flow for this store page URL. The install must
     /// always be confirmed by the user in the review modal.
     Install { url: String, store: &'static str },
@@ -830,8 +842,12 @@ pub fn store_install_request(target: &str, state: &SentinelTabState<'_>) -> Stor
     if state.private {
         return StoreInstallRequest::RejectedPrivate;
     }
-    if state.review_pending || state.cooling_down {
-        return StoreInstallRequest::Rejected;
+    let duplicate = url::Url::parse(target.trim())
+        .map(|u| u.query_pairs().any(|(k, v)| k == "duplicate" && v == "1"))
+        .unwrap_or(false);
+    // This flag can only reduce what the request does; it grants no access.
+    if duplicate || state.review_pending || state.cooling_down {
+        return StoreInstallRequest::Duplicate;
     }
     let url = resolve_sentinel_store_url(target, committed_url);
     let store = parse_store_url(&url)
@@ -1281,10 +1297,16 @@ mod sentinel_tests {
         let s = sentinel_for(CWS);
         assert_eq!(
             store_install_request(&s, &SentinelTabState { review_pending: true, ..on_page(CWS) }),
-            StoreInstallRequest::Rejected
+            StoreInstallRequest::Duplicate
         );
         assert_eq!(
             store_install_request(&s, &SentinelTabState { cooling_down: true, ..on_page(CWS) }),
+            StoreInstallRequest::Duplicate
+        );
+        let duplicate = format!("{s}&duplicate=1");
+        assert_eq!(store_install_request(&duplicate, &on_page(CWS)), StoreInstallRequest::Duplicate);
+        assert_eq!(
+            store_install_request(&duplicate, &on_page("https://evil.test/")),
             StoreInstallRequest::Rejected
         );
         assert_eq!(SENTINEL_INSTALL_COOLDOWN, Duration::from_secs(3));
