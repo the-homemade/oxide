@@ -44,6 +44,44 @@ The latest beta is [**v0.1.6**](https://github.com/the-homemade/oxide/releases/t
 
 Each archive contains the binary, `README.md`, `LICENSE`, and the `ui/` and `assets/` files the browser loads at runtime. Unpack it and run `oxide-browser` (Windows needs the WebView2 Runtime). You can also [build from source](#build-from-source).
 
+### Installers
+
+Starting with the first release after v0.1.5, each release also includes installers next to the archives above:
+
+| Platform | Installer | File |
+|---|---|---|
+| Windows x86_64 | MSI installer | `oxide-browser-<version>-windows-x86_64.msi` |
+| Debian, Ubuntu and other .deb systems | Debian package | `oxide-browser-<version>-linux-x86_64.deb` |
+| Fedora, openSUSE and other .rpm systems | RPM package | `oxide-browser-<version>-linux-x86_64.rpm` |
+
+Every file is listed in the release's `SHA256SUMS.txt`.
+
+**Windows MSI.** Double-click the `.msi`, or install it from an elevated terminal:
+
+```powershell
+msiexec /i oxide-browser-<version>-windows-x86_64.msi
+```
+
+The installer is per-machine and installs Oxide into `Program Files\Oxide`, with a Start Menu shortcut. The setup wizard shows the MIT license and lets you add an optional desktop shortcut on the feature selection page. To add the desktop shortcut from the command line, pass `ADDLOCAL=ALL`:
+
+```powershell
+msiexec /i oxide-browser-<version>-windows-x86_64.msi ADDLOCAL=ALL
+```
+
+Newer versions upgrade an existing install in place. Uninstall Oxide from Settings, Apps, Installed apps. The MSI does not bundle the WebView2 Runtime; Windows 11 and most up-to-date Windows 10 machines already have it. If Oxide does not start, install the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) from Microsoft.
+
+**Linux packages.** Both packages install the browser, `ui/` and `assets/` into `/opt/oxide-browser`, a launcher at `/usr/bin/oxide-browser`, a desktop entry, and icons in the hicolor icon theme.
+
+```bash
+# Debian / Ubuntu
+sudo apt install ./oxide-browser-<version>-linux-x86_64.deb
+
+# Fedora
+sudo dnf install ./oxide-browser-<version>-linux-x86_64.rpm
+```
+
+Then start `oxide-browser` from the app menu or a terminal. The packages depend on WebKitGTK 4.1 and GTK 3 (`libwebkit2gtk-4.1-0` and `libgtk-3-0` on Debian/Ubuntu, `webkit2gtk4.1` and `gtk3` on Fedora).
+
 ## Features
 
 | | |
@@ -159,7 +197,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) then builds `oxide-browser` in `--release` mode for Windows (`x86_64-pc-windows-msvc`) and Linux (`x86_64-unknown-linux-gnu`). Each archive contains the binary, `README.md`, `LICENSE`, the `ui/` and `assets/` files the browser loads at runtime, and a `SHA256SUMS.txt`. The workflow publishes a GitHub Release with `oxide-browser-<version>-windows-x86_64.zip`, `oxide-browser-<version>-linux-x86_64.tar.gz`, and a combined `SHA256SUMS.txt`. Running the Release workflow from the Actions tab (`workflow_dispatch`) builds the same archives and uploads them as workflow artifacts without creating a GitHub Release.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) then builds `oxide-browser` in `--release` mode for Windows (`x86_64-pc-windows-msvc`) and Linux (`x86_64-unknown-linux-gnu`). Each archive contains the binary, `README.md`, `LICENSE`, the `ui/` and `assets/` files the browser loads at runtime, and a `SHA256SUMS.txt`. It also builds a Windows `.msi` with the WiX Toolset, and Linux `.deb` and `.rpm` packages with `cargo-deb` and `cargo-generate-rpm` (see [Installers](#installers)). The workflow publishes a GitHub Release with `oxide-browser-<version>-windows-x86_64.zip`, `oxide-browser-<version>-windows-x86_64.msi`, `oxide-browser-<version>-linux-x86_64.tar.gz`, `oxide-browser-<version>-linux-x86_64.deb`, `oxide-browser-<version>-linux-x86_64.rpm`, and a combined `SHA256SUMS.txt`. Running the Release workflow from the Actions tab (`workflow_dispatch`) builds the same files and uploads them as workflow artifacts without creating a GitHub Release, and pull requests that target `main` run the same builds as a dry run.
 
 ## Branding
 
