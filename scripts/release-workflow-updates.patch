@@ -39,9 +39,11 @@
  
 +          VERSION="${GITHUB_REF_NAME#v}"
 +          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-+          EXPIRES="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)"
-+          # Signed channel: prerelease versions (e.g. 0.2.0-beta.1) are beta.
-+          if [[ "${VERSION}" == *-* ]]; then CHANNEL=beta; else CHANNEL=stable; fi
++          EXPIRES="$(date -u -d '+180 days' +%Y-%m-%dT%H:%M:%SZ)"
++          # Signed channel: same beta rule as the prerelease decision (see
++          # scripts/release-channel.sh): a prerelease id in the tag, or "beta"
++          # in the annotated tag message.
++          CHANNEL="$(bash scripts/release-channel.sh "${GITHUB_REF_NAME}" "$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" 2>/dev/null || true)")"
 +          # Signed release notes: annotated tag message, falling back to "Oxide <version>".
 +          NOTES="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" 2>/dev/null | head -c 8000 || true)"
 +          if [ -z "${NOTES//[[:space:]]/}" ]; then NOTES="Oxide ${VERSION}"; fi

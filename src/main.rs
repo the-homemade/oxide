@@ -25,8 +25,9 @@ mod webview;
 
 fn main() {
     init_tracing();
-    // Elevated MSI update helper mode (Windows): verify + install, then exit.
-    if let Some(code) = updater::install::maybe_run_msi_apply_helper() {
+    // Non-elevated MSI lock waiter (Windows): hold the update file locked until
+    // msiexec finishes, then exit.
+    if let Some(code) = updater::install::maybe_run_msi_lock_waiter() {
         std::process::exit(code);
     }
     let started = std::time::Instant::now();

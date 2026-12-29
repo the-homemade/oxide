@@ -225,26 +225,14 @@ pub fn parse_and_validate_manifest(
         ));
     }
 
-    // Signed channel. Beta releases must carry a prerelease identifier so the
-    // version itself also marks them as prereleases.
+    // Signed channel.
     let manifest_channel = match manifest.channel.trim().to_ascii_lowercase().as_str() {
         "stable" => UpdateChannel::Stable,
         "beta" => UpdateChannel::Beta,
         other => return Err(format!("unknown update channel in manifest: {other}")),
     };
-    match manifest_channel {
-        UpdateChannel::Beta if manifest_ver.pre.is_empty() => {
-            return Err(format!(
-                "beta manifest version {manifest_ver} has no prerelease identifier"
-            ));
-        }
-        UpdateChannel::Stable if !manifest_ver.pre.is_empty() => {
-            return Err(format!(
-                "stable manifest version {manifest_ver} carries a prerelease identifier"
-            ));
-        }
-        _ => {}
-    }
+    // The signed channel is authoritative: betas may be plain vX.Y.Z tags whose
+    // annotated tag message says "(Beta)", so no prerelease-id rule is applied.
     if client_channel == UpdateChannel::Stable && manifest_channel != UpdateChannel::Stable {
         return Err("manifest is for the beta channel, but this install uses stable".to_string());
     }
@@ -324,4 +312,29 @@ pub fn resolve_asset_for_target(
         sig_url: sig_url.to_string(),
         size: if asset.size > 0 { Some(asset.size) } else { None },
     }))
+}
+
+/// Decides the release channel for a tag.
+///
+/// Beta if the version has a prerelease id (contains `-`), or the annotated tag
+/// message contains "beta" (case-insensitive); otherwise stable. This is the
+/// same rule as the release workflow's prerelease decision (installer PR #20)
+/// and `scripts/release-channel.sh`, which the signed `channel` field uses.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn release_channel_for_tag(tag: &str, annotated_tag_message: Option<&str>) -> UpdateChannel {
+    let trimmed = tag.trim();
+    let version = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if version.contains('-') {
+        return UpdateChannel::Beta;
+    }
+    if annotated_tag_message
+        .map(|m| m.to_ascii_lowercase().contains("beta"))
+        .unwrap_or(false)
+    {
+        return UpdateChannel::Beta;
+    }
+    UpdateChannel::Stable
 }

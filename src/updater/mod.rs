@@ -724,10 +724,17 @@ async fn download_and_verify_async(
 /// In debug/test builds, an `OXIDE_UPDATE_PUBLIC_KEY` override replaces the key
 /// material, but the key id must still be a known one.
 fn manifest_verification_key(key_id: &str, effective_key: &str) -> Result<String, String> {
-    if config::public_key_for_id(key_id).is_none() {
-        return Err(format!("unknown update signing key id: {key_id}"));
+    let key = config::public_key_for_id(key_id)
+        .ok_or_else(|| format!("unknown update signing key id: {key_id}"))?;
+    // In debug/test builds a public-key override replaces the key material for
+    // every known key id, so local test feeds can be signed with a test key.
+    #[cfg(any(debug_assertions, test))]
+    if effective_key != config::UPDATE_SIGNING_PUBLIC_KEY {
+        return Ok(effective_key.to_string());
     }
-    Ok(effective_key.to_string())
+    #[cfg(not(any(debug_assertions, test)))]
+    let _ = effective_key;
+    Ok(key.to_string())
 }
 
 #[cfg(test)]
@@ -1288,15 +1295,12 @@ mod tests {
         // ...but rejected on the stable channel even if GitHub did not flag it prerelease.
         assert!(parse_and_validate_manifest(&beta, &cur, &exp, UpdateChannel::Stable, now).is_err());
 
-        // Beta channel requires a prerelease identifier.
-        let bad_beta = serde_json::to_vec(&manifest_with("0.9.0", "beta", "2099-01-01T00:00:00Z", kid)).unwrap();
+        // A plain vX.Y.Z beta (e.g. v0.1.6 with "(Beta)" in the tag message) is
+        // accepted on the beta channel, and rejected on the stable channel.
+        let plain_beta = serde_json::to_vec(&manifest_with("0.9.0", "beta", "2099-01-01T00:00:00Z", kid)).unwrap();
         let exp = Version::parse("0.9.0").unwrap();
-        assert!(parse_and_validate_manifest(&bad_beta, &cur, &exp, UpdateChannel::Beta, now).is_err());
-
-        // Stable channel must not carry a prerelease identifier.
-        let bad_stable = serde_json::to_vec(&manifest_with("0.9.0-beta.1", "stable", "2099-01-01T00:00:00Z", kid)).unwrap();
-        let exp = Version::parse("0.9.0-beta.1").unwrap();
-        assert!(parse_and_validate_manifest(&bad_stable, &cur, &exp, UpdateChannel::Beta, now).is_err());
+        parse_and_validate_manifest(&plain_beta, &cur, &exp, UpdateChannel::Beta, now).unwrap();
+        assert!(parse_and_validate_manifest(&plain_beta, &cur, &exp, UpdateChannel::Stable, now).is_err());
 
         // Unknown or missing channel is rejected.
         let unknown = serde_json::to_vec(&manifest_with("0.9.0", "nightly", "2099-01-01T00:00:00Z", kid)).unwrap();
@@ -1361,4 +1365,39 @@ mod tests {
         let m = serde_json::to_vec(&manifest_with("0.9.0+abc", "stable", "2099-01-01T00:00:00Z", config::UPDATE_SIGNING_KEY_ID)).unwrap();
         parse_and_validate_manifest(&m, &v("0.1.0"), &v("0.9.0"), UpdateChannel::Beta, Utc::now()).unwrap();
     }
+
+    #[test]
+    fn release_channel_rule_matches_workflow_script() {
+        use manifest::release_channel_for_tag;
+        let cases: &[(&str, Option<&str>, UpdateChannel)] = &[
+            ("v0.1.3", Some("Oxide Browser v0.1.3 (Beta)"), UpdateChannel::Beta),
+            ("v0.1.4", Some("Oxide Browser v0.1.4 (Beta)"), UpdateChannel::Beta),
+            ("v0.1.5", Some("Oxide Browser v0.1.5 (Beta)\n\nnotes"), UpdateChannel::Beta),
+            ("v0.1.6", Some("Oxide Browser v0.1.6 (beta)"), UpdateChannel::Beta),
+            ("v0.2.0-beta.1", None, UpdateChannel::Beta),
+            ("v0.2.0-beta.1", Some("Oxide Browser v0.2.0-beta.1"), UpdateChannel::Beta),
+            ("v0.1.0", None, UpdateChannel::Stable),
+            ("v0.1.2", Some("Oxide Browser v0.1.2"), UpdateChannel::Stable),
+            ("v1.0.0", Some("Stable release"), UpdateChannel::Stable),
+        ];
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release-channel.sh");
+        for (tag, message, expected) in cases {
+            assert_eq!(release_channel_for_tag(tag, *message), *expected, "{tag}");
+            #[cfg(unix)]
+            {
+                let out = std::process::Command::new("bash")
+                    .arg(&script)
+                    .arg(tag)
+                    .arg(message.unwrap_or(""))
+                    .output()
+                    .expect("run scripts/release-channel.sh");
+                assert!(out.status.success(), "script failed for {tag}");
+                let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                assert_eq!(got, expected.as_str(), "script disagrees for {tag}");
+            }
+            #[cfg(not(unix))]
+            let _ = &script;
+        }
+    }
+
 }
