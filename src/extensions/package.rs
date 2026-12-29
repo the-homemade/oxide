@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 
 use super::manifest::{is_safe_extension_relpath, load_manifest, ExtensionManifest};
 
-/// Maximum archive size on disk.
-pub const MAX_ARCHIVE_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum archive size on disk. Larger media-heavy extensions need more than 50 MB.
+pub const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
 /// Maximum total extracted bytes.
 pub const MAX_EXTRACTED_BYTES: u64 = 100 * 1024 * 1024;
 /// Maximum single extracted file.
@@ -352,7 +352,7 @@ fn add_dir_to_zip<W: Write + std::io::Seek>(
 /// Extracts a ZIP archive into `dest` with streaming caps and zip-slip checks.
 pub fn extract_zip_hardened(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
     if zip_bytes.len() as u64 > MAX_ARCHIVE_BYTES {
-        return Err("archive is larger than 50 MB".into());
+        return Err("archive is larger than 100 MB".into());
     }
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let cursor = std::io::Cursor::new(zip_bytes);

@@ -211,6 +211,9 @@ pub struct PopupHost {
     pub ready: bool,
     pub pending_script: Option<String>,
     pub visible: bool,
+    /// The popup currently displays a passive notification rather than a menu.
+    pub toast: bool,
+    focus_disabled: bool,
     /// Private popup profile directory; dropped last so WebKit can close first.
     #[allow(dead_code)]
     cleanup_dir: Option<PrivatePopupDir>,
@@ -312,6 +315,13 @@ impl PopupHost {
 
         let view = attach_popup(&window, builder)
             .map_err(|e| format!("could not create popup webview: {e}"))?;
+        #[cfg(target_os = "linux")]
+        {
+            // Let small toast popups shrink below the popup's initial size.
+            use gtk::prelude::*;
+            use wry::WebViewExtUnix;
+            view.webview().set_size_request(-1, -1);
+        }
         webview::attach_popup_shortcuts(&view, parent_id);
         webview::disable_default_context_menu(&view);
 
@@ -322,6 +332,8 @@ impl PopupHost {
             ready: false,
             pending_script: None,
             visible: false,
+            toast: false,
+            focus_disabled: false,
             cleanup_dir,
         })
     }
@@ -330,8 +342,13 @@ impl PopupHost {
         self.window.id()
     }
 
+    pub fn is_toast_visible(&self) -> bool {
+        self.visible && self.toast
+    }
+
     pub fn hide(&mut self) {
         self.visible = false;
+        self.toast = false;
         self.window.set_visible(false);
         #[cfg(not(target_os = "windows"))]
         self.window.set_always_on_top(false);
@@ -344,8 +361,14 @@ impl PopupHost {
         let _ = self.view.set_background_color((0, 0, 0, 0));
     }
 
-    /// Shows the popup at an already computed physical screen rectangle.
-    pub fn show_screen(&mut self, screen: ScreenRect, _scale: f64, script: String) {
+    /// Shows a menu, or a toast that leaves keyboard focus where it was.
+    pub fn show_screen_with_mode(
+        &mut self,
+        screen: ScreenRect,
+        _scale: f64,
+        script: String,
+        toast: bool,
+    ) {
         // Move first so a later size change uses the destination monitor's DPI.
         self.window
             .set_outer_position(PhysicalPosition::new(screen.x, screen.y));
@@ -355,11 +378,46 @@ impl PopupHost {
             position: PhysicalPosition::new(0, 0).into(),
             size: PhysicalSize::new(screen.width, screen.height).into(),
         });
+        #[cfg(target_os = "windows")]
+        let previous_foreground = if toast {
+            // SAFETY: GetForegroundWindow takes no arguments and only reads the current window.
+            Some(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() })
+        } else {
+            None
+        };
+        if self.focus_disabled != toast {
+            self.window.set_focusable(!toast);
+            self.focus_disabled = toast;
+        }
         let _ = self.view.set_visible(true);
         #[cfg(not(target_os = "windows"))]
         self.window.set_always_on_top(true);
         self.window.set_visible(true);
         self.visible = true;
+        self.toast = toast;
+        #[cfg(target_os = "linux")]
+        if toast {
+            // A non-resizable GTK window can retain its default size when it shrinks.
+            use gtk::prelude::*;
+            use tao::platform::unix::WindowExtUnix;
+            let window = self.window.gtk_window();
+            let factor = window.scale_factor().max(1);
+            let width = (screen.width as f64 / factor as f64).ceil().max(1.0) as i32;
+            let height = (screen.height as f64 / factor as f64).ceil().max(1.0) as i32;
+            window.set_default_size(width, height);
+            window.resize(width, height);
+            // WebKitGTK has a minimum window height. Clip the unused area.
+            let region = gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(
+                0, 0, width, height,
+            ));
+            window.shape_combine_region(Some(&region));
+        }
+        #[cfg(target_os = "linux")]
+        if !toast {
+            use gtk::prelude::*;
+            use tao::platform::unix::WindowExtUnix;
+            self.window.gtk_window().shape_combine_region(None);
+        }
         if self.ready {
             if let Err(e) = self.view.evaluate_script(&script) {
                 tracing::debug!(error = %e, "popup evaluate_script failed");
@@ -367,8 +425,30 @@ impl PopupHost {
         } else {
             self.pending_script = Some(script);
         }
-        // Focus the popup webview so menu keys and browser shortcuts are handled there.
-        let _ = self.view.focus();
+        if !toast {
+            // Focus the popup webview so menu keys and browser shortcuts are handled there.
+            let _ = self.view.focus();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(previous) = previous_foreground {
+            use tao::platform::windows::WindowExtWindows;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, SetForegroundWindow,
+            };
+            // Showing a WebView2 popup can activate it on Windows. Restore the
+            // previous window only if this toast actually took the foreground.
+            // SAFETY: the popup window is alive, and SetForegroundWindow accepts
+            // a window handle; an invalid or closed handle is rejected by Windows.
+            unsafe {
+                let current = GetForegroundWindow();
+                if current.0 as isize == self.window.hwnd()
+                    && !previous.0.is_null()
+                    && previous != current
+                {
+                    let _ = SetForegroundWindow(previous);
+                }
+            }
+        }
     }
 
     pub fn mark_ready(&mut self) {

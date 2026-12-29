@@ -1004,6 +1004,9 @@ pub enum ChromeEvent {
     Error {
         message: String,
     },
+    ChromeToastFallback,
+    ChromeToastDismissed,
+    ChromeToastRefresh,
     VaultState {
         state: crate::vault::VaultStatus,
         private: bool,
@@ -1086,6 +1089,12 @@ pub enum ChromeEvent {
     },
     /// The pending store install ended without a review modal.
     ExtensionInstallCheckingDone,
+    /// An extension install failed; show a visible error explaining why.
+    ExtensionInstallError {
+        message: String,
+    },
+    /// Another window started an install. Tell this window only if it was checking one.
+    ExtensionInstallSuperseded,
     /// Custom Oxide right-click menu for a tab page. `items` come from
     /// `context_menu::build_menu`; labels may contain untrusted page text and
     /// must be rendered with `textContent`.

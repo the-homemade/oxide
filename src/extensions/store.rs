@@ -11,14 +11,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Hard cap for a downloaded extension package (50 MB).
-pub const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
+/// Hard cap for a downloaded extension package (100 MB).
+pub const MAX_PACKAGE_BYTES: u64 = super::package::MAX_ARCHIVE_BYTES;
 /// Cap for the Firefox Add-ons metadata JSON (2 MB).
 pub const MAX_AMO_JSON_BYTES: u64 = 2 * 1024 * 1024;
 /// Total wall-clock budget for one store install download. Shared across the
 /// Firefox Add-ons metadata request and the package request, so a slow-drip
 /// server cannot keep a download (and the in-progress flag) alive forever.
-pub const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(30);
+pub const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(120);
 /// Per-operation timeout (connect, each read). Shorter than the overall
 /// deadline; in reqwest's blocking client this resets on every read, so the
 /// wall-clock deadline above is what actually bounds the whole download.
@@ -232,6 +232,18 @@ fn client(allowed: fn(&str) -> bool) -> Result<reqwest::blocking::Client, String
         .map_err(|e| format!("could not start download: {e}"))
 }
 
+fn too_large_message(len: Option<u64>, cap: u64) -> String {
+    let limit = cap as f64 / (1024.0 * 1024.0);
+    match len {
+        Some(len) => format!(
+            "The store download is too large ({:.2} MB); the limit is {} MB",
+            len as f64 / (1024.0 * 1024.0),
+            limit
+        ),
+        None => format!("The store download is too large; the limit is {limit} MB"),
+    }
+}
+
 /// Reads a response body in chunks, refusing anything over `cap` bytes
 /// (checked while streaming, so an unbounded or lying response can never fill
 /// memory) and aborting once the shared wall-clock `deadline` has passed.
@@ -242,7 +254,7 @@ fn read_capped(
 ) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length() {
         if len > cap {
-            return Err("The extension download is too large".into());
+            return Err(too_large_message(Some(len), cap));
         }
     }
     let mut buf: Vec<u8> = Vec::new();
@@ -264,7 +276,7 @@ fn read_capped(
             break;
         }
         if buf.len() as u64 + n as u64 > cap {
-            return Err("The extension download is too large".into());
+            return Err(too_large_message(None, cap));
         }
         buf.extend_from_slice(&chunk[..n]);
     }
@@ -1059,6 +1071,28 @@ mod tests {
         assert!(check_deadline(future).is_ok());
         let passed = Instant::now() - Duration::from_millis(1);
         assert_eq!(check_deadline(passed).unwrap_err(), TIMEOUT_MSG);
+    }
+}
+
+#[cfg(test)]
+mod size_limit_tests {
+    use super::*;
+
+    #[test]
+    fn package_limits_match_and_size_errors_explain_the_limit() {
+        assert_eq!(
+            MAX_PACKAGE_BYTES,
+            crate::extensions::package::MAX_ARCHIVE_BYTES
+        );
+        assert_eq!(MAX_PACKAGE_BYTES, 100 * 1024 * 1024);
+        assert_eq!(
+            too_large_message(Some(MAX_PACKAGE_BYTES + 1), MAX_PACKAGE_BYTES),
+            "The store download is too large (100.00 MB); the limit is 100 MB"
+        );
+        assert_eq!(
+            too_large_message(None, MAX_AMO_JSON_BYTES),
+            "The store download is too large; the limit is 2 MB"
+        );
     }
 }
 
